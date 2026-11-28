@@ -19,6 +19,10 @@ _REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 WF="$_REPO_ROOT/.github/workflows/openlist.yml"
 
 # 抽取 step 脚本（保证测的是 workflow 里的真代码，不是副本）
+if ! python3 -c "import yaml" 2>/dev/null; then
+  echo "SKIP: 未安装 PyYAML，无法做 step 级抽取（CI 的 tests.yml 会安装）"
+  exit 0
+fi
 S=$(python3 - "$WF" <<'PY'
 import yaml,sys,io
 wf=yaml.safe_load(io.open(sys.argv[1],encoding='utf-8'))

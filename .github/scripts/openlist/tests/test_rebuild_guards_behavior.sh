@@ -22,6 +22,8 @@ grep -qF '[ "$need_excl" -gt 0 ] && [ "$got_excl" -lt "$need_excl" ]' "$FR" \
   && ok "G2 护栏② 判据原文在源码中" || bad "G2 护栏② 判据已变"
 grep -qF '[ "$_cnt_src" -ge 100 ] && [ "$_cnt_dst" -lt $(( _cnt_src / 2 )) ]' "$FR" \
   && ok "G3 护栏③ 判据原文在源码中" || bad "G3 护栏③ 判据已变"
+grep -qF 'OPENLIST_REBUILD_ALLOW_SHRINK' "$FR" \
+  && ok "G4 护栏③ 显式放行开关在源码中" || bad "G4 护栏③ 放行开关缺失"
 
 # ===== 判据行为（与源码同形）=====
 g1() { _cnt_dst=$1; _cnt_src=$2; [ "$_cnt_dst" -eq 0 ] && [ "$_cnt_src" -gt 0 ] && echo REJECT || echo PASS; }

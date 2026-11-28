@@ -45,7 +45,7 @@ for f in "$DIR"/*.json; do
   [ -f "$f" ] || continue
   total_files=$((total_files + 1))
   name=$(basename "$f")
-  stats=$(jq -r --argjson kre "null" '
+  stats=$(jq -r '
     (.fixed_files // []) as $ff
     | ([$ff[] | select('"$LEGACY_JQ"')] ) as $legacy
     | [( $ff | length), ($legacy | length), ((.fix_blacklist // {}) | length)] | @tsv' "$f" 2>/dev/null || printf '0\t0\t0')
@@ -79,7 +79,11 @@ if [ -s "$report" ]; then
   echo "----- 逐 marker（名称 / 总条目 / 旧条目）-----"
   sort -t$'\t' -k3,3nr "$report" | head -40
 fi
-echo "留证目录: $EVDIR"
+if [ "$MODE" = "--apply" ]; then
+  echo "留证目录: $EVDIR"
+else
+  echo "留证目录: （dry-run 不创建；--apply 时写到 $EVDIR）"
+fi
 
 if [ "$MODE" = "--apply" ]; then
   changed=0

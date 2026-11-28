@@ -74,8 +74,8 @@ if ! tar -czf "$arc" -C "$TMP" sync_state 2>/dev/null; then
 fi
 echo "  归档包: $(basename "$arc") ($(wc -c < "$arc" | tr -d ' ') 字节)"
 
-rclone mkdir "$ARCHIVE_REMOTE" >/dev/null 2>&1 || true
 if [ "$COMMIT" = "1" ]; then
+  rclone mkdir "$ARCHIVE_REMOTE" >/dev/null 2>&1 || true
   if rclone copyto "$arc" "${ARCHIVE_REMOTE}/sync_state_reset_${ts}.tar.gz" \
        --retries 3 --low-level-retries 5 --timeout 15m >/dev/null 2>&1; then
     echo "✅ 归档已上传: ${ARCHIVE_REMOTE}/sync_state_reset_${ts}.tar.gz"

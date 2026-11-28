@@ -192,7 +192,11 @@ _has_wopan_login_failure() {
 #   conflict 分支），只有连二次判定都失败才当后端异常。
 _classify_probe_failure() {
   local out="$1"
-  if echo "$out" | grep -Eqi 'unauthorized|permission denied|not authenticated|login|登录失败|登录失效|登录已过期|授权|token.*(expired|invalidated|invalid)|invalidated|auth.*fail|auth.*error|credential|identity|invalid_grant|401|403|Method Not Allowed'; then
+  # 403 不归 auth：wopan 实测 403 是边缘 WAF / 出口 IP 拦截，token 仍有效
+  # （openlist_storage_check.sh 同口径归 transport）。误判 auth 会走
+  # SYNC_BACKEND_DEAD_STRONG=1 → backend_dead.json 4h，把一次 WAF 拦截放大成
+  # 整个后端停摆。405 Method Not Allowed 同样不是凭据问题，一并移除。
+  if echo "$out" | grep -Eqi 'unauthorized|permission denied|not authenticated|login|登录失败|登录失效|登录已过期|授权|token.*(expired|invalidated|invalid)|invalidated|auth.*fail|auth.*error|credential|identity|invalid_grant|401'; then
     echo auth
   elif echo "$out" | grep -Eqi 'connection refused|connection timed out|no such host|network unreachable|dial tcp|i/o timeout|couldn.t connect|8005'; then
     echo unreachable
@@ -312,7 +316,7 @@ _openlist_api_health_check() {
   # 以探针结果为准；驱动真实故障的表现形态是 code=500 + failed get storage /
   # 登录失败类消息，仍走下方原有分类拦截。
   if [ "$code" = "401" ] && echo "$message" | grep -Eqi 'invalidated|token.*(invalid|expired)|unauthorized'; then
-    echo "⚠️ $label OpenList 管理面 token 失效（API 凭据问题，非驱动故障），API 强校验降级放行（以数据面探针为准）；请在服务端重新获取 token 并更新 config.json" | tee ${log_file:+-a "$log_file"}
+    echo "⚠️ $label OpenList 管理面 token 失效（API 凭据问题，非驱动故障），API 强校验降级放行（以数据面探针为准）；请检查 OPENLIST_ADMIN_PASSWORD 是否与管理面一致，或重新登录管理面获取新 token" | tee ${log_file:+-a "$log_file"}
     return 0
   fi
 
@@ -962,7 +966,10 @@ _openlist_truth_check() {
 # 返回: 0=重启成功（HTTP 就绪 + 驱动盲等完成 + 路径缓存已刷新）, 1=HTTP 60s 内未就绪
 _sync_restart_for_verify() {
   local log_file="$1" ol_path="$2"
-  sudo docker restart openlist >/dev/null 2>&1 || true
+  if ! sudo docker restart openlist >/dev/null 2>&1; then
+    echo "  ❌ 重启 OpenList 容器失败 —— 持久化验证不可信（读的仍是旧缓存）" | tee -a "$log_file"
+    return 1
+  fi
   local i
   for i in $(seq 1 30); do
     if curl -sf http://127.0.0.1:5244/ping >/dev/null 2>&1; then

@@ -55,17 +55,26 @@ _get_openlist_token() {
   #   fail fast** —— 那才是密码不一致，等再久也没用。
   local _login_wait="${OPENLIST_LOGIN_WAIT_SECONDS:-120}"
   [[ "$_login_wait" =~ ^[0-9]+$ ]] || _login_wait=120
+  # 次数与总预算双约束：次数 = 窗口/3（最少 2），每次 curl 超时取 min(15, 剩余)。
+  # 旧实现每次固定 -m 15 且 sleep 3，最坏 40×15+39×3≈717s（约 12min），
+  # 日志却写 120s（2026-11-28 核对）；现在截止时间一到就退出。
   local _login_ticks=$(( _login_wait / 3 ))
   [ "$_login_ticks" -lt 2 ] && _login_ticks=2
+  local _deadline=$(( $(date +%s) + _login_wait ))
+  local i _remain _tmo
   for i in $(seq 1 "$_login_ticks"); do
+    _remain=$(( _deadline - $(date +%s) ))
+    [ "$_remain" -lt 1 ] && break
+    _tmo=15
+    [ "$_remain" -lt "$_tmo" ] && _tmo="$_remain"
     resp=""
-    if [ "$i" -gt 1 ]; then sleep 3; fi
-    resp=$(curl -s -m 15 -X POST "http://127.0.0.1:5244/api/auth/login" \
+    resp=$(curl -s -m "$_tmo" -X POST "http://127.0.0.1:5244/api/auth/login" \
       -H 'Content-Type: application/json' \
       --data-binary "$body" 2>/dev/null) || resp=""
     if [ -z "$resp" ]; then
       # 无响应 = 服务/管理面尚未就绪 → 继续等（不判失败）
-      echo "_get_openlist_token: 第${i}/${_login_ticks}次登录无响应（管理面可能仍在初始化），继续等待" >&2
+      echo "_get_openlist_token: 第${i}次登录无响应（剩余 ${_remain}s，管理面可能仍在初始化），继续等待" >&2
+      [ "$i" -lt "$_login_ticks" ] && [ "$_remain" -gt 3 ] && sleep 3
       continue
     fi
     tok=$(jq -r '.data.token // empty' <<<"$resp" 2>/dev/null) || tok=""
@@ -80,8 +89,8 @@ _get_openlist_token() {
     echo "_get_openlist_token: 第${i}次登录被拒 (code=${code})，检查 OPENLIST_ADMIN_PASSWORD 是否与管理员密码一致" >&2
     return 1
   done
-  echo "_get_openlist_token: ${_login_ticks} 次登录均无响应（约 ${_login_wait}s），管理面未就绪" >&2
-  # 记下短路窗口（默认 5min，落文件以便子 shell 可见）
+  echo "_get_openlist_token: 登录等待超时（预算 ${_login_wait}s 用尽），管理面未就绪" >&2
+  # 记下短路窗口（默认 2min，OPENLIST_LOGIN_DOWN_TTL 可调；落文件以便子 shell 可见）
   local _down_ttl="${OPENLIST_LOGIN_DOWN_TTL:-120}"
   [[ "$_down_ttl" =~ ^[0-9]+$ ]] || _down_ttl=300
   echo "$(( $(date +%s) + _down_ttl ))" > "${OL_LOGIN_DOWN_FILE:-/tmp/ol_login_down_until}" 2>/dev/null || true
@@ -94,7 +103,7 @@ wait_openlist_ready() {
   local i code
   # 阶段1: HTTP /ping 起来
   for i in $(seq 1 40); do
-    code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:5244/ping 2>/dev/null || echo "000")
+    code=$(curl -s -m 5 --connect-timeout 3 -o /dev/null -w "%{http_code}" http://127.0.0.1:5244/ping 2>/dev/null || echo "000")
     [ "$code" = "200" ] && break
     sleep 2
   done

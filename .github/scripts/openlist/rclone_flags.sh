@@ -38,8 +38,11 @@ RCLONE_DEFAULT_FLAGS=(
 #       未记录文件就会被逐个删空，目录随之消失，受保护条目照样丢。
 #     - 备份语义下目标端是"只增不减"的灾备副本，"源端删了目标端也要删"
 #       从来不是需求；误删的代价远大于残留。
-#   去掉删除后 sync 退化为 copy 语义（仍用 rclone sync 命令是为了保留
-#   --size-only 等既有参数与调用形态），目标端多余文件永久保留。
+#   ⚠️ 纠正（2026-11-28 实测）：`rclone sync` 即使不带任何 `--delete-*`，默认仍会
+#   删除目标端多余文件（`--delete-*` 只控制删除时机，不是删除开关）。因此本数组为空
+#   并不等于「copy 语义」。真正保证「只增不减」的是 sync_engine.sh 对 OpenList 目标
+#   改走 `rclone copy`；非 OpenList 目标仍走 sync，会按 sync 默认语义删除多余文件。
+#   （恢复 gd 等非 openlist 远端前，必须先把该分支也改成 copy。）
 # 另注: 更不可加 --delete-excluded —— filter 排除项是已修复文件的唯一保护，
 #   它会连排除项一起删掉。删除语义已整体移除后该风险不复存在。
 RCLONE_SYNC_TASK_FLAGS=()

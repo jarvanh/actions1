@@ -337,6 +337,12 @@ _send_sync_result_notification() {
           [ "$_doc_wait" -gt 60 ] && _doc_wait=60
           sleep "$_doc_wait"
         else
+          # 429 但响应体没有 retry_after：按规范默认 5s 重试，不能直接 break
+          if echo "$_doc_resp" | grep -qE '"error_code"[[:space:]]*:[[:space:]]*429|Too Many Requests'; then
+            echo "⚠️ Telegram 日志附件限流 (429 未给 retry_after)，按 5s 重试..." >&2
+            sleep 5
+            continue
+          fi
           # 400 解析失败不重发，但必须把原因暴露出来（此前直接 break，日志附件静默丢失）
           echo "$_doc_resp" | grep -q "can.t parse entities" && echo "❌ Telegram 日志附件 HTML 解析失败（400），未发送: $(echo "$_doc_resp" | head -c 200)" >&2
           break

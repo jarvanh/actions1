@@ -46,7 +46,7 @@ check_sync_marker "onedrive:src" "openlist:dst" "taskSkew" >/dev/null 2>&1
 [ "$MARKER_ACTION" = "proceed" ] && ok "1a 未来时间戳（diff<0）放行同步，不误跳过" || bad "1a: MARKER_ACTION=$MARKER_ACTION"
 
 # sanity: 正常窗口内（1 小时前成功）仍应 skip——防护不破坏原语义
-NOW_1H=$(date -u -d '1 hour ago' '+%Y-%m-%dT%H:%M:%SZ')
+NOW_1H=$(date -u -d '1 hour ago' '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u -v-1H '+%Y-%m-%dT%H:%M:%SZ')
 printf '%s' "{\"last_success\":\"${NOW_1H}\",\"source_bytes\":1000,\"stats_filtered\":true}" > "$MARKER_FILE"
 check_sync_marker "onedrive:src" "openlist:dst" "taskSkew" >/dev/null 2>&1
 [ "$MARKER_ACTION" = "skip" ] && ok "1b 窗口内正常时间戳仍 skip（原语义保持）" || bad "1b: MARKER_ACTION=$MARKER_ACTION"

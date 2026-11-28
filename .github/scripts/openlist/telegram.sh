@@ -38,9 +38,11 @@
 # 超长自动分片（send_tg 内建，>3900 UTF-16 码元）
 # disable_web_page_preview 必须带上：收尾区"运行日志"是消息里唯一的链接，
 # 缺了它 Telegram 会在消息下方渲染 GitHub 页面预览卡片（与 tg_notify.sh 同参数）
+# 用法: send_telegram_message <message> [parse_mode] [tier]
+# 注：第二参数仅为兼容旧调用保留；发送层固定 HTML，不接收 parse_mode。
 send_telegram_message() {
   local message="$1"
-  local parse_mode="${2:-HTML}"
+  local _parse_mode="${2:-HTML}"
   local tier="${3:-}"
   [ -z "$message" ] && return 0
   # 不再吞掉 stderr：发送层已把失败原因（429 重试耗尽 / 400 解析失败 / 其它 API 错误）
@@ -76,6 +78,13 @@ _tg_send_and_get_id() {
       [ "$retry_after" -gt 60 ] && retry_after=60
       echo "⚠️ Telegram 限流 (429)，等待 ${retry_after}s 后重试 (尝试 $attempt/5)..." >&2
       sleep "$retry_after"
+      continue
+    fi
+    # 429 但响应体没有 retry_after（网关/代理常见）：按规范默认 5s，不能直接 break
+    # —— 否则限流期间进度面板会静默停更，旧消息永远不刷新。
+    if echo "$response" | grep -qE '"error_code"[[:space:]]*:[[:space:]]*429|Too Many Requests'; then
+      echo "⚠️ Telegram 限流 (429 未给 retry_after)，按 5s 重试 (尝试 $attempt/5)..." >&2
+      sleep 5
       continue
     fi
     if echo "$response" | grep -q "can't parse entities"; then

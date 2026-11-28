@@ -115,8 +115,8 @@ grep -qE 'oldiag_reject_[0-9]+_[0-9]+/a b \(2024\) \[group\] file\.ph\.mp4$' "$M
 grep -qE 'oldiag_reject_[0-9]+_[0-9]+/oldiag_ren_0_[0-9]+\.mp4$' "$MOCKDIR/uploaded_calls" \
   && ok "7b B 组改名保留原扩展名" || bad "7b"
 # C 载荷字节数 = size 返回的 1024
-[ "$(stat -c%s /tmp/ol_diag/reject_rand.bin 2>/dev/null)" = "1024" ] \
-  && ok "7c C 载荷与源同字节数（1024）" || bad "7c: $(stat -c%s /tmp/ol_diag/reject_rand.bin 2>/dev/null)"
+[ "$(wc -c < /tmp/ol_diag/reject_rand.bin 2>/dev/null | tr -d ' ')" = "1024" ] \
+  && ok "7c C 载荷与源同字节数（1024）" || bad "7c: $(wc -c < /tmp/ol_diag/reject_rand.bin 2>/dev/null | tr -d ' ')"
 # 容器确实被重启过（真值口径）
 grep -q restarted "$MOCKDIR/restarts" 2>/dev/null && ok "7d 真值复核前重启了容器" || bad "7d: 未重启"
 # 清理: 有 deletefile/purge 调用
