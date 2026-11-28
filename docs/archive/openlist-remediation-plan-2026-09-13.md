@@ -372,7 +372,7 @@
 1. `git fetch` 看落后数；`gh run list --workflow=openlist.yml --limit 5 --json databaseId,status,conclusion,event,createdAt,headSha` —— **先核对 `headSha` 是不是你要验证的那版代码**：schedule 轮钉的是「创建那一刻」的 main sha，新 push 只影响之后创建的轮次。
 2. `gh run view <id> --log > /tmp/ol.log`（in_progress 的取不到日志，等结束再取）后按 §6 关键词 grep。
 3. 本机 `rclone cat onedrive:/logs/sync_state/{task_rotation.json,trend.jsonl,backend_dead.json}` 看游标 / 趋势 / 跨轮熔断命中。
-4. 对照 §6 记录增量 → **更新本文档的复选框与 §进度日志**。这是唯一的跨会话进度真源（`.codebuddy/memory/` 是本机私有记忆，不在 git 里，别的 AI 读不到）。
+4. 对照 §6 记录增量 → 更新本文档的复选框与 §进度日志。**（历史）本文档曾作为跨会话进度真源，现已归档；当前结论以 `README.md` 与代码为准**（`.codebuddy/memory/` 是本机私有记忆，不在 git 里，别的 AI 读不到）。
 5. **验证起跑规程（要立刻验新代码时用）**：GitHub 的 concurrency **会自动取消被顶替的 pending 轮**（实测 `34787645966` 被 `34793014398` 顶掉即此行为）⇒ 队列**恒为 1 深、且总是最新创建的那个**，不会积压成"落后 N 轮"。新代码进生产的真实延迟 = **下一次 cron（≤1h）＋ 在跑轮剩余时间（≤5.3h）**，上限约 6.3h。要压到分钟级就主动干预：先 `gh run list --workflow=openlist.yml --status pending --json databaseId` 取 id 逐个 `gh run cancel`，必要时再 `gh run cancel <在跑的 id>`（在跑轮若正烧在死后端，取消它损失极小），最后 `gh workflow run openlist.yml` 用"此刻"的 main 起跑。注意取消在跑轮会丢掉该轮已完成但未持久化的进度（游标/marker 是增量持久化，损失有限）。
 6. **修复能力验证载体（2026-09-16 起）**：要回答"某个文件到底能不能修好"，走
    `gh workflow run openlist-fix-check.yml`（独立 workflow，见 §12.11）—— 定点、分钟级、

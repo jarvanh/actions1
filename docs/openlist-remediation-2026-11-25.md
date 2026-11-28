@@ -1,3 +1,6 @@
+> **状态：阶段性交付清单，已被 `README.md` 的 7.x 章节取代（2026-11-28 核对）。**
+> 保留作历史证据；当前行为与结论以 README 和代码为准。
+
 
 ## 2026-11-25 openlist 排障与改进交付清单
 
@@ -40,7 +43,7 @@
 
 ```bash
 # 全量回归（干净 worktree）
-bash .github/scripts/openlist/tests/test_*.sh     # 69 个测试脚本（当前数量）
+bash .github/scripts/openlist/tests/test_*.sh     # 78 个测试脚本（2026-11-28 现数；用 `ls tests/test_*.sh | wc -l` 复核）
 
 # 新代码轮的生产验证（一条命令给 8 项结论）
 bash .github/scripts/openlist/verify_new_code_round.sh <run_id>

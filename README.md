@@ -29,6 +29,7 @@ proxy-speedtest/            测速结果数据
 | [`docs/emby.md`](docs/emby.md) | Emby 媒体服务器 + 302 直链子系统（架构、凭据体系、通知、排查手册） |
 | [`docs/openclaw.md`](docs/openclaw.md) | OpenClaw Runner：自愈机制（四层 + 已退役机制⑤）+ 常驻服务（rss-to-telegram / AI 网关）+ Tailscale 远程入口 |
 | [`docs/migration.md`](docs/migration.md) | **全量迁移说明**：仓库代码 + Actions Secrets + Variables + Dropbox 归档的恢复顺序与验证清单 |
+| [`docs/self-retrigger.md`](docs/self-retrigger.md) | **自续触发接力**：五条跳过判据、cron 频率取舍、接入配方与 Windows 注意点 |
 | [`docs/proxy-speedtest-gitee.md`](docs/proxy-speedtest-gitee.md) / [`-cdn.md`](docs/proxy-speedtest-cdn.md) / [`-taier.md`](docs/proxy-speedtest-taier.md) | 代理测速三套（按测速点命名）：Gitee 上行/下行/延迟 / 国内 CDN 延迟+下载 / 泰尔三网 |
 | [`docs/proxy-speedtest-gistnodes.md`](docs/proxy-speedtest-gistnodes.md) | 从 gist 搜索抓节点 → Sub-Store 去重出 mihomo YAML → 选一套测速（引擎由环境变量切换） |
 | [`docs/archive/`](docs/archive/README.md) | **已完结**文档的归档（存史与查证用，不是进行中计划）：OpenList 同步修复蓝图、同步健康检查 |
@@ -67,7 +68,7 @@ proxy-speedtest/            测速结果数据
 `openlist.yml` 工作流的脚本实现：把 OneDrive 源端同步到 OpenList 挂载的多个网盘（crypt 加密后端），
 并处理网盘侧的各种故障（假成功、405/8005、名长超限、423 锁等）。
 
-主体为 bash 函数库，另有 `.py` / `.jq` 辅助程序；由 `load_all.sh` 统一加载。脚本层不含可执行入口，运行入口是 workflow 的 `run_mode`。
+主体为 bash 函数库，另有 `.py` / `.jq` 辅助程序；由 `load_all.sh` 统一加载。**`load_all.sh` 加载链内的同步模块**不含可执行入口，运行入口是 workflow 的 `run_mode`；诊断/运维族（`diag_*`、`fix_check`、`cleanup_legacy_marker_entries`、`reset_markers`、`verify_new_code_round`）是 workflow 直接执行的独立入口，自带 `#!/bin/bash` 与入参/退出码契约。
 
 > 注：脚本注释中的「§N.N」引用一律指归档计划文档
 > `docs/archive/openlist-remediation-plan-2026-09-13.md` 的章节编号
@@ -747,7 +748,7 @@ WAF 恢复后观察 `wopan176Crypt`: `last_success` 停在 11-25 09:23Z（22.8h 
 下一轮（workflow_dispatch 是 GITHUB_TOKEN 可触发新 run 的例外事件，job permissions
 含 `actions:write`）。三道护栏：仅同步模式且 `self_retrigger` 开启（默认开）；
 人工取消不打架（同步 step 被 cancel 且 job 未到 6h 上限即 <5h50m → 判人工取消不接力）；
-已有 queued/waiting 运行不重复触发。schedule cron 降为 `*/30` 只做兜底。
+已有 queued/waiting 运行不重复触发。schedule cron 为 `0 */3 * * *`（3h 兜底，见 workflow 注释），只做兜底。
 
 **全量冲刺期推荐**：`session_hold=false` + `self_retrigger=true` → 6h 窗口全部
 让给同步，轮与轮之间零空窗；全量收敛后恢复默认。
@@ -923,7 +924,7 @@ cd .github/scripts/openlist
 for t in tests/*.sh; do bash "$t"; done
 ```
 
-73 个测试脚本（当前 `tests/*.sh` 数量），覆盖轮转、批次巩固、修复管线优化、修复日志区段头提取、写探针判死信号键口径
+78 个测试脚本（`ls .github/scripts/openlist/tests/test_*.sh | wc -l` 现数；不要再写死旧数字），覆盖轮转、批次巩固、修复管线优化、修复日志区段头提取、写探针判死信号键口径
 与周期性重探（F22：到期/未到期/关闭/脏值）、405 快速失败（F10：阈值边界/409 不误计）、
 8005 重试前的写探针短路、
 目录可写性预检（含假成功目录）与短哈希目录兜底、预览 diff、跳过窗口的预览
@@ -1459,10 +1460,10 @@ baidupanCrypt 上均有完整副本（套图 23818 成功；视频子树 66/67 m
 
 **源端**: 全程零改动（结构性只读白名单 + 代码级审计双重确认）。
 
-### 7.20 「重复探测死后端」四层守卫已补齐（2026-11-28）
+### 7.20 「重复探测死后端」六处守卫已补齐（四层核心 + 两处配套，2026-11-28）
 
 该问题最初表现为: 一轮内 361 次「熔断该后端全部同步对」、累计 195 分钟（占预算 61%）。
-根因分散在四个不同入口，逐个补齐后如下:
+根因分散在四个核心入口（另有两处配套短路），逐个补齐后如下:
 
 | 层 | 位置 | 机制 | 提交 |
 |---|---|---|---|
@@ -1473,7 +1474,7 @@ baidupanCrypt 上均有完整副本（套图 23818 成功；视频子树 66/67 m
 | 跨轮·台账生成 | `task_engine.sh` | 弱证据连续 3 轮 → backend_dead.json | 0ee6495 |
 | 预演·目标端可读 | `restore_tryrun.sh:150` | 后端根短路 | 8e9aed3 |
 
-**为什么需要四层**: 它们对应不同调用路径 ——
+**为什么需要四层核心**: 它们对应不同调用路径 ——
 - 预检入口守卫处理「同轮内后续路径」；
 - 写探针标记提供「后端根已死」这个事实；
 - F5 反证在批次巩固的独立分支，不经预检入口；

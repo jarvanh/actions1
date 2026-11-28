@@ -410,10 +410,11 @@ OpenClaw 跨 PID namespace 时无法证明旧 holder 已停，只按心跳老化
 
 ### 机制④：回退与降级守卫
 
-- 回退版本由 `resolve_fallback_openclaw_version` 两级解析，来源写进 meta 的 `FALLBACK_VERSION_SOURCE`：
-  ① `~/.openclaw/openclaw-known-good-version`（每次成功启动自动更新）→ `known_good_file`；
-  ② `~/.openclaw/openclaw.json` 的 `.meta.lastTouchedVersion` → `meta_lastTouchedVersion`；
-  两者都取不到则直接失败（`No fallback OpenClaw version found`）。
+- 回退版本由 `resolve_fallback_openclaw_version` **三级**解析，来源写进 meta 的 `FALLBACK_VERSION_SOURCE`：
+  ① Dropbox 版本历史 `dropbox:self-hosted/openclaw-known-good-versions.txt`（最新一条且不等于当前失败版本）→ `dropbox_history`；
+  ② 本地 `~/.openclaw/openclaw-known-good-version`（每次成功启动自动更新）→ `known_good_history`；
+  ③ `~/.openclaw/openclaw.json` 的 `.meta.lastTouchedVersion` → `meta_lastTouchedVersion`；
+  三者都取不到则直接失败（`No fallback OpenClaw version found`）。
 - 装好回退版本后，以**回退版本**再次 validate。
 - validate 通过：`doctor --fix` → 网关重启 → 健康检查。
 - validate 失败：先 `doctor --fix` 修复并复检；**仍失败** → 将 `~/.openclaw/state/openclaw.sqlite*`（含 -wal/-shm）整体移位为 `*.state-bak-<时间戳>`，让回退版本以全新状态库启动，再运行一次 doctor 完成初始化。
