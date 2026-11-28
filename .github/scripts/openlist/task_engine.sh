@@ -240,6 +240,7 @@ _pairs_parallel_reap_one() {
         fi
         [[ "$_tr" =~ ^[0-9]+$ ]] || _tr=0
         rm -f "$_f"
+        _pp_done_set[$idx]=1   # 真正交回结果，参与游标推进（见上方注释）
         unset "_pp_pid[$_idx]" "_pp_be[$_idx]" "_pp_dst[$_idx]"
         [ -n "$_be" ] && unset "_busy_be[$_be]"
         _done_n=$((_done_n + 1))
@@ -314,6 +315,11 @@ _run_registry_pairs_parallel() {
   local _pp_dir="/tmp/ol_pairs_$(date +%s)_${BASHPID:-$$}"
   mkdir -p "$_pp_dir"
   declare -A _pp_pid=() _pp_be=() _pp_dst=() _busy_be=() _started=() _quota_logged=() _pp_pd=() _dead_logged=()
+  # 本轮真正交回结果（含 skipped/truncated）的对 —— 游标推进按它而非 _started。
+  #   _started 在派发瞬间置位，被硬顶放弃的 worker 也算「启动过」⇒ 若按它推进，
+  #   全部派发过后 _resume 恒回 start，游标永远不动，start 之后的对长期欠服务
+  #   （实测 wopan176Crypt/1 的 marker 15 天未更新，即该对从未被轮转到）。
+  declare -A _pp_done_set=()
   # 这几个是"调用方局部": _pairs_parallel_reap_one 靠 bash 动态作用域改它们，
   # 因此既不能声明在 reap 内部（改了看不见），也不能不声明（会污染全局）
   local _pp_n="$n" _done_n=0 _failed_n=0 _trunc_n=0 _killed_n=0 _skipped_n=0 total_transferred=0
@@ -513,11 +519,16 @@ _run_registry_pairs_parallel() {
     break
   done
   rm -rf "$_pp_dir"
-  # 游标推进: 指向本轮未启动的第一个同步对（全启动过则回到起点）
+  # 游标推进（2026-11-29 修）: 指向本轮第一个**未完成**的同步对。
+  #   旧口径用 _started（派发即置位）⇒ 被硬顶放弃的 worker 也算启动过 ⇒
+  #   全部派发后 _resume 恒回 start，游标永远不动，start 之后的对长期欠服务。
+  #   实测: cursor 恒 13 ⇒ 每轮从第 13 对开始 ⇒ wopan176Crypt/1(index 5) 的
+  #   marker 15 天未更新，14913 个文件的缺口永不收敛。
+  #   改用 _pp_done_set（真正交回结果）后，未完成的对下轮被优先服务。
   local _resume=-1
   for ((_k = 0; _k < n; _k++)); do
     idx=$(( (start + _k) % n ))
-    [ -z "${_started[$idx]:-}" ] && { _resume=$idx; break; }
+    [ -z "${_pp_done_set[$idx]:-}" ] && { _resume=$idx; break; }
   done
   [ "$_resume" -lt 0 ] && _resume=$start
   if [ "$rotation_enabled" -eq 1 ] && [ "$real_pass" -eq 1 ]; then
