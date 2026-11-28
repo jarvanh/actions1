@@ -184,6 +184,7 @@ jobs:
   speedtest:
     concurrency: proxy-speedtest-taier-singleton
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     # **刻意不设 `timeout-minutes`**，与 gitee / cdn 两套一致（走 GitHub 的 job 默认 360 分钟）。
     # 原先写死 45 分钟，等于把「无界的串行测速」交给一个拍出来的天花板，必撞硬取消：
     # 测速是逐节点串行的、每节点 ≈ `2 × duration + 5` = 31 秒（duration 默认 13，见

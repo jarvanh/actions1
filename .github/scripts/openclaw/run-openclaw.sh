@@ -44,12 +44,6 @@ normalize_openclaw_version() {
   printf '%s\n' "${1:-}" | tr -d '[:space:]' | grep -oE '^[0-9]{4}\.[0-9]+\.[0-9]+$' || true
 }
 
-read_openclaw_version_file() {
-  local file="$1"
-  if [ -s "$file" ]; then
-    normalize_openclaw_version "$(head -n 1 "$file" 2>/dev/null || true)"
-  fi
-}
 
 # 版本历史（2026-11-28）：known-good 不再只存一行裸版本。
 # 背景：一次 build 失败的 fallback 选中版本 == 当前失败版本（都是 2026.11.10），
@@ -468,7 +462,7 @@ else
 
     TARGET_VERSION="$(resolve_fallback_openclaw_version || true)"
     if [ -z "$TARGET_VERSION" ]; then
-      fail_startup "No fallback OpenClaw version found. Checked $KNOWN_GOOD_VERSION_FILE and .meta.lastTouchedVersion."
+      fail_startup "No fallback OpenClaw version found. Checked $OPENCLAW_VERSION_HISTORY_REMOTE (dropbox), $KNOWN_GOOD_VERSION_FILE and .meta.lastTouchedVersion."
     fi
     echo "✅ Selected fallback OpenClaw version: $TARGET_VERSION"
 

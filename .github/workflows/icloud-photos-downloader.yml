@@ -18,6 +18,7 @@ jobs:
     # 数据库本地化后各 runner 持有独立副本，并发运行会互相覆盖配置（脑裂）
     concurrency: openlist-singleton
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: rclone-install

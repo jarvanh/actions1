@@ -130,9 +130,9 @@ emit_pwsh() {
         # 首个分节紧跟分隔线不补空行；分节 emoji 不与标题 emoji 重复
         $msg = "🖥️ <标题>`n$TG_SEP`n" +
           "🔐 <分节名> · 3`n" +
-          "  ├─ 地址：<code>$(Esc-Html $Env:ADDR)</code>`n" +
-          "  ├─ 用户：<code>runneradmin</code>`n" +
-          "  └─ 密码：<code>$(Esc-Html $Env:PASSWORD)</code>"
+          "<code>  ├─ </code>地址：<code>$(Esc-Html $Env:ADDR)</code>`n" +
+          "<code>  ├─ </code>用户：<code>runneradmin</code>`n" +
+          "<code>  └─ </code>密码：<code>$(Esc-Html $Env:PASSWORD)</code>"
         $msg += "`n`nℹ️ <说明段，无 HTML 标签>"
         $footer = Get-TgFooter
         # Get-TgFooter 可能返回空（无 TG_RUN_URL 时降级），必须判空

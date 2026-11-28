@@ -18,6 +18,7 @@ jobs:
     # schedule / workflow_dispatch 等其余触发方式不受影响
     if: github.event_name != 'watch' || github.actor == 'jarvanh'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       actions: write
     steps:

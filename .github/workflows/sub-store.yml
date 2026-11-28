@@ -29,6 +29,7 @@ jobs:
     if: github.event_name != 'watch' || github.actor == 'jarvanh'
     concurrency: sub-store-singleton
     runs-on: ubuntu-latest
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: rclone-install
@@ -151,8 +152,8 @@ jobs:
 
       # ===== 自续触发（下轮接力）=====
       # 放在最后一步：数据已回传完才派下一轮，避免下一轮开机时读到半份数据。
-      # 三条判据（人工取消不接力 / 已有排队则跳过 / 开关关闭不接力）与统一日志都在
-      # .github/scripts/lib/self_retrigger.sh 里，与 emby 同源。
+      # 五条判据（开关关闭 / 人工取消 / 失败轮是否接力 / 已有排队 / 连续失败熔断）
+      # 与统一日志都在 .github/scripts/lib/self_retrigger.sh 里，与 emby 同源。
       - name: 自续触发（下轮接力）
         if: ${{ always() }}
         env:

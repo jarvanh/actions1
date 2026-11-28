@@ -16,32 +16,40 @@ import os, json, sys
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".flv", ".wmv", ".webm", ".m4v", ".ts"}
 
 
-def read_uploaded(uploaded_file: str) -> int:
-    """返回已上传条目数（只统计键数）。"""
+def read_uploaded(uploaded_file: str, target_dir: str | None = None) -> int:
+    """返回已上传条目数。
+
+    传入 target_dir 时只统计**仍存在于目标目录**的条目：台账只增不减，
+    若文件已被移走/清理，直接 len() 会把 pending 吞成 0（2026-11-28 修）。
+    """
     if not os.path.isfile(uploaded_file) or os.path.getsize(uploaded_file) == 0:
         return 0
+    names: list[str] = []
     try:
         with open(uploaded_file, "r", encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict) and isinstance(data.get("uploaded"), dict):
-            return len(data["uploaded"])
+            names = list(data["uploaded"])
         # 旧「直接对象」简写（没有 version/uploaded 包裹）。
         # 2026-11-26 审查：原实现「值全是 dict/None 就计数」，会把任意配置类对象
         # （如 {"a": {...}, "b": null}）误当台账，uploaded 虚高 ⇒ pending 被吞。
         # 收紧为「键名必须是视频文件名」才认，避免把别的 JSON 当台账。
-        if isinstance(data, dict):
+        elif isinstance(data, dict):
             entries = {k: v for k, v in data.items() if isinstance(v, dict)}
             if entries and all(os.path.splitext(k)[1].lower() in VIDEO_EXTS for k in entries):
-                return len(entries)
-        print(
-            f"[compute_video_stats] WARN: {uploaded_file} 不是可识别的 v1 台账格式，按 0 计",
-            file=sys.stderr,
-        )
+                names = list(entries)
+        if not names:
+            print(
+                f"[compute_video_stats] WARN: {uploaded_file} 不是可识别的 v1 台账格式，按 0 计",
+                file=sys.stderr,
+            )
     except json.JSONDecodeError:
         print(f"[compute_video_stats] WARN: {uploaded_file} JSON 解析失败", file=sys.stderr)
     except Exception as e:
         print(f"[compute_video_stats] WARN: 读取失败: {type(e).__name__}: {e}", file=sys.stderr)
-    return 0
+    if target_dir is not None:
+        names = [n for n in names if os.path.isfile(os.path.join(target_dir, n))]
+    return len(names)
 
 
 def read_corrupt(failed_file: str) -> dict:
@@ -104,7 +112,7 @@ def main():
                 video_files.append(f)
 
     uploaded_file = os.path.join(target_dir, "uploaded_videos.json")
-    uploaded_count = read_uploaded(uploaded_file)
+    uploaded_count = read_uploaded(uploaded_file, target_dir)
     corrupt = count_corrupt(
         target_dir, video_files, read_corrupt(os.path.join(target_dir, "failed_videos.json"))
     )

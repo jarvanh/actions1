@@ -35,6 +35,7 @@ jobs:
     # schedule / workflow_dispatch 等其余触发方式不受影响
     if: github.event_name != 'watch' || github.actor == 'jarvanh'
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     env:
       # 统一收尾区（tg_add_footer）: 运行日志链接 + 已运行时长（所有通知 step 继承）
       TG_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}

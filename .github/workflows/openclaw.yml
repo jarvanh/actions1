@@ -5122,7 +5122,11 @@ jobs:
               echo "[phase0] skip: $src 不存在"
               return 0
             fi
-            marker="$(tr -dc '0-9' < "$marker_file" 2>/dev/null | head -c 12)"
+            if [ -f "$marker_file" ]; then
+              marker="$(tr -dc '0-9' < "$marker_file" | head -c 12)"
+            else
+              marker=""
+            fi
             [ -n "${marker:-}" ] || marker=""
             if [ -n "$marker" ]; then
               echo "[phase0] base_marker=$marker ($(date -d "@$marker" '+%F %T' 2>/dev/null || echo '?'))"

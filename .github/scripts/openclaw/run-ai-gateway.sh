@@ -149,7 +149,8 @@ wait_api_ready() {
   local code
   for i in $(seq 1 "$tries"); do
     code=$(curl -s --connect-timeout 2 -o /dev/null -w "%{http_code}" http://127.0.0.1:20128/healthz || true)
-    if [ -n "$code" ] && [ "$code" -ge 100 ] && [ "$code" -lt 600 ]; then
+    # 只有 2xx/3xx 才算就绪：5xx 说明进程在但后端不可用，判绿会让降级链和告警全部失效。
+    if [ -n "$code" ] && [ "$code" -ge 200 ] && [ "$code" -lt 400 ]; then
       echo "✅ [$label] OmniRoute 已就绪 (HTTP ${code})"
       return 0
     fi
@@ -429,7 +430,8 @@ wait_clirelay_ready() {
   local code
   for i in $(seq 1 "$tries"); do
     code=$(curl -s --connect-timeout 2 -o /dev/null -w "%{http_code}" http://127.0.0.1:20128/ || true)
-    if [ -n "$code" ] && [ "$code" -ge 100 ] && [ "$code" -lt 600 ]; then
+    # 同 wait_api_ready：只有 2xx/3xx 才算就绪。
+    if [ -n "$code" ] && [ "$code" -ge 200 ] && [ "$code" -lt 400 ]; then
       echo "✅ [$label] 20128 已就绪 (HTTP ${code})"
       return 0
     fi

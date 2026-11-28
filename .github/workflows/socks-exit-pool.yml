@@ -11,7 +11,7 @@ name: socks-exit-pool
 
 on:
   schedule:
-    # 源节点按小时漂移，15 分钟足够跟上；仓库约定不用 */5（会被限流，见 docs/self-retrigger.md）
+    # 源节点按小时漂移，15 分钟足够跟上；本工作流不用 */5（会被限流，见 docs/self-retrigger.md；openclaw/subs-check 仍保留高频兜底）
     - cron: "*/15 * * * *"
   workflow_dispatch:
 
@@ -22,6 +22,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: 安装依赖

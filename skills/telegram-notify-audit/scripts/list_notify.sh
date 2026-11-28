@@ -380,8 +380,9 @@ def check():
     results = []   # (id, name, status, details, note)
     all_files = files()
 
-    def add(cid, name, bad, note=""):
-        results.append((cid, name, "FAIL" if bad else "PASS", bad, note))
+    def add(cid, name, bad, note="", skip=False):
+        # skip=True 用于依赖缺失、无法做该层检查的项：必须显示 SKIP，不能给 PASS（假绿）。
+        results.append((cid, name, "SKIP" if skip else ("FAIL" if bad else "PASS"), bad, note))
 
     # 1 粗体/斜体
     bad = []
@@ -519,7 +520,9 @@ def check():
             t = open(p, encoding="utf-8", errors="replace").read()
             if ANY_SEND.search(t) and "TG_RUN_URL" not in t:
                 bad.append(f"{p}: 有发送点但未注入 TG_RUN_URL")
-        add(8, "TG_RUN_URL 接线（文件级降级：未安装 PyYAML）", bad)
+        # 没有 PyYAML 时 step 级判据无法成立：标 SKIP，不能给 PASS（否则是假绿）。
+        # tests.yml 的 notify job 已安装 PyYAML；本地缺依赖时看这一行即可。
+        add(8, "TG_RUN_URL 接线（SKIP：未安装 PyYAML，无法做 step 级检查）", [], skip=True)
     else:
         for p in sorted(set(f for f in all_files if f.endswith((".yml", ".yaml")))):
             try:
@@ -778,7 +781,7 @@ def check():
     print()
     fails = 0
     for cid, name, status, details, note in results:
-        mark = {"PASS": "✅", "FAIL": "❌", "MANUAL": "👤"}[status]
+        mark = {"PASS": "✅", "FAIL": "❌", "MANUAL": "👤", "SKIP": "⏭️"}[status]
         print(f"{mark} [{cid:>2}] {name}")
         for d in details:
             print(f"        {d}")
@@ -786,7 +789,8 @@ def check():
             fails += 1
     print()
     print(f"结果: {sum(1 for r in results if r[2]=='PASS')} 项通过 · "
-          f"{fails} 项失败 · {sum(1 for r in results if r[2]=='MANUAL')} 项需人工")
+          f"{fails} 项失败 · {sum(1 for r in results if r[2]=='SKIP')} 项跳过 · "
+          f"{sum(1 for r in results if r[2]=='MANUAL')} 项需人工")
     if fails:
         print("提示: 第 7/13 项依赖语义判断，见 references/audit-checklist.md")
         sys.exit(1)

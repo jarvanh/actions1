@@ -17,6 +17,8 @@ jobs:
     # 2026-11-10：mount 层已由 .github/scripts/lib/fuse_apparmor.sh 适配 26.04，
     # 并在真实 26.04 runner 上验证四类挂载点全部通过（run 42730947602），用回 ubuntu-latest。
     runs-on: ubuntu-latest
+    timeout-minutes: 120
+    concurrency: pixivutil2-singleton
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: rclone-install

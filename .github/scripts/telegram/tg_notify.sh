@@ -252,11 +252,14 @@ tg_add_footer() {
   if [ -n "${TG_RUN_URL:-}" ]; then
     [ -n "$line" ] && line+=" · "
     line+="🔗 <a href=\"$(escape_html "${TG_RUN_URL}")\">运行日志</a>"
-    while [ $# -ge 2 ]; do
-      line+=" · 🔗 <a href=\"$(escape_html "$2")\">$(escape_html "$1")</a>"
-      shift 2
-    done
   fi
+  # 附加链接与「运行日志」解耦：规范只要求缺 TG_RUN_URL 时省略运行日志，
+  # 不省略调用方显式追加的链接（本地预览 / 漏注入 TG_RUN_URL 的 step 都要保留）。
+  while [ $# -ge 2 ]; do
+    [ -n "$line" ] && line+=" · "
+    line+="🔗 <a href=\"$(escape_html "$2")\">$(escape_html "$1")</a>"
+    shift 2
+  done
   [ -z "$line" ] && return 0
   # 收尾区规范形态 = 与正文间固定一个空行。对"正文是否以换行结尾"不作要求：
   # 缺尾换行时先补一个，否则下面的 \n 只是给正文末行收尾，空行会消失

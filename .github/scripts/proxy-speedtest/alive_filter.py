@@ -9,8 +9,10 @@
 也就是说瓶颈不在下载、不在鉴权、不在 TUN，而在**规模**：`lazy: false` 的 provider 健康检查
 压根没跑完，下游读快照时只看到最先出结论的一小撮。
 
-所以这一层负责把规模在上游压下去：发布前先自己起一个 mihomo（独立端口，绝不碰 19090 ——
-分片 runner 上可能同时有别的测速 job 在用），把节点当**若干分片 provider** 载入，等它们
+所以这一层负责把规模在上游压下去：发布前先自己起一个 mihomo（复用下游同款 19090
+控制器端口；启动前会终止同命令行的旧 mihomo 并等端口释放，避免与前一阶段抢端口。
+GitHub-hosted runner 每个 job 独占 VM，不存在跨 job 冲突；若改到同机并行环境需换独立端口），
+把节点当**若干分片 provider** 载入，等它们
 都得出过结论（`alive` 非空）再过滤，只把活节点交回去发布。这样下游 Gist 里就是几百个活
 节点，它们自己的健康检查能在秒级完成。
 
@@ -763,12 +765,9 @@ def _read_trial_log_after_init(provider_names, timeout=TRIAL_CONCLUSION_TIMEOUT)
             text = MIHOMO_LOG.read_text(encoding='utf-8', errors='ignore')
         except Exception:
             text = ''
-        # 判据保持「本批 Start 行数够不够」：装载前会 write_text('') 截断日志，
-        # 上一批的 Start 行不会残留（见 _trial_probe 的清空注释）；万一 mihomo 缓冲
-        # 写回旧行，本批行数对不上会走「不可信 → 原样放行」，不会误删节点。
-        # 2026-11-28 复核：曾尝试改成按 provider 名精确匹配，
-        # 但真实日志行形如 msg="Start initial provider <名>"（带引号）且调用方传 key，
-        # 精确匹配会永远等不到 → 整批超时放行，test_trial_load 直接失败，故保持原判据。
+        # 判据是「本批 provider 名都出现过」而不是「Start 行总数够」：装载前会
+        # write_text('') 截断日志，但 mihomo 缓冲可能写回旧行/兼容 provider 行，
+        # 数总数会被凑满；按名字精确匹配更稳（带/不带 trial- 前缀两种形态都认）。
         # 按本批 provider 名精确匹配：日志行形如 level=info msg="Start initial provider trial-b0000"，
         # 名字后可能跟一个收尾引号；调用方传的是 key（b0000），这里两种形态都认。
         # 比「数 Start 行总数」稳：旧行/兼容 provider 的行不会把本批凑满。
