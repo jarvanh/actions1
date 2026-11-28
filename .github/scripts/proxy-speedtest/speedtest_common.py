@@ -53,7 +53,13 @@ def load_env_file(path: pathlib.Path):
             if not line or line.startswith('#') or '=' not in line:
                 continue
             k, v = line.split('=', 1)
-            env[k.strip()] = v.strip()
+            k = k.strip()
+            if k.startswith('export '):
+                k = k[len('export '):].strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+                v = v[1:-1]
+            env[k] = v
     return env
 
 
@@ -105,6 +111,7 @@ _SENSITIVE_EXACT_KEYS = frozenset({
     'name', 'provider', 'type', 'node_type', 'owner',
     'proxy_obj', 'source_entry', 'source_id', 'share_link_match',
     'id', 'raw_url', 'html_url',
+    'gist_id', 'sub_url', 'gist_html_url',
 })
 
 # 带 userinfo 凭据的 URL（如 https://owner:TOKEN@gitee.com/...），
@@ -497,9 +504,6 @@ def build_subscription_yaml_text(results: list, min_megabit: int = DEFAULT_MIN_M
     return build_mihomo_yaml_text(results, speedtest_mode, min_megabit=min_megabit)
 
 
-def build_share_link_text(results: list, min_megabit: int = DEFAULT_MIN_MEGABIT, mode: str = ''):
-    return build_subscription_yaml_text(results, min_megabit=min_megabit, mode=mode)
-
 
 # ---------------------------------------------------------------------------
 # 经代理的 HTTP 延迟探测（cdn 延迟目标 / gitee.com 握手体验，口径一致）
@@ -749,6 +753,10 @@ def send_telegram(env, text, tier=''):
         if body is None:
             body = e.read().decode('utf-8', 'replace')
         return {'sent': False, 'reason': body[:200]}
+    except RuntimeError as e:
+        # _post 在 429 重试 5 次后 raise RuntimeError。通知层是 fire-and-forget，
+        # 不能让异常冒泡把已经完成的测速/发布结果一起带走。
+        return {'sent': False, 'reason': str(e)}
     if res.get('ok'):
         return {'sent': True, 'response': res}
     # 失败一律带 reason（规范 · 发送层：'sent': False 时 reason 是响应体）。

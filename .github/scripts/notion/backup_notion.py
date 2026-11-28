@@ -48,6 +48,18 @@ def is_notion_host(url: str) -> bool:
     )
 
 
+def redact_url(url: str) -> str:
+    """日志脱敏：去掉 URL 的 query/fragment，只保留 scheme://host/path。
+
+    导出链接的 query 含 signature/expirationTimestamp，等同短期凭据；公开仓库的
+    Actions 日志对所有登录用户可见，不能原样落盘。
+    """
+    parts = urlsplit(url)
+    if not parts.scheme or not parts.netloc:
+        return "<url>"
+    return f"{parts.scheme}://{parts.netloc}{parts.path}"
+
+
 def unwrap_record(record: dict[str, Any]) -> dict[str, Any]:
     value = record.get("value") or {}
     nested = value.get("value")
@@ -228,18 +240,30 @@ class NotionExportClient:
 
     def download(self, url: str, destination: Path) -> None:
         """下载导出链接：仅对 Notion 自有域名携带 Cookie（file.notion.com
-        缺少 file_token 会返回 403），外部域名显式清空以避免凭据外泄。"""
-        with self.session.get(
-            url,
-            stream=True,
-            timeout=self.download_timeout,
-            headers={"Cookie": self.cookie_header if is_notion_host(url) else ""},
-        ) as response:
-            response.raise_for_status()
-            with destination.open("wb") as handle:
-                for chunk in response.iter_content(chunk_size=1024 * 1024):
-                    if chunk:
-                        handle.write(chunk)
+        缺少 file_token 会返回 403），外部域名显式清空以避免凭据外泄。
+
+        异常消息必须先脱敏：requests 的 HTTPError 会把完整 URL（含 signature /
+        expirationTimestamp）拼进 str()，而 LOG.exception 会把它写进公开仓库的
+        Actions 日志。这里只保留状态码 + 去掉 query 的 URL。
+        """
+        try:
+            with self.session.get(
+                url,
+                stream=True,
+                timeout=self.download_timeout,
+                headers={"Cookie": self.cookie_header if is_notion_host(url) else ""},
+            ) as response:
+                response.raise_for_status()
+                with destination.open("wb") as handle:
+                    for chunk in response.iter_content(chunk_size=1024 * 1024):
+                        if chunk:
+                            handle.write(chunk)
+        except requests.RequestException as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            raise RuntimeError(
+                f"download failed: status={status if status is not None else 'n/a'} "
+                f"url={redact_url(url)}"
+            ) from None
 
     @staticmethod
     def verify(path: Path) -> tuple[int, str]:

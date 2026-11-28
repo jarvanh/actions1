@@ -127,16 +127,15 @@ CF 段表在每轮**运行时实时拉取**（fetch_cf_cidrs 打官方 ips API�
                            发布目标 Gist（复用共享层 update_gist 的既有约定）
 
 输出（写入 ${GITHUB_OUTPUT}，供编排工作流传给测速工作流）：
-  sub_url / count / parsed_count / deduped_count / alive_count / gists_scanned /
-  gist_html_url / gist_id
+  sub_url / count / parsed_count / deduped_count / alive_count / gists_scanned
 
-  ⚠️ `sub_url` / `gist_html_url` / `gist_id` 的实际值里含 gist id，而
+  注：`gist_html_url` / `gist_id` **不写入** GITHUB_OUTPUT（2026-11-28 核对代码后删掉
+  了头部旧声明）；`sub_url` 虽写入，但实际值含 gist id，而
   `PROXY_SPEEDTEST_GISTNODES_GIST_ID` 正是一个**注册过的 secret**（其值就是这个 id）——
   GitHub 见到 output 里出现与已注册 secret 相同的字符串，会**把整个 output 丢掉**并留
-  `Skip output 'X' since it may contain secret.`。所以这三个 output 名义上存在、实际恒为空，
-  下游拿到空值就会 fallback 到仓库 secret（实测 run 34956069334：订阅源退回用户自己的机场、
-  结果写进另一个泰尔测速的 Gist）。
-  编排工作流因此**不读这三个 output**，改为传布尔开关 `use_gistnodes_source` /
+  `Skip output 'X' since it may contain secret.`。下游拿到空值就会 fallback 到仓库 secret
+  （实测 run 34956069334：订阅源退回用户自己的机场、结果写进另一个泰尔测速的 Gist）。
+  编排工作流因此**不读 `sub_url`**，改为传布尔开关 `use_gistnodes_source` /
   `result_gist_id_from_gistnodes`，由被调工作流从自己的 secrets 取 gist id 并调
   `speedtest_common.resolve_gist_raw_url()` 现取 raw URL（见 proxy-speedtest-gistnodes.yml
   的「接线」注释与 docs/proxy-speedtest-gistnodes.md）；
@@ -1541,7 +1540,7 @@ def main():
           + (f'（试装剔除 {trial_report["removed"]}）'
              if trial_report and trial_report.get('removed') else '')
           + f'，{stats["subs_created"]} 个订阅经 Sub-Store 去重，'
-          f'订阅 raw: {sub_url or "(dry-run)"}')
+          f'订阅已发布: {"yes" if sub_url else "no(dry-run)"}')
 
 
 if __name__ == '__main__':
