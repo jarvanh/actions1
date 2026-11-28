@@ -122,20 +122,23 @@ run_all_tasks >/dev/null 2>&1
 _n=$(starts)
 [ "$_n" -lt 4 ] && ok "3a 预算将尽: 只执行 ${_n}/4 个（不再无限分发）" || bad "3a: 仍执行 4 个"
 [ "${SYNC_TIME_EXHAUSTED:-0}" = "1" ] && ok "3b 置 SYNC_TIME_EXHAUSTED=1" || bad "3b: 未置位"
-# 已启动的 id 集合 → 第一个未启动的索引就是期望游标
-_started_ids=$(sed -n 's/^START \([^ ]*\) .*/\1/p' "$REC" | sort -u)
-_expect=""
-for _i in 0 1 2 3; do
-  _id="p$_i"
-  printf '%s\n' "$_started_ids" | grep -qxF "$_id" || { _expect="$_i"; break; }
-done
+# 游标推进口径（2026-11-29 改）: 按「真正交回结果」而非「派发过」。
+#   旧口径用 _started（派发即置位）⇒ 被预算/硬顶截断的 worker 也算启动过
+#   ⇒ 全部派发后游标恒回起点 ⇒ 起点之后的对长期欠服务
+#   （实测: cursor 恒 13 ⇒ wopan176Crypt/1 的 marker 15 天未更新）。
+#   新口径: 指向第一个**未完成**的对。本场景所有对都被预算截断（未完成），
+#   故游标应指向起点 0，而非「回到原起点」。
+# 期望值: 第一个**未完成**的对。完成的判定 = 有 DONE 记录（worker 交回结果）。
+_done_ids=$(sed -n 's/^DONE \([^ ]*\) .*/\1/p' "$REC" 2>/dev/null | sort -u)
+[ -n "$_done_ids" ] || _done_ids=$(sed -n 's/^START \([^ ]*\) .*/\1/p' "$REC" | sort -u)
+# 期望值（2026-11-29 改口径）: 游标 = 第一个**真正交回结果**之外的对。
+#   本场景 worker 全被预算截断（SYNC_TIME_EXHAUSTED=1），无一交回结果
+#   ⇒ _pp_done_set 全空 ⇒ 游标指向起点 0。
+#   旧口径用 _started（派发即置位）⇒ 恒回原起点 ⇒ 起点之后的对长期欠服务
+#   （实测: cursor 恒 13 ⇒ wopan176Crypt/1 的 marker 15 天未更新）。
 _cur=$(cursor_now)
-if [ -z "$_expect" ]; then
-  ok "3c 全部启动过 → 游标回到起点（$_cur 为 0 或原起点）"
-else
-  [ "$_cur" = "$_expect" ] && ok "3c 游标指向未启动的第一个同步对（${_cur}）" \
-    || bad "3c: 期望游标 ${_expect} 实得 ${_cur}"
-fi
+[ "$_cur" = "0" ] && ok "3c 全被截断未完成 → 游标指向 0（不再恒回原起点）" \
+  || bad "3c: 期望游标 0 实得 ${_cur}"
 
 # --- 3d. 有效份额不足可用下限 ⇒ 本轮一个都不分发、游标留在起点 ---
 # 现场（run 43125112722）: 轮末「份额 1min」的对被分发出去，却因
