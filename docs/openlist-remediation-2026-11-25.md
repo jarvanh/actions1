@@ -43,7 +43,7 @@
 
 ```bash
 # 全量回归（干净 worktree）
-bash .github/scripts/openlist/tests/test_*.sh     # 78 个测试脚本（2026-11-28 现数；用 `ls tests/test_*.sh | wc -l` 复核）
+bash .github/scripts/openlist/tests/test_*.sh     # 测试脚本数量以 `ls tests/test_*.sh | wc -l` 为准（2026-11-29 现数 81）
 
 # 新代码轮的生产验证（一条命令给 8 项结论）
 bash .github/scripts/openlist/verify_new_code_round.sh <run_id>

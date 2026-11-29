@@ -68,7 +68,7 @@ proxy-speedtest/            测速结果数据
 `openlist.yml` 工作流的脚本实现：把 OneDrive 源端同步到 OpenList 挂载的多个网盘（crypt 加密后端），
 并处理网盘侧的各种故障（假成功、405/8005、名长超限、423 锁等）。
 
-主体为 bash 函数库，另有 `.py` / `.jq` 辅助程序；由 `load_all.sh` 统一加载。**`load_all.sh` 加载链内的同步模块**不含可执行入口，运行入口是 workflow 的 `run_mode`；诊断/运维族（`diag_*`、`fix_check`、`cleanup_legacy_marker_entries`、`reset_markers`、`verify_new_code_round`）是 workflow 直接执行的独立入口，自带 `#!/bin/bash` 与入参/退出码契约。
+主体为 bash 函数库，另有 `.py` / `.jq` 辅助程序；由 `load_all.sh` 统一加载。**`load_all.sh` 加载链内的同步模块**不含可执行入口，运行入口是 workflow 的 `run_mode`；诊断/运维族（`diag_*`、`fix_check`、`cleanup_legacy_marker_entries`、`reset_markers`）是 workflow 直接执行的独立入口；`verify_new_code_round` 是手工运维脚本（按 run_id 拉日志核对，不接 workflow），同样自带 `#!/bin/bash` 与入参/退出码契约。
 
 > 注：脚本注释中的「§N.N」引用一律指归档计划文档
 > `docs/archive/openlist-remediation-plan-2026-09-13.md` 的章节编号
@@ -101,7 +101,7 @@ proxy-speedtest/            测速结果数据
 | **task** | `task_preview.sh` | 任务预览（大小估算、跳过预判、未传量估算） |
 | | `task_engine.sh` | 任务注册表与编排（分批、轮转、阶段行生产 + 子任务分发前注入父级守卫，防「父级已修被子目录 sync 删」） |
 | **基础** | `utils.sh` | 通用工具（格式化、日志判定、`_norm_rel_path` 读取侧路径归一化（`./` 污染兜底）；转义/树形渲染已收敛到 `telegram/tg_notify.sh`） |
-| | `telegram.sh` | Telegram 进度面板（`send_telegram_message` + 删旧发新维护 message_id；排版/发送 source 真源） |
+| | `telegram.sh` | Telegram 进度面板（`send_telegram_message` + 删旧发新维护 message_id）；排版/发送真源在 `telegram/tg_notify.sh` |
 | | `load_all.sh` | 统一加载入口（L0 通知真源 → L6 分层；注释含 §N.N 引用指引） |
 | **诊断**（`openlist-diag.yml` 调用） | `diag_common.sh` | 诊断族公共函数（`say/sec/http_code_of/is_409/_mk`） |
 | | `diag_backend.sh` | 后端可写性总诊断：多组写探针（挂载根/任务子路径/并发/大文件阶梯）+ 容器日志原始 `rsp_code` dump |
@@ -112,8 +112,9 @@ proxy-speedtest/            测速结果数据
 | | `diag_escape_probe.sh` | 兜底目录跳出故障子树可行性（上跳可写层 + 归位路径） |
 | | `diag_409_semantics.sh` | 409 语义验证（幂等 vs 真故障）+ 短名改回原名是否蒸发 |
 | | `diag_reject.sh` | 拒收归因（按内容 vs 按文件名/状态；三组对照 + 重启取真值） |
-| **运维**（独立 workflow 调用） | `fix_check.sh` | 修复能力定点验证（对指定文件跑生产同款修复管线，逐文件判 fixed/fake_success/failed；`openlist-fix-check.yml`） |
+| **运维**（独立 workflow / 手工调用） | `fix_check.sh` | 修复能力定点验证（对指定文件跑生产同款修复管线，逐文件判 fixed/fake_success/failed；`openlist-fix-check.yml`） |
 | | `cleanup_legacy_marker_entries.sh` | 旧格式 marker 条目一次性清理（dry-run 默认，`--apply` 生效；`openlist-marker-cleanup.yml`） |
+| | `verify_new_code_round.sh` | 新代码轮生产验证清单（手工执行：`bash .github/scripts/openlist/verify_new_code_round.sh <run_id>` 拉日志核对；不接 workflow） |
 
 辅助程序：`get_storage_addition.py`（从 db 读存储配置）、
 `scan_fix_signatures.py`（marker 丢失时反推修复条目）、`restore_info.jq`（还原方式分类）。
@@ -122,7 +123,7 @@ proxy-speedtest/            测速结果数据
 
 ## 命名约定
 
-**文件名**：`<领域>_<职责>.sh`，见上表五域。
+**文件名**：`<领域>_<职责>.sh`，见上表（`rclone`/`openlist`/`sync`/`file`/`task` 五个代码域，另有基础/诊断/运维）。
 
 **函数名**：
 
@@ -924,7 +925,7 @@ cd .github/scripts/openlist
 for t in tests/*.sh; do bash "$t"; done
 ```
 
-78 个测试脚本（`ls .github/scripts/openlist/tests/test_*.sh | wc -l` 现数；不要再写死旧数字），覆盖轮转、批次巩固、修复管线优化、修复日志区段头提取、写探针判死信号键口径
+测试脚本数量以 `ls .github/scripts/openlist/tests/test_*.sh | wc -l` 为准（当前 81 个；不要再写死旧数字），覆盖轮转、批次巩固、修复管线优化、修复日志区段头提取、写探针判死信号键口径
 与周期性重探（F22：到期/未到期/关闭/脏值）、405 快速失败（F10：阈值边界/409 不误计）、
 8005 重试前的写探针短路、
 目录可写性预检（含假成功目录）与短哈希目录兜底、预览 diff、跳过窗口的预览
@@ -1514,7 +1515,7 @@ local _succ_root="\$(_task_backend_root_of "\$_hb_dst" 2>/dev/null || true)"
 **教训（第 4 条纪律）**: 用脚本改写 shell 时，必须对产出做字节级核验（`od -c` / `grep -F`），
 不能只 `bash -n` —— 语法检查发现不了「转义后语义变了」这种错误。
 
-### 7.22 交付清单更新：12 项改动（2026-11-28 22:30Z）
+### 7.22 交付清单更新：12 项改动（截至 2026-11-28 22:30Z；第 13 项见 7.24）
 
 7.19 记录的是 9 项，此后新增 3 项，最终 12 项:
 
