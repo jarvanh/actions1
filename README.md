@@ -1676,7 +1676,7 @@ local _succ_root="\$(_task_backend_root_of "\$_hb_dst" 2>/dev/null || true)"
 |---|---|---|
 | `cursor` | 恒 13（7h+ 不动）| 11（会推进）|
 | `wopan176Crypt/1/1024j/视频` 子目录 | 15 天零活动 | 10:10/10:13/10:16/10:19 每 3 分钟一个 |
-| 子目录同步结果 | — | `Ashley Cassie` 02:15:56 成功、`Amber Wang` 02:13:13 成功，均 `ref=-`（零缺口）|
+| 子目录同步结果 | — | ~~`Ashley Cassie` 02:15:56 成功~~ **（已更正：那些 marker 的 dest_path 实为 `baidupanCrypt`，见 7.27）** |
 
 **已知限制（未修，主动记录）**:
 
