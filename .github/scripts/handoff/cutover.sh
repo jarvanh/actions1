@@ -299,7 +299,7 @@ for _i in $(seq 1 $(( HANDOFF_SERVING_WAIT_SEC / 5 ))); do
         while [ "$_aiwait" -lt 180 ]; do
           _af="$(rclone cat "${HANDOFF_REMOTE_DIR%/}/ai-fetch.json" 2>/dev/null | jq -r '.ai_fetch // empty' 2>/dev/null)"
           case "$_af" in
-            done|giveup|timeout)
+            done|giveup|timeout|skipped)
               echo "✅ [cutover] AI 传输已收尾（ai_fetch=$_af，等待 ${_aiwait}s）"
               break ;;
           esac

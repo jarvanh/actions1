@@ -70,7 +70,7 @@ while :; do
         [ "$_ai_ts" -gt "$ref" ] && _ai_ready=$(( _ai_ts - ref ))
       fi
       [ "$_ai_ready" -gt 0 ] && echo "★ AI 网关恢复：旧轮停机 → OmniRoute 就绪 = ${_ai_ready}s"
-      _ai="Dropbox 回退"; [ -f /tmp/handoff-ai-fast.ok ] && _ai="rsync 直装"
+      _ai="$(handoff_ai_source_label)"
       bash "$here/handoff-notify.sh" full "downtime=$_total" "ai=$_ai" "ai_ready=${_ai_ready}" \
         "run=${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID:-0}" || true
     else

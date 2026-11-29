@@ -114,6 +114,31 @@ handoff_old_archives_done() { # <old_run 期望值>
   printf '%s' "${v:-false}"
 }
 
+# AI 数据来源标签：给交接通知用，区分「成功 / 明确失败 / 因网关已起而跳过 / 仍在传」。
+# 不能只看 fast.ok，否则 ai-fetch 还在 600s 预算内传输时也会被误报成「回退」。
+handoff_ai_source_label() { # [final|pending]
+  local reason stage="${1:-final}"
+  if [ -f /tmp/handoff-ai-fast.ok ]; then
+    printf 'rsync 直装'
+    return 0
+  fi
+  if [ -s /tmp/handoff-ai-fail.reason ]; then
+    reason="$(head -n 1 /tmp/handoff-ai-fail.reason 2>/dev/null | tr -d '\r' || true)"
+    printf 'Dropbox 回退（%s）' "${reason:-unknown}"
+    return 0
+  fi
+  if [ -s /tmp/handoff-ai-skip.reason ]; then
+    reason="$(head -n 1 /tmp/handoff-ai-skip.reason 2>/dev/null | tr -d '\r' || true)"
+    printf 'Dropbox 启动（直取已跳过：%s）' "${reason:-AI 网关已就绪}"
+    return 0
+  fi
+  if [ "$stage" = "pending" ]; then
+    printf '恢复中（直取进行中）'
+  else
+    printf 'Dropbox 启动（直取未就绪，后台继续）'
+  fi
+}
+
 handoff_new_json() { # <state>
   printf '{"protocol":%d,"role":"new","old_run":%s,"successor_run":%s,"state":"%s","ts":%s}' \
     "$HANDOFF_PROTOCOL" "${HANDOFF_OF:-0}" "${GITHUB_RUN_ID:-0}" "$1" "$(date +%s)"

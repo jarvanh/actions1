@@ -50,10 +50,24 @@ else
   _TAKEOVER_TS=$(( $(date +%s) - 600 ))   # 拿不到 cutoff：宽松回退 10 分钟
 fi
 echo "$_TAKEOVER_TS" > /tmp/handoff-ai-baseline-ts 2>/dev/null || true
-rm -f "$AI_PAYLOAD_DIR/dump.rc" "$AI_PAYLOAD_DIR/omnivol.tar" "$AI_PAYLOAD_DIR/omnideploy.tar"
+rm -f "$AI_PAYLOAD_DIR/dump.rc" "$AI_PAYLOAD_DIR/omnivol.tar" "$AI_PAYLOAD_DIR/omnideploy.tar" \
+  /tmp/handoff-ai-fail.reason /tmp/handoff-ai-skip.reason
 # 同时清掉上一轮的远程收尾信号（否则旧 VM 会在等待里秒读 done/giveup → 提前关 rsyncd）
 rclone deletefile "${HANDOFF_REMOTE_DIR%/}/ai-fetch.json" >/dev/null 2>&1 || true
 echo "[$(date '+%F %T')] ai-fetch 本轮基线 ts=${_TAKEOVER_TS}（早于此的 dump.rc 视为上一轮残留）"
+
+# 网关已用 Dropbox 归档起来时，直取再快也没有消费方：直接收尾，省带宽。
+# 必须在每次 rsync 尝试前检查 —— ai-fetch 是后台进程，AI 网关可能随时先就绪。
+_ai_fetch_skip_if_gateway_ready() {
+  [ -f /tmp/ai-gateway-started ] || return 1
+  echo "⏹️ [ai-fetch] AI 网关已启动（Dropbox 归档），停止直取以省带宽"
+  echo "AI 网关已用 Dropbox 归档启动" > /tmp/handoff-ai-skip.reason
+  local nf=/tmp/handoff-new-ai-fetch.json
+  printf '{"ai_fetch":"skipped","ts":%s}' "$(date +%s)" > "$nf" 2>/dev/null || true
+  rclone copyto "$nf" "${HANDOFF_REMOTE_DIR%/}/ai-fetch.json" >/dev/null 2>&1 || true
+  rm -f "$nf"
+  exit 0
+}
 
 # ── Phase 2b 快路径：取「裸卷 dump」并装进同名卷 ──
 # 旧轮在交出瞬间停 AI 栈后直接 tar 卷（不做 VACUUM/压缩，10-20s 完成），
@@ -66,6 +80,7 @@ echo "[$(date '+%F %T')] ai-fetch 本轮基线 ts=${_TAKEOVER_TS}（早于此的
 _deadline=$(( $(date +%s) + 600 ))
 _i=0
 while [ "$(date +%s)" -lt "$_deadline" ]; do
+  _ai_fetch_skip_if_gateway_ready || true
   _i=$((_i + 1))
   if timeout 300 rsync -a --partial --timeout=60 \
       "rsync://${OLD_TS_IP}:${HANDOFF_RSYNC_PORT}/ai/" "$AI_PAYLOAD_DIR/" >/dev/null 2>&1 \
