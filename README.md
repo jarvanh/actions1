@@ -1697,3 +1697,42 @@ local _succ_root="\$(_task_backend_root_of "\$_hb_dst" 2>/dev/null || true)"
 
 **若将来出现「某对永久失败」时的处理**: 给并行路径补 `_rot_attempts` 累加与阀门
 （连续 N 轮未完成 → 强制后移游标），与串行路径对齐。
+
+### 7.27 第三次同类误判：只看文件名不查 dest_path（2026-11-29）
+
+**错误**: 观察到 `task1_1024j_视频_合集_李宗瑞_*` marker 密集更新（10:10~10:37），
+据此报告「`wopan176Crypt/1` 子树恢复同步、游标修复效果显现」。
+
+**事实**: 那些 marker 的 `dest_path` 是 `openlist:baidupanCrypt/1/...`，**不是** `wopan176Crypt/1/...`。
+
+**根因**: `task1` 与 `task1-baidupan` 两个同步对的 marker **文件名前缀相同**
+（都是 `task1_1024j_...`），只有 `dest_path` 字段能区分。我只看了文件名。
+
+**用权威字段复核后的真实状态**:
+
+| 检查（按 dest_path 过滤）| 结果 |
+|---|---|
+| 最近 5 个活跃 marker 的后端 | `wopan175`、`baidupanCrypt`×3、空 |
+| `wopan176Crypt` 活动 | **零** |
+| `wopan176Crypt/1/1024j/视频` 父 marker mtime | **11-26**（3 天前）|
+| `backend_dead_weak.json` | `wopan176Crypt` streak=**2** |
+| `storage_alert.json` | `{}`（API 层无告警）|
+
+⇒ 结论: `wopan176Crypt` **API 层正常、数据面间歇失败**（streak=2 被判死 2 次）。
+预检失败会在写 marker 之前短路 ⇒ marker 零更新是「后端不可用被跳过」的结果，
+**不是**「游标没轮到」。即缺口停滞主因是**后端可用性**，不是轮转。
+游标修复（67e7743）代码正确（测试 8/8 + 13/13），但**未产生预期效果**（该结论撤回）。
+
+**三次同类误判的共同模式**:
+
+| # | 误判 | 用间接标识代替了权威字段 |
+|---|---|---|
+| 1 | `grep '^concurrency:'` 返回空 ⇒ 判定「无配置」⇒ 改坏生产 3.5h | 带锚点的 grep 代替完整检索 |
+| 2 | `backend_dead.json` 报 `directory not found` ⇒ 判定「rclone 账号不同」| 单一错误信息代替交叉验证 |
+| 3 | marker 文件名前缀相同 ⇒ 判定「wopan176Crypt 在同步」| 文件名代替 `dest_path` 字段 |
+
+**纪律（第 6 条）**:
+> 任何「某对象处于某状态」的判断，必须用**权威字段**验证，不能用间接标识推断：
+> - 判断后端/同步对归属 ⇒ 读 `dest_path`，不能看 marker 文件名;
+> - 判断配置是否存在 ⇒ 完整检索（不带锚点）+ 交叉验证;
+> - 判断文件是否存在 ⇒ 区分「不存在」与「读取失败」。
