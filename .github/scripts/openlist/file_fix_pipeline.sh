@@ -1,3 +1,14 @@
+# 依赖 sync_engine.sh 的 _safe_tmp_base（长 task_name 会拼出 >255 字节文件名）。
+# 单独加载本文件时兜底定义，防函数缺失把路径拼成 "/tmp/_xxx" 撞名。
+if ! declare -F _safe_tmp_base >/dev/null 2>&1; then
+  _safe_tmp_base() {
+    local _n="${1:-}"; local _t="${_n:0:60}"; local _h
+    _h=$(printf '%s' "$_n" | md5sum 2>/dev/null | cut -c1-8)
+    [ -n "$_h" ] || _h="nohash00"
+    printf '%s_%s' "$_t" "$_h"
+  }
+fi
+
 #!/bin/bash
 # ===== OpenList 同步工具 — 缺失文件修复管线编排 =====
 #
@@ -586,7 +597,7 @@ _exhausted_ledger_prune() {
 _sync_fixed_files_exclusion() {
   if [[ "$dest_path" == openlist:* ]]; then
     _load_marker_fixed_files "$source_path" "$dest_path" "$task_name"
-    local fixed_exclude_file="/tmp/${task_name}_fixed_exclude_${BASHPID:-$$}.txt"
+    local fixed_exclude_file="/tmp/$(_safe_tmp_base "$task_name")_fixed_exclude_${BASHPID:-$$}.txt"
     : > "$fixed_exclude_file"
     local _fx_orig _fx_alt _fx_method
     while IFS=$'\t' read -r _fx_orig _fx_alt _fx_method; do
@@ -707,7 +718,7 @@ _bulk_fold_record_landed() {
   done < "$_land_file"
 
   # 源端尺寸一次取回（逐文件 rclone size 会退化成 N 次往返，正是要避免的）
-  local size_json="/tmp/${task_name}_bulkfold_size_${hash8}_${BASHPID:-$$}.json"
+  local size_json="/tmp/$(_safe_tmp_base "$task_name")_bulkfold_size_${hash8}_${BASHPID:-$$}.json"
   rclone lsjson "${source_path}/${dir_rel}" --files-only --no-mimetype --no-modtime \
     --retries 1 --timeout "${OPENLIST_RCLONE_LISTING_TIMEOUT:-900s}" > "$size_json" 2>/dev/null \
     || echo '[]' > "$size_json"
@@ -721,7 +732,7 @@ _bulk_fold_record_landed() {
   rm -f "$size_json"
 
   local ok_n=0 mf
-  local _fold_entries="/tmp/${task_name}_bulkfold_entries_${hash8}_${BASHPID:-$$}.ndjson"
+  local _fold_entries="/tmp/$(_safe_tmp_base "$task_name")_bulkfold_entries_${hash8}_${BASHPID:-$$}.ndjson"
   : > "$_fold_entries"
   while IFS= read -r mf; do
     [ -n "$mf" ] || continue
@@ -831,7 +842,7 @@ _sync_bulk_hash_dir_fold() {
 
   # 目录分组: dirname → 该目录直属缺失文件数，按文件数降序（先啃最划算的）
   # 只取直属文件（子目录的文件归它自己那组，分组与 sync 的目录级粒度一致）
-  local dir_counts="/tmp/${task_name}_bulkfold_dirs_${BASHPID:-$$}.txt"
+  local dir_counts="/tmp/$(_safe_tmp_base "$task_name")_bulkfold_dirs_${BASHPID:-$$}.txt"
   awk '{
     n = split($0, p, "/")
     if (n <= 1) next
@@ -845,10 +856,10 @@ _sync_bulk_hash_dir_fold() {
   local temp_dir="temp_bulkfold_${BASHPID:-$$}"
   mkdir -p "$temp_dir" 2>/dev/null || true
 
-  local folded_files="/tmp/${task_name}_bulkfold_done_${BASHPID:-$$}.txt"
+  local folded_files="/tmp/$(_safe_tmp_base "$task_name")_bulkfold_done_${BASHPID:-$$}.txt"
   : > "$folded_files"
   # 折叠时列表读空的目录（dir_rel / hash8 / hash_dst / 期望条数），供末尾延迟复核
-  local pending_fold="/tmp/${task_name}_bulkfold_pending_${BASHPID:-$$}.txt"
+  local pending_fold="/tmp/$(_safe_tmp_base "$task_name")_bulkfold_pending_${BASHPID:-$$}.txt"
   : > "$pending_fold"
   local dirs_done=0
 
@@ -917,7 +928,7 @@ _sync_bulk_hash_dir_fold() {
       continue
     fi
 
-    local fold_log="/tmp/${task_name}_bulkfold_${hash8}_${BASHPID:-$$}.log"
+    local fold_log="/tmp/$(_safe_tmp_base "$task_name")_bulkfold_${hash8}_${BASHPID:-$$}.log"
     # --max-depth 1 不能省: 递归会把子目录也搬进短哈希目录（hash/sub/003.jpg），
     # 但记账只认本目录的直属文件 —— 那些子目录文件会变成"落了盘却没 marker 记录"
     # 的幽灵条目，还原时无从映射。子目录由它自己那一组负责折叠（文件数不达标
@@ -933,7 +944,7 @@ _sync_bulk_hash_dir_fold() {
 
     # 落盘校验以目标端实际列出的文件为准，不认 rclone 退出码:
     # 假成功是这套体系的头号敌人（sync 报成功但后端没落盘实测多次）
-    local landed="/tmp/${task_name}_bulkfold_land_${hash8}_${BASHPID:-$$}.txt"
+    local landed="/tmp/$(_safe_tmp_base "$task_name")_bulkfold_land_${hash8}_${BASHPID:-$$}.txt"
     # 但**读的时机要给足**: 实测该后端写入后的「列表可见性延迟」远超 60s ——
     #   run 34826097133 报"批量折叠零落盘（rc=0）"的 5b32587f，11 小时后 diag
     #   读到 18 个文件；且新探针显示「重启前列表数 0、重启后 60s 内仍 0」。
@@ -1013,7 +1024,7 @@ _sync_bulk_hash_dir_fold() {
     echo "🔁 折叠落盘延迟复核: $(wc -l < "$pending_fold" | tr -d ' ') 个目录（折叠时列表读空）" | tee -a "$LOG_FILENAME"
     while IFS=$'\t' read -r p_dir p_hash p_dst p_cnt; do
       [ -n "${p_dir:-}" ] || continue
-      local p_list="/tmp/${task_name}_reverify_${p_hash}_${BASHPID:-$$}.txt"
+      local p_list="/tmp/$(_safe_tmp_base "$task_name")_reverify_${p_hash}_${BASHPID:-$$}.txt"
       rclone lsf "$p_dst" --files-only --retries 1 \
         --timeout "${OPENLIST_RCLONE_LISTING_TIMEOUT:-900s}" > "$p_list" 2>/dev/null || : > "$p_list"
       # 按**非空行**计数: 空白输出（只有换行）不能算"已可见"，否则会把空列表
@@ -1112,7 +1123,7 @@ _sync_fix_missing_files() {
     #      日志、退出码为 0，只能靠 diff 发现）
     #   3) 目标端**同名但尺寸不符**的半截件（409 死锁；2026-11-19 加，见
     #      _missing_list_two_way_diff）—— 旧的仅按名 comm -23 看不见它们
-    local missing_list="/tmp/${task_name}_missing_${BASHPID:-$$}.txt"
+    local missing_list="/tmp/$(_safe_tmp_base "$task_name")_missing_${BASHPID:-$$}.txt"
     if [ -n "${SYNC_FIX_MISSING_OVERRIDE:-}" ]; then
       missing_list="$SYNC_FIX_MISSING_OVERRIDE"
       if ! [ -s "$missing_list" ]; then
@@ -1129,8 +1140,8 @@ _sync_fix_missing_files() {
       # 只传纯 filter 参数，避免把 --delete-before/--no-traverse 等 sync/copy
       # 特有参数传给 lsf）
       _extract_filter_args "${extra_args[@]}"
-      local src_ls="/tmp/${task_name}_src_ls_${BASHPID:-$$}.txt"
-      local dst_ls="/tmp/${task_name}_dst_ls_${BASHPID:-$$}.txt"
+      local src_ls="/tmp/$(_safe_tmp_base "$task_name")_src_ls_${BASHPID:-$$}.txt"
+      local dst_ls="/tmp/$(_safe_tmp_base "$task_name")_dst_ls_${BASHPID:-$$}.txt"
       local src_ls_ok=0 dst_ls_ok=0
       # 尺寸口径（2026-11-19）: 两端都改 `--format ps`，一次列举同时拿到名字与
       #   尺寸（零额外列举成本），据此可判"同名尺寸不符"。缓存分支拿到的是调用方
@@ -1173,8 +1184,8 @@ _sync_fix_missing_files() {
           # 两路差集: ① 名缺失 + ② 同名尺寸不符（409 死锁半截件）
           # 拆成"仅名缺失"与"两路"两算，只为可观测（先前只加注释不加日志 ⇒
           # 尺寸维度有没有命中在日志里无从判断，无法确认代码跑到没跑到）
-          local _nm_only="/tmp/${task_name}_nm_${BASHPID:-$$}.txt"
-          local _tw_out="/tmp/${task_name}_tw_${BASHPID:-$$}.txt"
+          local _nm_only="/tmp/$(_safe_tmp_base "$task_name")_nm_${BASHPID:-$$}.txt"
+          local _tw_out="/tmp/$(_safe_tmp_base "$task_name")_tw_${BASHPID:-$$}.txt"
           comm -23 <(sed 's/;[^;]*$//' "$src_ls" | sort -u) \
                    <(sed 's/;[^;]*$//' "$dst_ls" | sort -u) > "$_nm_only"
           _missing_list_two_way_diff "$src_ls" "$dst_ls" | sort -u > "$_tw_out"
@@ -1254,7 +1265,7 @@ _sync_fix_missing_files() {
         done < <(echo "$MARKER_FIX_BLACKLIST" | jq -r 'to_entries[] | [.key, .value] | @tsv' 2>/dev/null)
       fi
       if [ "${MARKER_FIXED_COUNT:-0}" -gt 0 ] && [ "$MARKER_FIXED_FILES" != "[]" ]; then
-        local keep_list="/tmp/${task_name}_missing_keep_${BASHPID:-$$}.txt"
+        local keep_list="/tmp/$(_safe_tmp_base "$task_name")_missing_keep_${BASHPID:-$$}.txt"
         : > "$keep_list"
         while IFS= read -r mf; do
           [ -z "$mf" ] && continue
@@ -1348,14 +1359,14 @@ _sync_fix_missing_files() {
     if [ -s "$missing_list" ]; then
       # 修复日志与增量持久化状态: 提前到截断之前初始化 —— 下面的目录级批量
       # 折叠也要用（它必须跑在截断之前，见其调用处注释）
-      fix_log="file_fix_${task_name}_$(date +%Y%m%d_%H%M%S).log"
+      fix_log="file_fix_$(_safe_tmp_base "$task_name")_$(date +%Y%m%d_%H%M%S).log"
       echo "=== 缺失文件修复日志 - $(date) ===" > "$fix_log"
 
       # 增量持久化: 快照当前 marker 作为状态文件，每修复成功一个立即合并写回
       # （中断时已完成的修复不丢失；沿用上轮修复的条目本就来自 marker，无需重写）
       local incr_marker_path incr_state incr_base
       incr_marker_path=$(get_marker_path "$task_name" "$dest_path")
-      incr_state="/tmp/${task_name}_fixstate_${BASHPID:-$$}.json"
+      incr_state="/tmp/$(_safe_tmp_base "$task_name")_fixstate_${BASHPID:-$$}.json"
       incr_base=$(rclone cat "$incr_marker_path" 2>/dev/null) || true
       if ! echo "$incr_base" | jq -e 'type == "object"' >/dev/null 2>&1; then
         incr_base=$(jq -cn --arg sp "$source_path" --arg dp "$dest_path" '{source_path:$sp, dest_path:$dp}')
@@ -1638,7 +1649,7 @@ _sync_persist_verify_and_retry() {
     _log_section "$LOG_FILENAME" "${task_name} 修复持久化验证（重启容器复核）"
 
     # 1. 先过滤出"修复成功且路径仍在该 dest_path 下"的条目，保存待验证清单
-    local PERSIST_VERIFY_LIST="/tmp/${task_name}_persist_verify_${BASHPID:-$$}.txt"
+    local PERSIST_VERIFY_LIST="/tmp/$(_safe_tmp_base "$task_name")_persist_verify_${BASHPID:-$$}.txt"
     : > "$PERSIST_VERIFY_LIST"
     while IFS="$OL_FIELD_SEP" read -r f_orig f_alt f_method f_restore f_size f_bytes f_mid; do
       [ -z "$f_alt" ] && continue
@@ -1715,14 +1726,14 @@ _sync_persist_verify_and_retry() {
         if [ "$persist_fail" -gt 0 ] && [ "${#PERSIST_FAILED_ORIGS[@]}" -gt 0 ]; then
           # fix_log 可能为空（缺失清单为空、条目全部沿用上轮修复的场景）
           if [ -z "$fix_log" ]; then
-            fix_log="file_fix_${task_name}_$(date +%Y%m%d_%H%M%S).log"
+            fix_log="file_fix_$(_safe_tmp_base "$task_name")_$(date +%Y%m%d_%H%M%S).log"
             echo "=== 缺失文件修复日志 - $(date) ===" > "$fix_log"
           fi
 
           # 重试状态快照: 从当前 marker 重建（成功条目按 original 覆盖假成功条目）
           local incr_marker_path incr_state incr_base
           incr_marker_path=$(get_marker_path "$task_name" "$dest_path")
-          incr_state="/tmp/${task_name}_fixstate_retry_${BASHPID:-$$}.json"
+          incr_state="/tmp/$(_safe_tmp_base "$task_name")_fixstate_retry_${BASHPID:-$$}.json"
           incr_base=$(rclone cat "$incr_marker_path" 2>/dev/null) || true
           if ! echo "$incr_base" | jq -e 'type == "object"' >/dev/null 2>&1; then
             incr_base=$(jq -cn --arg sp "$source_path" --arg dp "$dest_path" '{source_path:$sp, dest_path:$dp}')
@@ -1758,7 +1769,7 @@ _sync_persist_verify_and_retry() {
               _rebuild_raw_baseline "$LOG_FILENAME" || true
             fi
 
-            local round_list="/tmp/${task_name}_persist_retry_r${retry_round}_${BASHPID:-$$}.txt"
+            local round_list="/tmp/$(_safe_tmp_base "$task_name")_persist_retry_r${retry_round}_${BASHPID:-$$}.txt"
             : > "$round_list"
             local retry_orig retry_fixed=0
             for retry_orig in "${retry_pending[@]}"; do

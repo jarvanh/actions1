@@ -26,7 +26,9 @@ _REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 _SRC="$_REPO_ROOT/.github/scripts/openlist/sync_engine.sh"
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 
+sed -n '/^declare -A _OL_SAFE_TN_CACHE/,/^}$/p' "$_SRC" > "$WORK/helper.sh"
 sed -n '/^sync_with_logging()/,/^}$/p' "$_SRC" > "$WORK/swl.sh"
+[ -s "$WORK/helper.sh" ] || { echo "FATAL: _safe_tmp_base 抽取失败"; exit 1; }
 [ -s "$WORK/swl.sh" ] || { echo "FATAL: 抽取失败"; exit 1; }
 grep -q 'BASHPID' "$WORK/swl.sh" || { echo "FATAL: 日志名未含唯一后缀（BASHPID）"; exit 1; }
 echo "抽取: $(wc -l < "$WORK/swl.sh") 行"
@@ -63,6 +65,7 @@ _sync_serialize_fixed_files() { :; }
 _sync_accumulate_fixed_results() { :; }
 get_transferred_bytes_from_log() { echo 1048576; }
 _send_sync_result_notification() { :; }
+source "$WORK/helper.sh"
 source "$WORK/swl.sh"
 cd "$WORK"
 
@@ -73,12 +76,12 @@ FAKE_BYTES=22 sync_with_logging "onedrive:2" "openlist:wopan175/2" "same_name" >
 _p2=$!
 wait "$_p1" "$_p2" 2>/dev/null || true
 
-_n=$(ls same_name_sync_*.log 2>/dev/null | wc -l | tr -d ' ')
+_n=$(ls same_name_*_sync_*.log 2>/dev/null | wc -l | tr -d ' ')
 [ "$_n" -ge 2 ] && ok "L1 并发同名同步产生 ${_n} 个独立日志文件（不再共享同一文件）" \
   || bad "L1 只产生 ${_n} 个日志文件（仍会互相截断/污染）"
 
 # L2: 每个文件的最后一条进度行应来自它自己（不同数值），且不出现"两行交错"
-_distinct=$(grep -hoE '^  [0-9]+ MiB / 100 MiB' same_name_sync_*.log 2>/dev/null | sort -u | wc -l | tr -d ' ')
+_distinct=$(grep -hoE '^  [0-9]+ MiB / 100 MiB' same_name_*_sync_*.log 2>/dev/null | sort -u | wc -l | tr -d ' ')
 [ "$_distinct" -ge 2 ] && ok "L2 各日志保留了各自独立的进度值（未互相覆盖）" \
   || bad "L2 只看到 ${_distinct} 种进度值（疑似被覆盖）"
 
@@ -86,7 +89,8 @@ _distinct=$(grep -hoE '^  [0-9]+ MiB / 100 MiB' same_name_sync_*.log 2>/dev/null
 # 行为层已由 L1/L2 覆盖（并发同名同秒 ⇒ 两个独立文件）。
 # 这里再静态锁一次，防止有人日后把 BASHPID 后缀"简化"掉 —— 那会让 L1/L2
 # 在某些时序下重新变成偶发（同一秒 + 同名才撞，平时看不出来）。
-grep -q 'LOG_FILENAME="${task_name}_sync_${TIMESTAMP}_${BASHPID' "$WORK/swl.sh" \
+grep -q 'LOG_FILENAME="${_tn}_sync_${TIMESTAMP}_${BASHPID' "$WORK/swl.sh" \
+  && grep -q '_tn=$(_safe_tmp_base "$task_name")' "$WORK/swl.sh" \
   && ok "L3 日志名模板含 \${BASHPID} 唯一后缀（静态锁）" \
   || bad "L3 日志名模板缺少唯一后缀（并发同名会重新撞名）"
 

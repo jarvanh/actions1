@@ -312,7 +312,7 @@ extra_args=()   # filter 构建器会向它追加 --filter-from（set -u 下必�
 LOG_FILENAME="$WORK/exc10.log"; : > "$LOG_FILENAME"
 SYNC_PARENT_GUARD_JSON=$(_sync_parent_guard_extract "$_GUARD_MARKER" "CloudMusic")
 _sync_fixed_files_exclusion >/dev/null 2>&1
-_EXC="/tmp/${task_name}_fixed_exclude_$$.txt"
+_EXC="/tmp/$(_safe_tmp_base "$task_name")_fixed_exclude_$$.txt"
 grep -qF -- "- /92659aaa.flac" "$_EXC" && ok "10g 父级修的短名进了 filter 保护（rebase 后匹配实际落点，子 sync 不再删）" || bad "10g: $(head -3 "$_EXC" 2>/dev/null)"
 grep -qF -- "- /06-song.flac" "$_EXC" && ok "10h original 同样入保护" || bad "10h"
 ! grep -qF -- "- /d349ecd4.doc" "$_EXC" && ok "10i 别的子目录条目不进本子任务 filter" || bad "10i"

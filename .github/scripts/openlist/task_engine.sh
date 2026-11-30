@@ -2941,7 +2941,7 @@ sync_by_file_batches() {
   # 批次阈值与子目录拆分阈值统一 20GB（用户指定）: 批次变大 ⇒ 批次间巩固
   # （含容器重启）同比例减少，也是提速项
   local threshold="${SYNC_SPLIT_THRESHOLD_BYTES:-$DEFAULT_SPLIT_THRESHOLD_BYTES}"
-  local batch_dir="/tmp/file_batches_${task_name}"
+  local batch_dir="/tmp/file_batches_$(_safe_tmp_base "$task_name")"
   mkdir -p "$batch_dir"
 
   echo "=== 按文件批次拆分: ${task_name} ==="
@@ -3098,7 +3098,7 @@ sync_by_file_batches() {
       # 批次计时基准（历史记录耗时用）
       BATCH_START_TS=$(date +%s)
 
-      local batch_log="${task_name}_batch_${i}.log"
+      local batch_log="$(_safe_tmp_base "$task_name")_batch_${i}.log"
       # 实时刷新线程（分钟级）: 必须在 batch_log 定义后启动
       _start_batch_progress_thread "$batch_log"
 

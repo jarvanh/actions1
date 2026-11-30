@@ -371,6 +371,32 @@ _sync_mirror_prune() {
 # 用法: sync_with_logging <source_path> <dest_path> <task_name> [rclone_extra_args...]
 # 设置全局变量: SYNC_FAILED, SYNC_SKIPPED, SYNC_TRANSFERRED_BYTES, FAKE_SUCCESS_COUNT
 # 注意: 始终返回 0，失败状态通过 SYNC_FAILED 传递（避免 set -e 下 step 直接退出）
+# 安全临时文件名基名（2026-11-30 修，run <<PII_PHONE_BR_KIMCMMZW_47>> 实证）:
+#   task_name 在“子目录同步”场景下是子目录全名（含日文/中文，UTF-8 每字 3 字节）。
+#   直接拼 "${task_name}_sync_<ts>_<pid>.log" 实测 264 字节 > Linux 单文件名 255 上限
+#   ⇒ `: > "$LOG_FILENAME"` 报 "File name too long (os error 36)":
+#     ① 日志写不进 ⇒ get_transferred_bytes_from_log 读不到进度 ⇒ "OpenList sync args: " 为空
+#     ② file_fix_pipeline 的 fixed_exclude 同样写不进 ⇒ 修复排除表失效
+#     ③ 该目录每轮退化重跑、永远同步不完（不是后端 500，是本地文件名过长）
+#   方案: 截断到 60 字符（UTF-8 最多 180 字节）+ md5 前 8 位保唯一；
+#   60+8+固定后缀 < 200 字节，稳在 255 以下。按 name 缓存，重复调用零开销。
+declare -A _OL_SAFE_TN_CACHE 2>/dev/null || true
+_safe_tmp_base() {
+  local _n="${1:-}"
+  [ -n "$_n" ] || _n="unnamed"          # 空名兜底: 关联数组空下标会报 bad array subscript
+  if [ -n "${_OL_SAFE_TN_CACHE[$_n]:-}" ]; then
+    printf '%s' "${_OL_SAFE_TN_CACHE[$_n]}"
+    return 0
+  fi
+  local _t="${_n:0:60}"
+  local _h
+  _h=$(printf '%s' "$_n" | md5sum 2>/dev/null | cut -c1-8)
+  [ -n "$_h" ] || _h="nohash00"
+  local _r="${_t}_${_h}"
+  _OL_SAFE_TN_CACHE[$_n]="$_r"
+  printf '%s' "$_r"
+}
+
 sync_with_logging() {
   local source_path="$1"
   local dest_path="$2"
@@ -379,6 +405,8 @@ sync_with_logging() {
   local extra_args=("$@")
   local TIMESTAMP
   TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+  local _tn
+  _tn=$(_safe_tmp_base "$task_name")
   # ⚠️ 必须带唯一后缀（2026-11-13 修，run 43173429624 实证）:
   #   旧写法只有**秒级**时间戳、没有 pid ⇒ 同一父任务下并行派发的子目录 worker
   #   若 task_name 相同且同一秒启动，会写**同一个日志文件**:
@@ -390,7 +418,7 @@ sync_with_logging() {
   #        1.4–2.9 MiB/s，该对结束前真实进度是 `3.430 GiB / 14.902 GiB`）。
   #        该虚高一路累加进"本轮传输 907.086 GiB"，使整个指标失真。
   #   加 BASHPID 后每个 worker 日志独立，冲突根除（也保住错误解析不丢）。
-  local LOG_FILENAME="${task_name}_sync_${TIMESTAMP}_${BASHPID:-$$}.log"
+  local LOG_FILENAME="${_tn}_sync_${TIMESTAMP}_${BASHPID:-$$}.log"
 
   echo "开始同步: $source_path -> $dest_path"
 
@@ -559,8 +587,8 @@ sync_with_logging() {
   : > "$LOG_FILENAME"
   local SYNC_STATUS=0
 
-  local fail_list="/tmp/${task_name}_sync_failures.txt"
-  local fix_list="/tmp/${task_name}_sync_fixes.txt"
+  local fail_list="/tmp/${_tn}_sync_failures.txt"
+  local fix_list="/tmp/${_tn}_sync_fixes.txt"
   : > "$fail_list"
   : > "$fix_list"
 
@@ -638,7 +666,7 @@ sync_with_logging() {
       echo "⏭ 镜像清理跳过: 本次 initial sync 触发二次预检熔断（后端不健康）"
     else
       _sync_mirror_prune "$source_path" "$dest_path" \
-        "/tmp/${task_name}_fixed_exclude_${BASHPID:-$$}.txt" || true
+        "/tmp/${_tn}_fixed_exclude_${BASHPID:-$$}.txt" || true
     fi
   fi
 
