@@ -1737,3 +1737,39 @@ local _succ_root="\$(_task_backend_root_of "\$_hb_dst" 2>/dev/null || true)"
 > - 判断后端/同步对归属 ⇒ 读 `dest_path`，不能看 marker 文件名;
 > - 判断配置是否存在 ⇒ 完整检索（不带锚点）+ 交叉验证;
 > - 判断文件是否存在 ⇒ 区分「不存在」与「读取失败」。
+
+### 7.28 第 14 项改动：长目录名导致临时文件名超 255 字节（2026-11-30）
+
+**生产实证**（2026-11-29T23:46Z 那轮）:
+
+```
+task2_1024j_fc2_FC2-PPV 371987 ゆめちゃんに！…【個人撮影】
++ _sync_20261129_234600_240415.log   = 264 字节 > Linux 单文件名 255 上限
+⇒ sync_engine.sh:559  `: > "$LOG_FILENAME"` → File name too long (os error 36)
+⇒ 日志写不进 → get_transferred_bytes_from_log 读不到进度 → "OpenList sync args: " 为空
+⇒ file_fix_pipeline.sh:590 fixed_exclude 同样写不进 → 修复排除表失效
+⇒ 该目录每轮退化重跑、永远同步不完
+```
+
+**根因**: `LOG_FILENAME="${task_name}_sync_..."` 里 `task_name` 在子目录同步场景是子目录全名，
+日文全角 UTF-8 每字 3 字节，实测拼出 264 字节。
+
+**改法**（只动本地临时文件名，未碰远端路径 / marker 名 / 源端）:
+
+| 文件 | 改动 |
+|---|---|
+| `sync_engine.sh` | 新增 `_safe_tmp_base()`：截 60 字符 + md5 前 8 位，按名缓存；4 处路径改用 |
+| `file_fix_pipeline.sh` | 21 处 `/tmp/${task_name}_*` 改用；并加兜底定义 |
+| `task_engine.sh` | 2 处（`batch_dir` / `batch_log`）改用 |
+| **未改** | `_safe` / `_snap_stem` / `safe_subtask`（marker 名，改了会断状态续传） |
+
+**测试**: 新增 `test_safe_tmp_base.sh` 8/8；更新 `test_log_filename_unique.sh`（7/7）、
+`test_fix_pipeline_optimizations.sh`（10g/10h 期望路径，47/47）；全量回归 78 pass / 4 fail，
+4 个失败在原始 HEAD 上同样失败（缺 docker 环境）。
+
+**⚠️ 同期必须区分的另一件事**: 同一轮日志里 56 次 `Internal Server Error` 与文件名过长**无关**。
+实测 15 个 500 失败路径字节长度 38 / 中位 168 / 最大 **246**，**0% 超 255**，最短仅 38 字节也报 500；
+且时间戳不同段（文件名 23:46 / 500 00:15）。两者是独立缺陷。
+
+**第四次同类误判**: 我最初看到两个错误相邻就判定「文件名过长⇒500」，属「凭相邻推断因果」。
+正确做法是分别统计两个错误的独立证据（路径长度分布、时间分布）。
