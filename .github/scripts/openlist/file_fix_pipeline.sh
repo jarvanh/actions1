@@ -1,13 +1,3 @@
-# 依赖 sync_engine.sh 的 _safe_tmp_base（长 task_name 会拼出 >255 字节文件名）。
-# 单独加载本文件时兜底定义，防函数缺失把路径拼成 "/tmp/_xxx" 撞名。
-if ! declare -F _safe_tmp_base >/dev/null 2>&1; then
-  _safe_tmp_base() {
-    local _n="${1:-}"; local _t="${_n:0:60}"; local _h
-    _h=$(printf '%s' "$_n" | md5sum 2>/dev/null | cut -c1-8)
-    [ -n "$_h" ] || _h="nohash00"
-    printf '%s_%s' "$_t" "$_h"
-  }
-fi
 
 #!/bin/bash
 # ===== OpenList 同步工具 — 缺失文件修复管线编排 =====
@@ -193,6 +183,17 @@ _remove_fix_entry_from_state() {
     echo "    ↳ ⚠️ 移除条目写回 marker 失败（任务结束的统一保存会兜底）"
   fi
 }
+
+# 依赖 sync_engine.sh 的 _safe_tmp_base（长 task_name 会拼出 >255 字节文件名）。
+# 单独加载本文件时兜底定义，防函数缺失把路径拼成 "/tmp/_xxx" 撞名。
+if ! declare -F _safe_tmp_base >/dev/null 2>&1; then
+  _safe_tmp_base() {
+    local _n="${1:-}"; local _t="${_n:0:60}"; local _h
+    _h=$(printf '%s' "$_n" | md5sum 2>/dev/null | cut -c1-8)
+    [ -n "$_h" ] || _h="nohash00"
+    printf '%s_%s' "$_t" "$_h"
+  }
+fi
 
 # ===== 落盘探针: 区分「确定不存在」与「列举失败」（2026-11-25 修）=====
 # 病灶实证（actions1 run 45455001510，21:07–21:12）: 容器重启后后端驱动尚未
