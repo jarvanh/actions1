@@ -3964,7 +3964,10 @@ jobs:
           # dump 混进去就污染了归档（trap 只在脚本退出时清，而 tar 在那之前执行）
           SQL_TARGET="$SRC_DIR/sql/clirelay-latest.sql"
           SQL_TMP="$(mktemp "$SRC_DIR/.clirelay-pgdump.XXXXXX")"
-          if nice -n 19 ionice -c3 $COMPOSE exec -T postgres sh -c '. /clirelay-deploy/.env; exec pg_dump -U "$CLIRELAY_POSTGRES_USER" -d "$CLIRELAY_POSTGRES_DB" --no-owner' > "$SQL_TMP" 2>/tmp/clirelay-pgdump.err; then
+          # 2026-12-02：--no-privileges 与 --no-owner 同用 —— 归档库里的
+          # GRANT/REVOKE（如 clirelay_hostagent）在全新恢复库里角色不存在，
+          # 会让恢复侧 psql -v ON_ERROR_STOP=1 整体中止。ACL 对单用户部署无意义。
+          if nice -n 19 ionice -c3 $COMPOSE exec -T postgres sh -c '. /clirelay-deploy/.env; exec pg_dump -U "$CLIRELAY_POSTGRES_USER" -d "$CLIRELAY_POSTGRES_DB" --no-owner --no-privileges' > "$SQL_TMP" 2>/tmp/clirelay-pgdump.err; then
             pg_size=$(stat -c%s "$SQL_TMP" 2>/dev/null || echo 0)
             if [ "$pg_size" -lt 200 ]; then
               # 空库/异常小的 dump 同样不覆盖：宁可沿用上一轮的好 SQL，也不要用可疑输出

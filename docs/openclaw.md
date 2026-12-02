@@ -661,6 +661,11 @@ restore_omniroute_data()   ← Dropbox OmniRoute.tar.gz（缺失/无效 → boot
     > dump 失败即可触发（2026-09-19 修复）。
   - 临时 dump 文件放在部署目录根（不在 `sql/` 内）：`sql/` 整个目录会被打进包，
     失败残留混进去就污染了归档。
+  - `pg_dump` 固定 `--no-owner --no-privileges`（2026-12-02）：全新恢复库没有归档库里的角色
+    （如 `clirelay_hostagent`），GRANT/REVOKE 留着会让 `psql -v ON_ERROR_STOP=1` 第一条就中止，
+    `start_clirelay` 返回 1 后整条链路降级。单用户部署不需要这些 ACL。
+  - 恢复侧 `start_clirelay` 对存量包再过滤一次 COPY 块之外的 ACL/属主语句（数据段原样透传），
+    避免旧归档持续锁死恢复；新归档本身已不含 ACL。
 
 ### 恢复链路（下轮 run）
 

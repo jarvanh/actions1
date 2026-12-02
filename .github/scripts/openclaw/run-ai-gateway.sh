@@ -640,7 +640,34 @@ start_clirelay() {
     local latest_sql
     latest_sql=$(ls -1t "${sql_files[@]}" | head -n 1)
     echo "📥 Importing PostgreSQL snapshot: $latest_sql"
-    $COMPOSE exec -T postgres sh -c '. /clirelay-deploy/.env; exec psql -U "$CLIRELAY_POSTGRES_USER" -d "$CLIRELAY_POSTGRES_DB" -v ON_ERROR_STOP=1' < "$latest_sql" || return 1
+    # 2026-12-02：存量归档的 dump 可能带 ACL（`GRANT ... TO clirelay_hostagent`
+    # 等），而全新库没有这些角色，psql -v ON_ERROR_STOP=1 会因第一条 GRANT
+    # 整体中止 → start_clirelay 返回 1 → 回退。归档侧已改 --no-owner
+    # --no-privileges；这里再对存量包做一次过滤，否则旧包会持续锁死恢复。
+    # COPY 数据段原样透传（数据行可能恰好以 GRANT 开头，不能误删），
+    # 只过滤 COPY 块之外的 ACL/属主语句。
+    if ! awk '
+      BEGIN { copy = 0; skipped = 0 }
+      copy {
+        print
+        if ($0 == "\\.") copy = 0
+        next
+      }
+      /^COPY .*FROM stdin/ { copy = 1; print; next }
+      /^(GRANT|REVOKE)[[:space:]]/ { skipped++; next }
+      /^ALTER[[:space:]].*[[:space:]]OWNER[[:space:]]+TO[[:space:]]/ { skipped++; next }
+      /^ALTER[[:space:]]+DEFAULT[[:space:]]+PRIVILEGES[[:space:]]/ { skipped++; next }
+      { print }
+      END {
+        if (skipped > 0) {
+          print "ℹ️ 已跳过 " skipped " 条 ACL/属主语句（存量归档兼容；新归档已用 --no-privileges）" > "/dev/stderr"
+        }
+      }
+    ' "$latest_sql" \
+      | $COMPOSE exec -T postgres sh -c '. /clirelay-deploy/.env; exec psql -U "$CLIRELAY_POSTGRES_USER" -d "$CLIRELAY_POSTGRES_DB" -v ON_ERROR_STOP=1'; then
+      echo "❌ PostgreSQL 快照导入失败（详见上方 psql 输出）"
+      return 1
+    fi
     echo "✅ PostgreSQL 数据导入完成"
   fi
   $COMPOSE -f "$CLIRELAY_DIR/docker-compose.yml" -f "$CLIRELAY_DIR/docker-compose.port-override.yml" up -d || return 1
