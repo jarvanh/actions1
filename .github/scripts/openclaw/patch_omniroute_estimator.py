@@ -3,8 +3,9 @@
 """Patch OmniRoute token-estimator chunks (usageEstimation.ts) in-place.
 
 Usage: patch_omniroute_estimator.py <infile> <outfile>
-Fails loudly (exit 1) if the expected minified shape is absent, so an
-upstream refactor can never be silently corrupted.
+Prints an error and skips (no output file, exit 0) if the expected minified
+shape is absent or ambiguous: an upstream refactor must not abort startup;
+the caller logs the skip and keeps serving.
 """
 import sys
 
@@ -18,6 +19,11 @@ SAMPLE = ('if(a.length>16384){let _n=32,_b=a.length/_n,_s="";'
 D_PRE = 'function d(a){if(!a||"string"!=typeof a)return 0;'
 E_PRE = 'function e(a){if(!a||"object"!=typeof a)return 0;'
 F_MARK = 'function f(a){'
+
+
+def fail(msg):
+    print('  ERROR: ' + msg + ' - skipping patch', file=sys.stderr)
+    return False
 
 
 def balance(text):
@@ -50,34 +56,34 @@ def patch(src, dst):
     marker = '659880:(a,b,c)=>{'
     i = s.find(marker)
     if i < 0:
-        raise SystemExit('  module 659880 not found: upstream layout changed, aborting')
+        return fail('module 659880 not found: upstream layout changed')
     j = s.find(D_PRE, i)
     k = s.find(E_PRE, j)
     m = s.find(F_MARK, k)
     if min(j, k, m) < 0:
-        raise SystemExit('  estimator function shape not found, aborting')
+        return fail('estimator function shape not found')
     d_orig, e_orig = s[j:k], s[k:m]
     if balance(d_orig) or balance(e_orig):
-        raise SystemExit('  unbalanced source slice, aborting')
+        return fail('unbalanced source slice')
 
     new_d = D_PRE + SAMPLE + d_orig[len(D_PRE):]
     e_tail = e_orig[len(E_PRE):]
     if not e_tail.endswith('}'):
-        raise SystemExit('  unexpected e() tail, aborting')
+        return fail('unexpected e() tail')
     body = e_tail[:-1]
     body = body.replace('try{',
                         'try{let _h=__est.c.get(a);if(_h!==undefined){__est.h++;' + LOG + 'return _h}', 1)
     if body.count('return c+b') != 1:
-        raise SystemExit('  estimator return shape not found, aborting')
+        return fail('estimator return shape not found')
     body = body.replace('return c+b',
                         'let _r=c+b;__est.m++;' + LOG + '__est.c.set(a,_r);return _r', 1)
     new_e = E_PRE + body + '}'
     if balance(new_e):
-        raise SystemExit('  patched e() unbalanced, aborting')
+        return fail('patched e() unbalanced')
 
     out = s[:i + len(marker)] + STATE + s[i + len(marker):j] + new_d + new_e + s[m:]
     if balance(out) != balance(s):
-        raise SystemExit('  file brace balance changed, aborting')
+        return fail('file brace balance changed')
     open(dst, 'w', encoding='utf-8').write(out)
     print('  patched %s -> %s (d %+d, e %+d bytes)' % (src, dst, len(new_d) - len(d_orig), len(new_e) - len(e_orig)))
     return True

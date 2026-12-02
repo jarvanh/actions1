@@ -661,7 +661,7 @@ patch_omniroute_estimator() {
         echo "[estpatch] $b 语法校验失败，保持原文件"
       fi
     else
-      echo "[estpatch] $b 无需补丁（已补丁或上游已修复）"
+      echo "[estpatch] $b 打补丁失败或无需补丁（上游已修复/形状变化），已跳过"
     fi
   done
   rm -rf "$tmp"
@@ -713,7 +713,7 @@ patch_omniroute_usage_evidence() {
         echo "[evpatch] $b 语法校验失败，保持原文件"
       fi
     else
-      echo "[evpatch] $b 无需补丁（上游已修复或形状变化）"
+      echo "[evpatch] $b 打补丁失败或无需补丁（上游已修复/形状变化），已跳过；不影响启动"
     fi
   done
   rm -rf "$tmp"

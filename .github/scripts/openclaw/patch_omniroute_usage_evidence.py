@@ -5,13 +5,19 @@
 """Keep usage_evidence.source/method out of the OmniRoute SSE content buffer.
 
 Usage: patch_omniroute_usage_evidence.py <infile> <outfile>
-Fails loudly (exit 1) if the expected minified shape is absent or ambiguous,
-so an upstream refactor can never be silently corrupted.
+Prints an error and skips (no output file, exit 0) if the expected minified
+shape is absent or ambiguous: an upstream refactor must not abort startup;
+the caller logs the skip and keeps serving.
 """
 import sys
 
 ANCHOR = '"service_tier","usage","prompt_tokens"'
 PATCHED = '"service_tier","usage","usage_evidence","source","method","prompt_tokens"'
+
+
+def fail(msg):
+    print('  ERROR: ' + msg + ' - skipping patch', file=sys.stderr)
+    return False
 
 
 def patch(src, dst):
@@ -21,7 +27,7 @@ def patch(src, dst):
         return False
     n = s.count(ANCHOR)
     if n != 1:
-        raise SystemExit('  usage_evidence anchor count=%d (expected 1), aborting' % n)
+        return fail('usage_evidence anchor count=%d (expected 1)' % n)
     out = s.replace(ANCHOR, PATCHED)
     open(dst, 'w', encoding='utf-8').write(out)
     print('  patched %s -> %s (+%d bytes)' % (src, dst, len(out) - len(s)))
