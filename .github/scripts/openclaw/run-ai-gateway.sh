@@ -118,7 +118,8 @@ OMNIROUTE_TAR=/tmp/OmniRoute.tar.gz
 OMNIROUTE_ARCHIVE="dropbox:self-hosted/OmniRoute.tar.gz"
 # 2026-11-07（主人拍板）：每次部署拉最新版。所有路径的镜像引用恒为
 # :latest（不 pin 具体 tag），启动时显式 compose pull 强制刷新 :latest；
-# 云端归档可能仍残留旧 pin（如 3.8.52），恢复时统一归一化成 :latest。
+# 云端归档/交接部署目录可能残留旧 pin（如 3.8.52、本地 patched tag），
+# 启动前统一归一化成官方 :latest（见 normalize_omniroute_image）。
 # helper 容器与 bootstrap 走同一个 :latest，归档侧从 compose 读到的也是它。
 OMNIROUTE_IMAGE="diegosouzapw/omniroute:latest"
 OMNIROUTE_VOLUME="omniroute_omniroute-data"
@@ -189,6 +190,48 @@ fetch_via_prefetch() {
   return 1
 }
 
+# ---------- OmniRoute 镜像口径：任何来源的 compose 都必须是官方 :latest ----------
+# 2026-12-02（主人拍板）：OmniRoute 只跑官方 latest。部署目录有两个来源：
+#   · Dropbox 归档恢复（原先只在这条分支里归一化）
+#   · 交接快路径 ai-payload-fetch：直接把旧 runner 的 /home/runner/omniroute
+#     原样拷来，restore_omniroute_data 走「已就绪」短路 —— 归一化不执行。
+# 12-01 的本地自建 tag（omniroute:3.8.54-patched）被旧 sed 写成裸
+# omniroute:latest 后，正是沿这条快路径一轮轮传下去，导致每轮 pull/up 失败。
+# 因此改成 start_omniroute 每次启动前无条件归一化（幂等，兼容引号/行尾注释），
+# 两条路径都覆盖；真正拉取最新仍由 start_omniroute 的 compose pull 负责。
+normalize_omniroute_image() {
+  local f="$OMNIROUTE_DIR/docker-compose.yml"
+  [ -f "$f" ] || return 0
+  python3 - "$f" <<'PY'
+import re
+import sys
+
+path = sys.argv[1]
+with open(path, encoding='utf-8') as fh:
+    lines = fh.readlines()
+pattern = re.compile(r'^(\s*image:\s*)(["\']?)([^"\'\s#]+)\2([ \t]*(?:#.*)?)$')
+matched = 0
+changed = 0
+for i, line in enumerate(lines):
+    raw = line.rstrip('\n')
+    m = pattern.match(raw)
+    if not m or '$' in m.group(3) or 'omniroute' not in m.group(3).lower():
+        continue
+    matched += 1
+    new = m.group(1) + m.group(2) + 'diegosouzapw/omniroute:latest' + m.group(2) + m.group(4)
+    if new != raw:
+        print('ℹ️ OmniRoute image 归一化: ' + m.group(3) + ' → diegosouzapw/omniroute:latest')
+        lines[i] = new + '\n'
+        changed += 1
+if matched == 0:
+    print('⚠️ compose 中未找到 omniroute image 行，保持原样')
+elif changed == 0:
+    print('ℹ️ OmniRoute image 已是官方 :latest')
+with open(path, 'w', encoding='utf-8') as fh:
+    fh.writelines(lines)
+PY
+}
+
 # ---------- OmniRoute 部署目录 + 数据卷恢复（Dropbox 归档优先，缺失则 bootstrap） ----------
 restore_omniroute_data() {
   if [ -f "$OMNIROUTE_DIR/docker-compose.yml" ] && [ -f "$OMNIROUTE_DIR/.env" ]; then
@@ -255,11 +298,10 @@ restore_omniroute_data() {
   # 2026-11-07（主人拍板）：每次部署拉最新版。云端归档里的 compose 可能还
   # pin 着旧 tag（3.8.52 等），恢复后把 image 行统一归一化成官方 :latest，
   # 避免归档把版本钉死；随后 start_omniroute 会 compose pull 刷新到当下最新。
-  # 2026-12-02：不再允许本地自建 tag（如 omniroute:3.8.54-patched）——临时
-  # runner 没有该镜像，且裸仓库名 omniroute:latest 在 Docker Hub 不存在，
-  # 会把整条启动链打成 fallback。usage_evidence 已改为容器内热补丁每轮重放。
-  sed -i -E 's#^([[:space:]]*image:[[:space:]]*)[^[:space:]]*omniroute[^[:space:]]*$#\1diegosouzapw/omniroute:latest#' \
-    "$OMNIROUTE_DIR/docker-compose.yml"
+  # 2026-12-02：归一化统一由 normalize_omniroute_image() 负责 —— 它在
+  # start_omniroute 开头无条件执行，交接快路径（部署目录直接 rsync 过来、
+  # 这里走「已就绪」短路）同样覆盖；此处保留一次调用用于即时落盘。
+  normalize_omniroute_image
   # 2026-11-09：定价同步双门控（DB modelsDevSyncEnabled + env）。若归档里的
   # compose 生成于该开关启用前，恢复后会静默回退为禁用 —— 与上方 image 改写
   # 同思路在恢复期规范化补齐。已有该键则跳过（幂等）；CONTEXT 行缺失时退
@@ -729,6 +771,8 @@ patch_omniroute_usage_evidence() {
 
 start_omniroute() {
   echo "🚀 Starting OmniRoute container..."
+  # 2026-12-02：镜像口径先于一切启动动作收敛（详见 normalize_omniroute_image 注释）。
+  normalize_omniroute_image
   docker rm -f omniroute 2>/dev/null || true
   docker volume create "$OMNIROUTE_VOLUME" >/dev/null
   if [ -f "$OMNIROUTE_DIR/docker-compose.yml" ]; then

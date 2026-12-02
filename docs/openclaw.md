@@ -605,7 +605,7 @@ OmniRoute 有熔断器（CliRelay 没有），所以对齐策略 = **总超时�
 
 ```
 restore_omniroute_data()   ← Dropbox OmniRoute.tar.gz（缺失/无效 → bootstrap 空库 + alert 告警）
-    → start_omniroute()    ← compose up（有 compose）或 docker run（纯 bootstrap）
+    → start_omniroute()    ← normalize_omniroute_image() 先收敛官方 :latest，再 compose up 或 docker run
         → patch_omniroute_estimator()      ← 每轮重放 token 估算器热补丁（见下）
         → patch_omniroute_usage_evidence() ← 每轮重放 usage_evidence 字段裁剪热补丁（见下）
     → /healthz 健康检查（150×2s，判据为任意 HTTP 响应码）
@@ -621,7 +621,8 @@ restore_omniroute_data()   ← Dropbox OmniRoute.tar.gz（缺失/无效 → boot
 
 - 当前生效后端与回退原因写入 `/tmp/active-ai-backend.env`，供归档循环分支与启动通知读取。
 - **token 估算器热补丁（2026-11-26 固化）**：镜像 3.8.54 的 `usageEstimation.ts` 对整个请求体 JSON 做 CJK 正则全量扫描，SSE transform 每个 chunk 重调同一对象；大上下文请求曾把事件循环冻 5s~265s（healthz lag 同步飙高）。`start_omniroute()` 成功后调 `patch_omniroute_estimator()`，将 `.github/scripts/openclaw/patch_omniroute_estimator.py` 的补丁重放到容器内包含 `request_body_heuristic` 的 chunk；node ESM 语法校验通过才回写，已补丁或上游已修复则跳过，真正改动才重启容器。补丁只影响 usage 估计（偏差 +0.1%），不改请求内容/路由/计费数据源。若上游重构导致补丁器定位失败，会跳过且不阻断部署（卡顿风险回归，需要新补丁）。
-- **usage_evidence 字段裁剪热补丁（2026-12-02 固化）**：官方 3.8.54 的 SSE 字段裁剪清单缺 `usage_evidence`/`source`/`method`，这两个字段会被拼进 content 缓冲（上游 issue #20728，3.8.55 修复）。`start_omniroute()` 随后调 `patch_omniroute_usage_evidence()`，用 `.github/scripts/openclaw/patch_omniroute_usage_evidence.py` 在容器内含 `"service_tier","usage","prompt_tokens"` 锚点的 chunk 上插入缺失字段；同样 node ESM 校验后回写、幂等重放、真正改动才重启。**不要再把 compose 的 image 钉到本地自建 tag**：临时 runner 不保留本地镜像，恢复归档时也会归一化成官方 `diegosouzapw/omniroute:latest`。
+- **usage_evidence 字段裁剪热补丁（2026-12-02 固化）**：官方 3.8.54 的 SSE 字段裁剪清单缺 `usage_evidence`/`source`/`method`，这两个字段会被拼进 content 缓冲（上游 issue #20728，3.8.55 修复）。`start_omniroute()` 随后调 `patch_omniroute_usage_evidence()`，用 `.github/scripts/openclaw/patch_omniroute_usage_evidence.py` 在容器内含 `"service_tier","usage","prompt_tokens"` 锚点的 chunk 上插入缺失字段；同样 node ESM 校验后回写、幂等重放、真正改动才重启。
+- **镜像口径（2026-12-02 加固）**：OmniRoute 一律使用官方 `diegosouzapw/omniroute:latest`。`normalize_omniroute_image()` 在 `start_omniroute()` 开头**无条件**执行，覆盖 Dropbox 归档恢复与交接快路径（ai-payload-fetch 直接拷旧 runner 的部署目录，`restore_omniroute_data` 走「已就绪」短路）两条来源；否则旧 tag（本地自建 `omniroute:3.8.54-patched`、被旧 sed 写坏的裸 `omniroute:latest`）会跨轮传播，每轮 `pull/up` 失败后降级。归一化只改 compose 的 image 行（兼容引号/行尾注释），真正拉最新仍由 `docker compose pull omniroute` 负责。**不要再把 compose 的 image 钉到本地自建 tag**：临时 runner 不保留本地镜像。
 - 数据准备失败不终止步骤（bootstrap 全新部署兜底，与旧 CliRelay 同口径）。
 - 就绪后起 `ai-api` 命名隧道：`tunnels.sh ensure ai-api`（systemd 托管，固定地址模式
   → `127.0.0.1:20128`）；脚本缺失时回落 `nohup cloudflared tunnel run --url http://127.0.0.1:20128 ai-api`。
