@@ -253,9 +253,12 @@ restore_omniroute_data() {
   cp -a /tmp/omniroute-restore/docker-compose.yml /tmp/omniroute-restore/.env "$OMNIROUTE_DIR/"
   chmod 600 "$OMNIROUTE_DIR/.env"
   # 2026-11-07（主人拍板）：每次部署拉最新版。云端归档里的 compose 可能还
-  # pin 着旧 tag（3.8.52 等），恢复后把 image 行统一改写为 :latest，避免归档
-  # 把版本钉死；随后 start_omniroute 会 compose pull 刷新 :latest 到当下最新。
-  sed -i -E 's#(^[[:space:]]*image:[[:space:]]*[^[:space:]]*omniroute):[^[:space:]]+#\1:latest#' \
+  # pin 着旧 tag（3.8.52 等），恢复后把 image 行统一归一化成官方 :latest，
+  # 避免归档把版本钉死；随后 start_omniroute 会 compose pull 刷新到当下最新。
+  # 2026-12-02：不再允许本地自建 tag（如 omniroute:3.8.54-patched）——临时
+  # runner 没有该镜像，且裸仓库名 omniroute:latest 在 Docker Hub 不存在，
+  # 会把整条启动链打成 fallback。usage_evidence 已改为容器内热补丁每轮重放。
+  sed -i -E 's#^([[:space:]]*image:[[:space:]]*)[^[:space:]]*omniroute[^[:space:]]*$#\1diegosouzapw/omniroute:latest#' \
     "$OMNIROUTE_DIR/docker-compose.yml"
   # 2026-11-09：定价同步双门控（DB modelsDevSyncEnabled + env）。若归档里的
   # compose 生成于该开关启用前，恢复后会静默回退为禁用 —— 与上方 image 改写
@@ -645,6 +648,8 @@ patch_omniroute_estimator() {
   tmp=$(mktemp -d)
   for f in $(docker exec "$c" sh -c 'grep -rlo "request_body_heuristic" /app/.build/next/server/chunks 2>/dev/null' | sort -u); do
     b=$(basename "$f")
+    # 同 evpatch：排除上一轮回写留下的 *.orig-estpatch 备份，避免重复补丁。
+    case "$b" in *.orig-*) continue ;; esac
     docker cp "$c:$f" "$tmp/$b.orig" >/dev/null 2>&1 || { echo "[estpatch] 拷出 $b 失败"; continue; }
     if python3 "$_est_patch_script" "$tmp/$b.orig" "$tmp/$b" && [ -s "$tmp/$b" ]; then
       if docker exec -i "$c" node --input-type=module --check < "$tmp/$b" >/dev/null 2>&1; then
@@ -663,6 +668,58 @@ patch_omniroute_estimator() {
   if [ "$changed" -eq 1 ]; then
     docker restart "$c" >/dev/null 2>&1 || { echo "[estpatch] 重启失败，补丁下次重启生效"; return 0; }
     echo "[estpatch] omniroute 已重启使补丁生效"
+  fi
+  return 0
+}
+
+
+# ── 2026-12-02：usage_evidence 流式泄漏热补丁 ──
+# 官方 3.8.54 的 SSE 字段裁剪清单缺 usage_evidence/source/method，导致这两个
+# 字段被拼进 content 缓冲（上游 issue #20728，3.8.55 修复）。12-01 曾用本地
+# 自建镜像打补丁，但临时 runner 不保留本地镜像、且恢复归档时 tag 会被归一化，
+# 结果整条 OmniRoute 启动失败并降级。改回与 estpatch 同款：在运行中的容器里
+# 改 chunk → 语法校验 → 回写 → 重启，每轮幂等重放，不依赖任何本地镜像。
+_ev_patch_script="${GITHUB_WORKSPACE:-}/.github/scripts/openclaw/patch_omniroute_usage_evidence.py"
+_ev_anchor='"service_tier","usage","prompt_tokens"'
+_ev_marker='"service_tier","usage","usage_evidence","source","method","prompt_tokens"'
+patch_omniroute_usage_evidence() {
+  local c=omniroute f b tmp changed=0
+  if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$c"; then
+    echo "[evpatch] omniroute 容器未运行，跳过"
+    return 0
+  fi
+  if [ ! -f "$_ev_patch_script" ]; then
+    echo "[evpatch] 补丁器缺失，跳过（usage_evidence 泄漏风险回归）"
+    return 0
+  fi
+  tmp=$(mktemp -d)
+  for f in $(docker exec "$c" sh -c 'grep -rl -- "$1" /app/.build/next/server/chunks 2>/dev/null' sh "$_ev_anchor" | sort -u); do
+    b=$(basename "$f")
+    # 回写前会留 *.orig-evpatch 备份；它们同样命中锚点，必须排除，
+    # 否则重放时会把备份也再补一遍（备份的备份）。
+    case "$b" in *.orig-*) continue ;; esac
+    if docker exec "$c" sh -c 'grep -q -- "$1" "$2"' sh "$_ev_marker" "$f" >/dev/null 2>&1; then
+      echo "[evpatch] $b 已补丁，跳过"
+      continue
+    fi
+    docker cp "$c:$f" "$tmp/$b.orig" >/dev/null 2>&1 || { echo "[evpatch] 拷出 $b 失败"; continue; }
+    if python3 "$_ev_patch_script" "$tmp/$b.orig" "$tmp/$b" && [ -s "$tmp/$b" ]; then
+      if docker exec -i "$c" node --input-type=module --check < "$tmp/$b" >/dev/null 2>&1; then
+        docker exec "$c" sh -c "cp -a $f $f.orig-evpatch" >/dev/null 2>&1 || true
+        docker cp "$tmp/$b" "$c:$f" >/dev/null 2>&1 || { echo "[evpatch] 安装 $b 失败"; continue; }
+        echo "[evpatch] $b 已补丁"
+        changed=1
+      else
+        echo "[evpatch] $b 语法校验失败，保持原文件"
+      fi
+    else
+      echo "[evpatch] $b 无需补丁（上游已修复或形状变化）"
+    fi
+  done
+  rm -rf "$tmp"
+  if [ "$changed" -eq 1 ]; then
+    docker restart "$c" >/dev/null 2>&1 || { echo "[evpatch] 重启失败，补丁下次重启生效"; return 0; }
+    echo "[evpatch] omniroute 已重启使补丁生效"
   fi
   return 0
 }
@@ -723,6 +780,7 @@ start_omniroute() {
       "$OMNIROUTE_IMAGE" || return 1
   fi
   patch_omniroute_estimator
+  patch_omniroute_usage_evidence
 }
 
 # 2026-11-06（主人拍板）：prestart 后台脚本已完成「归档恢复 + 起容器」时
