@@ -33,12 +33,9 @@ if [ -f "$FORCE_FILE" ]; then FORCE=1; fi
 
 # ── 1. 触发继任者（T-12min 或手动请求，一次性）──
 if [ ! -f "$SID_FILE" ] && [ "$REMAIN" -gt 0 ] && { [ "$FORCE" = 1 ] || [ "$REMAIN" -le "$TRIGGER_AT" ]; }; then
-  # 2026-12-03（主人拍板）：继任轮固定走 auto 降级链，不再把上一轮的
-  # ACTIVE_BACKEND 当 pinned 输入继承。原逻辑一旦某轮降级到 CliRelay/
-  # CLIProxyAPI，该值就会被一轮轮继承，OmniRoute 永远不再被尝试
-  #（12-02 起连续多轮实锤：每轮日志都是「CLIProxyAPI（pinned）」）。
-  # pinned 只保留给手动 workflow_dispatch 定点验证。
-  _backend="auto"
+  _backend="$(grep -E '^ACTIVE_BACKEND=' /tmp/active-ai-backend.env 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+  _backend="${_backend//[^a-z]/}"
+  _backend="${_backend:-auto}"
   _t0=$(date +%s)
   if [ "$FORCE" = 1 ]; then
     echo "[handoff-tick] 🖐 手动交接请求：立即派发继任者（不等 T-${TRIGGER_AT}s，剩余 ${REMAIN}s）"
