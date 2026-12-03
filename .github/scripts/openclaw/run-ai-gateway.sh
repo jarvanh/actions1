@@ -912,6 +912,14 @@ else
     PIN_SOURCE=""
   fi
 fi
+# 过渡保护：旧版 tick.sh 仍会用 -f ai_backend=<当前后端> 派发继任轮。
+# 继任轮是对等托管轮，不是手动定点验证轮 —— 忽略这类一次性 pin，按 auto 走，
+# 否则滚动交接期间还会再锁死一轮。仓库变量（持久 pin）不受此影响。
+if [ -n "${HANDOFF_OF:-}" ] && [ "$PIN_SOURCE" = "input" ]; then
+  echo "ℹ️ 继任轮忽略一次性 pin（ai_backend=${PINNED_BACKEND}），按 auto 降级链执行"
+  PINNED_BACKEND="auto"
+  PIN_SOURCE=""
+fi
 PREFERRED_BACKEND="${AI_BACKEND_PREFERRED:-}"
 if [ -n "${PIN_SOURCE:-}" ]; then
   echo "📌 后端 pin 生效：${PINNED_BACKEND}（来源 ${PIN_SOURCE}）—— 不降级，失败即失败"
