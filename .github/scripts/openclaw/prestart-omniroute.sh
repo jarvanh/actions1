@@ -21,29 +21,16 @@ rm -f "$RC"
 
 log() { echo "[$(date '+%F %T')] $*" >> "$LOG" 2>&1; }
 
-# pinned 到 clirelay / cliproxyapi 时不该抢先起 OmniRoute（占 20128 会让
-# pinned 后端端口冲突）。auto / omniroute 才预起；后者仍由网关步做健康判定。
-# 2026-12-03：pin 口径与 run-ai-gateway.sh 对齐 —— 输入优先，其次仓库变量；
-# 交接偏好（AI_BACKEND_PREFERRED）不是 pin，auto 轮照样预起 OmniRoute。
+# 起始后端不是 OmniRoute 时不能预起：预起会启动容器占住 20128，
+# 与起始后端端口冲突。auto 轮若起始失败，网关步会同步拉起 OmniRoute。
 BACKEND="${AI_BACKEND_INPUT:-auto}"
 if [ -z "$BACKEND" ] || [ "$BACKEND" = "auto" ]; then
-  BACKEND="${AI_BACKEND_PIN:-auto}"
+  BACKEND="${AI_BACKEND_PREFERRED:-omniroute}"
 fi
-[ -z "$BACKEND" ] && BACKEND="auto"
-if [ "$BACKEND" != "auto" ] && [ "$BACKEND" != "omniroute" ]; then
-  log "pinned=${BACKEND}，跳过 OmniRoute 预起"
-  echo 2 > "$RC"
-  exit 0
-fi
-# 2026-12-03：首选后端不是 OmniRoute 时同样不能预起 —— 预起会启动容器占住
-# 20128，与首选后端端口冲突。auto 轮由网关步在首选失败后同步拉起 OmniRoute。
-PRIMARY="${AI_BACKEND_PRIMARY:-omniroute}"
-case "$PRIMARY" in omniroute|clirelay|cliproxyapi) ;; *) PRIMARY="omniroute" ;; esac
-if [ "$BACKEND" = "auto" ] && [ "$PRIMARY" != "omniroute" ]; then
-  log "primary=${PRIMARY}，跳过 OmniRoute 预起（避免占用 20128）"
-  echo 2 > "$RC"
-  exit 0
-fi
+case "$BACKEND" in
+  omniroute) ;;
+  *) log "起始后端=${BACKEND}，跳过 OmniRoute 预起"; echo 2 > "$RC"; exit 0 ;;
+esac
 
 # 复用网关脚本里的真源逻辑，避免逻辑漂移：抽取它的「变量段 + 函数定义段」
 # （从 BACKEND_STATE 定义到「主流程」注释之前，不含 P5b barrier / 降级链），

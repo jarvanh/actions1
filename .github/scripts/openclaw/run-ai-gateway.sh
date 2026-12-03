@@ -879,221 +879,91 @@ if ! restore_omniroute_data; then
 fi
 fi
 
-# ---------- 主流程：三后端降级链 OmniRoute → CliRelay → CLIProxyAPI（2026-10-11 恢复自动降级） ----------
-# 统一端口方案：三个后端全部服务在宿主机 127.0.0.1:20128 —— OpenClaw 客户端
-# （openclaw.json，随主包归档持久化）硬编码指向 127.0.0.1:20128/v1，ai-api 隧道
-# 也是固定地址模式指向 20128（tunnels.conf），因此降级不换端口、不改客户端、
-# 不重建隧道。CliRelay/CLIProxyAPI 官方 compose/容器原生端口 8317，降级路径用
-# docker run 侧端口映射改绑 20128，容器内仍是 8317，凭据/配置零改动。
-# 降级链：主用 OmniRoute 起不来 → 回退 CliRelay 全栈（数据随 CliRelay.tar.gz 恢复）
-# → CliRelay 也起不来 → 回退 CLIProxyAPI 单容器（数据随 CLIProxyAPI.tar.gz 恢复）。
-# 每次降级记录 FALLBACK_REASON 写入 BACKEND_STATE，通知步骤自动向 Telegram 报告。
+# ---------- 主流程：三后端启动顺序（2026-12-03 简化口径） ----------
+# 规则（主人定）：
+#   · 默认 auto：从 OmniRoute 开始；
+#   · workflow_dispatch 指定 ai_backend=X：从 X 开始，结果随交接沿用；
+#   · 交接继任轮用 preferred_backend 带入上一轮生效后端（粘性）；
+#   · 无论从谁开始，失败都按固定顺序继续降级，绝不硬失败；
+#   · 首个成功者 = ACTIVE_BACKEND，写入状态文件交给下一轮。
+REQ_BACKEND="${AI_BACKEND_INPUT:-auto}"
+START_BACKEND="$REQ_BACKEND"
+if [ -z "$START_BACKEND" ] || [ "$START_BACKEND" = "auto" ]; then
+  START_BACKEND="${AI_BACKEND_PREFERRED:-omniroute}"
+fi
+case "$START_BACKEND" in
+  omniroute|clirelay|cliproxyapi) ;;
+  *) START_BACKEND="omniroute" ;;
+esac
+BACKEND_CHAIN="$START_BACKEND"
+for _b in omniroute clirelay cliproxyapi; do
+  [ "$_b" = "$START_BACKEND" ] || BACKEND_CHAIN="$BACKEND_CHAIN $_b"
+done
+echo "🎯 起始后端：${START_BACKEND}；尝试顺序：${BACKEND_CHAIN}"
+
 ACTIVE_BACKEND=""
 FALLBACK_REASON=""
-# ── pin 与 auto 的口径（2026-12-03 主人拍板）────────────────────────────
-# 旧实现把「交接时上一轮生效的后端」当 ai_backend 输入传给继任轮，于是
-# 一次瞬时降级会被一轮轮继承：pinned 分支不降级、也不重试主用，OmniRoute
-# 永远不再被尝试（12-02 14:44 → 12-03 10:18 连续多轮「CLIProxyAPI（pinned）」
-# 实锤，约 19.5 小时主用/备胎都没跑）。现在：
-#   1) ai_backend 输入非 auto → 一次性 pin，只给手动 workflow_dispatch 定点验证用；
-#   2) 仓库变量 OPENCLAW_AI_BACKEND_PIN 非空且非 auto → 持久 pin，改变量即固定/解除；
-#   3) 其余一律 auto：每轮都重试 OmniRoute → CliRelay → CLIProxyAPI。
-# 交接改用 preferred_backend 传「偏好」，只影响回退顺序，不影响必须重试主用。
-PINNED_BACKEND="${AI_BACKEND_INPUT:-auto}"
-PIN_SOURCE=""
-if [ -n "${PINNED_BACKEND}" ] && [ "$PINNED_BACKEND" != "auto" ]; then
-  PIN_SOURCE="input"
-else
-  PINNED_BACKEND="${AI_BACKEND_PIN:-auto}"
-  if [ -n "${PINNED_BACKEND}" ] && [ "$PINNED_BACKEND" != "auto" ]; then
-    PIN_SOURCE="repo-variable"
-  else
-    PINNED_BACKEND="auto"
-    PIN_SOURCE=""
-  fi
-fi
-# 过渡保护：旧版 tick.sh 仍会用 -f ai_backend=<当前后端> 派发继任轮。
-# 继任轮是对等托管轮，不是手动定点验证轮 —— 忽略这类一次性 pin，按 auto 走，
-# 否则滚动交接期间还会再锁死一轮。仓库变量（持久 pin）不受此影响。
-if [ -n "${HANDOFF_OF:-}" ] && [ "$PIN_SOURCE" = "input" ]; then
-  echo "ℹ️ 继任轮忽略一次性 pin（ai_backend=${PINNED_BACKEND}），按 auto 降级链执行"
-  PINNED_BACKEND="auto"
-  PIN_SOURCE=""
-fi
-PREFERRED_BACKEND="${AI_BACKEND_PREFERRED:-}"
-if [ -n "${PIN_SOURCE:-}" ]; then
-  echo "📌 后端 pin 生效：${PINNED_BACKEND}（来源 ${PIN_SOURCE}）—— 不降级，失败即失败"
-fi
-# ── 首选后端（2026-12-03 主人要求可切换）────────────────────────────────
-# 仓库变量 OPENCLAW_AI_BACKEND_PRIMARY 决定 auto 轮先试谁；默认 omniroute。
-# 与 pin 的区别：首选失败会继续走降级链，不会硬失败。
-PRIMARY_BACKEND="${AI_BACKEND_PRIMARY:-}"
-case "$PRIMARY_BACKEND" in
-  omniroute|clirelay|cliproxyapi) ;;
-  *) PRIMARY_BACKEND="omniroute" ;;
-esac
-if [ -n "${PIN_SOURCE:-}" ]; then
-  PRIMARY_BACKEND="$PINNED_BACKEND"
-fi
-echo "🎯 首选后端：${PRIMARY_BACKEND}（auto 轮先试它，失败继续降级）"
-
-if [ "$PINNED_BACKEND" = "omniroute" ]; then
-  if { [ "${OMNIROUTE_PRESTART:-0}" = "1" ] || start_omniroute; } && wait_api_ready "omniroute" 150; then
-    ACTIVE_BACKEND=omniroute
-    docker ps -a
-    echo "✅ 当前生效 AI 网关: OmniRoute（pinned）"
-  else
-    echo "❌ OmniRoute（pinned）未就绪 —— pinned 模式不降级，直接失败"
-    _ai_m=""; tg_add_title _ai_m "❌ OmniRoute（pinned）未就绪"
-    tg_add_kv _ai_m "模式" "pinned（${PIN_SOURCE:-input}）"
-    _ai_notify alert
-    docker logs omniroute --tail 100 || true
-    exit 1
-  fi
-elif [ "$PINNED_BACKEND" = "clirelay" ]; then
-  restore_clirelay_data || true
-  if start_clirelay && wait_clirelay_ready "clirelay" 120; then
-    ACTIVE_BACKEND=clirelay
-    docker ps -a
-    echo "✅ 当前生效 AI 网关: CliRelay（pinned）"
-  else
-    echo "❌ CliRelay（pinned）未就绪 —— pinned 模式不降级，直接失败"
-    _ai_m=""; tg_add_title _ai_m "❌ CliRelay（pinned）未就绪"
-    tg_add_kv _ai_m "模式" "pinned（${PIN_SOURCE:-input}）"
-    _ai_notify alert
-    $COMPOSE logs --tail 80 2>/dev/null || true
-    exit 1
-  fi
-elif [ "$PINNED_BACKEND" = "cliproxyapi" ]; then
-  restore_cliproxyapi_data
-  if start_cliproxyapi && wait_clirelay_ready "cliproxyapi" 120; then
-    ACTIVE_BACKEND=cliproxyapi
-    docker ps -a
-    echo "✅ 当前生效 AI 网关: CLIProxyAPI（pinned）"
-  else
-    echo "❌ CLIProxyAPI（pinned）未就绪 —— pinned 模式不降级，直接失败"
-    _ai_m=""; tg_add_title _ai_m "❌ CLIProxyAPI（pinned）未就绪"
-    tg_add_kv _ai_m "模式" "pinned（${PIN_SOURCE:-input}）"
-    _ai_notify alert
-    docker logs cliproxyapi --tail 100 || true
-    exit 1
-  fi
-elif [ "$PRIMARY_BACKEND" = "clirelay" ]; then
-  # 首选 CliRelay：先起全栈；失败再回 OmniRoute → CLIProxyAPI（不硬失败）。
-  echo "🎯 首选后端 CliRelay：先尝试 CliRelay 全栈"
-  restore_clirelay_data || true
-  if start_clirelay && wait_clirelay_ready "clirelay" 120; then
-    ACTIVE_BACKEND=clirelay
-    docker ps -a
-    echo "✅ 当前生效 AI 网关: CliRelay（首选后端）"
-  else
-    FALLBACK_REASON="首选 CliRelay 未就绪 · compose 启动或 20128 健康检查失败"
-    echo "⚠️ $FALLBACK_REASON，转 OmniRoute..."
-    $COMPOSE logs --tail 80 2>/dev/null || true
-    $COMPOSE down -v --remove-orphans 2>/dev/null || true
-    docker rm -f cli-proxy-api clirelay 2>/dev/null || true
-    if { [ "${OMNIROUTE_PRESTART:-0}" = "1" ] || start_omniroute; } && wait_api_ready "omniroute" 150; then
-      ACTIVE_BACKEND=omniroute
-      docker ps -a
-      echo "✅ 已回退，当前生效 AI 网关: OmniRoute（首选 CliRelay 失败）"
-    else
-      echo "⚠️ OmniRoute 也未就绪，打印日志并回退 CLIProxyAPI..."
-      docker logs omniroute --tail 100 || true
-      docker rm -f omniroute 2>/dev/null || true
+for _b in $BACKEND_CHAIN; do
+  echo "🚀 尝试后端：${_b}"
+  _ok=0
+  case "$_b" in
+    omniroute)
+      { [ "${OMNIROUTE_PRESTART:-0}" = "1" ] || start_omniroute; } \
+        && wait_api_ready "omniroute" 150 && _ok=1 || true
+      ;;
+    clirelay)
+      restore_clirelay_data || true
+      start_clirelay && wait_clirelay_ready "clirelay" 120 && _ok=1 || true
+      ;;
+    cliproxyapi)
       restore_cliproxyapi_data
-      if start_cliproxyapi && wait_clirelay_ready "cliproxyapi" 120; then
-        ACTIVE_BACKEND=cliproxyapi
-        docker ps -a
-        echo "✅ 已回退，当前生效 AI 网关: CLIProxyAPI（单容器，20128 统一端口）"
-      else
-        echo "❌ 三个后端全部未就绪（clirelay/omniroute/cliproxyapi）"
-        printf 'ACTIVE_BACKEND=none\n' > "$BACKEND_STATE"
-        [ -n "${PIN_SOURCE:-}" ] && printf 'PIN_SOURCE=%s\n' "$PIN_SOURCE" >> "$BACKEND_STATE"
-        printf 'PRIMARY_BACKEND=%s\n' "$PRIMARY_BACKEND" >> "$BACKEND_STATE"
-        [ -n "${PREFERRED_BACKEND:-}" ] && printf 'PREFERRED_BACKEND=%s\n' "$PREFERRED_BACKEND" >> "$BACKEND_STATE"
-        [ -n "${FALLBACK_REASON:-}" ] && printf 'FALLBACK_REASON=%s\n' "$FALLBACK_REASON" >> "$BACKEND_STATE"
-        _ai_m=""; tg_add_title _ai_m "❌ AI 网关全部未就绪"
-        tg_add_kv _ai_m "首选" "$PRIMARY_BACKEND"
-        _ai_notify alert
-        docker logs cliproxyapi --tail 100 2>/dev/null || true
-        exit 1
-      fi
-    fi
+      start_cliproxyapi && wait_clirelay_ready "cliproxyapi" 120 && _ok=1 || true
+      ;;
+  esac
+  if [ "$_ok" = "1" ]; then
+    ACTIVE_BACKEND="$_b"
+    break
   fi
-elif { [ "${OMNIROUTE_PRESTART:-0}" = "1" ] || start_omniroute; } && wait_api_ready "omniroute" 150; then
-  ACTIVE_BACKEND=omniroute
-  docker ps -a
-  echo "✅ 当前生效 AI 网关: OmniRoute"
-else
-  if [ -z "${FALLBACK_REASON:-}" ]; then
-    FALLBACK_REASON="OmniRoute 未能在预期时间内就绪 · compose 启动或 20128 健康检查失败"
-  fi
-  echo "⚠️ $FALLBACK_REASON，打印日志并回退 CliRelay..."
-  echo "--- omniroute logs (tail 100) ---"
-  docker logs omniroute --tail 100 || true
-  docker rm -f omniroute 2>/dev/null || true
-
-  # 交接偏好（preferred_backend）：上一轮若降级在 CLIProxyAPI，先把它拉回来可让
-  # 交接窗口最短；但 OmniRoute 已经在上面完整试过，所以这不影响「每轮重试主用」。
-  if [ "$PREFERRED_BACKEND" = "cliproxyapi" ]; then
-    echo "🎯 交接偏好后端 cliproxyapi：先尝试 CLIProxyAPI 以缩短空窗"
-    restore_cliproxyapi_data
-    if start_cliproxyapi && wait_clirelay_ready "cliproxyapi" 120; then
-      ACTIVE_BACKEND=cliproxyapi
-      docker ps -a
-      echo "✅ 已回退，当前生效 AI 网关: CLIProxyAPI（偏好后端，单容器，20128 统一端口）"
-    else
-      echo "⚠️ 偏好后端 CLIProxyAPI 未就绪，继续按标准降级链回退"
-    fi
-  fi
-
-  if [ -z "${ACTIVE_BACKEND:-}" ]; then
-    restore_clirelay_data || {
-      [ -z "${FALLBACK_REASON:-}" ] && FALLBACK_REASON="CliRelay 数据准备失败 · 归档缺失/校验失败或 bootstrap 迁移失败"
-      echo "⚠️ CliRelay 数据准备失败，跳过 CliRelay 直接回退 CLIProxyAPI"
-    }
-  fi
-
-  if [ -z "${ACTIVE_BACKEND:-}" ] && [ -f "$CLIRELAY_DIR/docker-compose.yml" ] \
-    && start_clirelay && wait_clirelay_ready "clirelay" 120; then
-    ACTIVE_BACKEND=clirelay
-    docker ps -a
-    echo "✅ 已回退，当前生效 AI 网关: CliRelay（全栈，20128 统一端口）"
-  elif [ -z "${ACTIVE_BACKEND:-}" ]; then
-    [ -z "${ACTIVE_BACKEND:-}" ] && [ -z "${FALLBACK_REASON:-}" ] && \
-      FALLBACK_REASON="CliRelay 未能在预期时间内就绪 · compose 启动或 20128 健康检查失败"
-    echo "⚠️ CliRelay 也未就绪，打印日志并回退 CLIProxyAPI..."
-    echo "--- clirelay compose logs (tail 80) ---"
-    $COMPOSE logs --tail 80 2>/dev/null || true
-    $COMPOSE down -v --remove-orphans 2>/dev/null || true
-    docker rm -f cli-proxy-api clirelay 2>/dev/null || true
-
-    restore_cliproxyapi_data
-    if start_cliproxyapi && wait_clirelay_ready "cliproxyapi" 120; then
-      ACTIVE_BACKEND=cliproxyapi
-      docker ps -a
-      echo "✅ 已回退，当前生效 AI 网关: CLIProxyAPI（单容器，20128 统一端口）"
-    else
-      echo "❌ 三个后端全部未就绪（omniroute/clirelay/cliproxyapi）"
-      # 2026-11-01：失败态也写 BACKEND_STATE —— 此前 exit 1 在写文件之前发生，
-      # 下游 Runner 就绪通知读不到、默认显示 omniroute（假信息）。
-      printf 'ACTIVE_BACKEND=none\n' > "$BACKEND_STATE"
-      [ -n "${PIN_SOURCE:-}" ] && printf 'PIN_SOURCE=%s\n' "$PIN_SOURCE" >> "$BACKEND_STATE"
-      printf 'PRIMARY_BACKEND=%s\n' "$PRIMARY_BACKEND" >> "$BACKEND_STATE"
-      [ -n "${PREFERRED_BACKEND:-}" ] && printf 'PREFERRED_BACKEND=%s\n' "$PREFERRED_BACKEND" >> "$BACKEND_STATE"
-      [ -n "${FALLBACK_REASON:-}" ] && printf 'FALLBACK_REASON=%s\n' "$FALLBACK_REASON" >> "$BACKEND_STATE"
-      _ai_m=""; tg_add_title _ai_m "❌ AI 网关全部未就绪"
-      _ai_notify alert
+  [ -z "${FALLBACK_REASON:-}" ] && FALLBACK_REASON="${_b} 未能在预期时间内就绪 · 启动或 20128 健康检查失败"
+  case "$_b" in
+    omniroute)
+      docker logs omniroute --tail 100 2>/dev/null || true
+      docker rm -f omniroute 2>/dev/null || true
+      ;;
+    clirelay)
+      $COMPOSE logs --tail 80 2>/dev/null || true
+      $COMPOSE down -v --remove-orphans 2>/dev/null || true
+      docker rm -f cli-proxy-api clirelay 2>/dev/null || true
+      ;;
+    cliproxyapi)
       docker logs cliproxyapi --tail 100 2>/dev/null || true
-      exit 1
-    fi
-  fi
+      ;;
+  esac
+done
+
+if [ -z "${ACTIVE_BACKEND:-}" ]; then
+  echo "❌ 三个后端全部未就绪（${BACKEND_CHAIN}）"
+  printf 'ACTIVE_BACKEND=none\n' > "$BACKEND_STATE"
+  printf 'START_BACKEND=%s\n' "$START_BACKEND" >> "$BACKEND_STATE"
+  printf 'FALLBACK_REASON=%s\n' "${FALLBACK_REASON:-全部后端未就绪}" >> "$BACKEND_STATE"
+  _ai_m=""; tg_add_title _ai_m "❌ AI 网关全部未就绪"
+  tg_add_kv _ai_m "起始" "$START_BACKEND"
+  _ai_notify alert
+  docker logs cliproxyapi --tail 100 2>/dev/null || true
+  exit 1
 fi
+
+docker ps -a
+if [ "$ACTIVE_BACKEND" = "$START_BACKEND" ]; then
+  FALLBACK_REASON=""
+  echo "✅ 当前生效 AI 网关: ${ACTIVE_BACKEND}"
+else
+  echo "✅ 已降级，当前生效 AI 网关: ${ACTIVE_BACKEND}（起始 ${START_BACKEND}）"
+fi
+
 {
   printf 'ACTIVE_BACKEND=%s\n' "$ACTIVE_BACKEND"
-  if [ -n "${PIN_SOURCE:-}" ]; then printf 'PIN_SOURCE=%s\n' "$PIN_SOURCE"; fi
-  printf 'PRIMARY_BACKEND=%s\n' "${PRIMARY_BACKEND:-omniroute}"
-  if [ -n "${PREFERRED_BACKEND:-}" ]; then printf 'PREFERRED_BACKEND=%s\n' "$PREFERRED_BACKEND"; fi
+  printf 'START_BACKEND=%s\n' "$START_BACKEND"
   if [ -n "${FALLBACK_REASON:-}" ]; then printf 'FALLBACK_REASON=%s\n' "$FALLBACK_REASON"; fi
 } > "$BACKEND_STATE"
 
@@ -1143,14 +1013,8 @@ if [ "${OMNIROUTE_NOTIFY:-1}" != "0" ]; then
       tg_add_kv _ai_m "结论" "服务已就绪，健康检查通过"
       _ai_tier=""
     fi
-    # 2026-12-03：把「pin 还是 auto」讲清楚，避免把定点验证误读成降级卡死
-    if [ -n "${PIN_SOURCE:-}" ]; then
-      tg_add_kv _ai_m "模式" "pinned（${PIN_SOURCE}）· 不降级"
-    elif [ -n "${PREFERRED_BACKEND:-}" ]; then
-      tg_add_kv _ai_m "模式" "auto（降级链）· 首选 ${PRIMARY_BACKEND} · 交接偏好 ${PREFERRED_BACKEND}"
-    else
-      tg_add_kv _ai_m "模式" "auto（降级链）· 首选 ${PRIMARY_BACKEND}"
-    fi
+    # 2026-12-03：把「从谁开始、现在是谁」讲清楚，一眼看出是否发生降级
+    tg_add_kv _ai_m "起始" "${START_BACKEND:-omniroute}"
     # 2026-11-01 首弹实拍（run 41351683271，主人转发反馈）：原版只有标题+footer，
     # 比五网关就绪通知薄 —— 补齐 接口/镜像（omniroute）/自检 三件。统一端口方案：
     # 三后端全部服务在 127.0.0.1:20128（降级不换端口），接口行恒同。OmniRoute 是

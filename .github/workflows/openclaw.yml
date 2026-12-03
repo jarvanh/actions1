@@ -556,9 +556,7 @@ jobs:
         continue-on-error: true
         env:
           AI_BACKEND_INPUT: ${{ inputs.ai_backend || 'auto' }}
-          # 2026-12-03：持久 pin（仓库变量，改动即生效/解除）与交接偏好（仅排序）
-          AI_BACKEND_PIN: ${{ vars.OPENCLAW_AI_BACKEND_PIN }}
-          AI_BACKEND_PRIMARY: ${{ vars.OPENCLAW_AI_BACKEND_PRIMARY }}
+          # 2026-12-03：交接带入上一轮生效后端（粘性起点，不是 pin）
           AI_BACKEND_PREFERRED: ${{ inputs.preferred_backend || '' }}
         run: |
           set -uo pipefail
@@ -1711,9 +1709,7 @@ jobs:
           AUTOCLAW_STATS_REMOTE: dropbox:self-hosted/autoclaw-proxy/lifetime_stats.json
           AUTOCLAW_PORT: "8322"
           AI_BACKEND_INPUT: ${{ inputs.ai_backend || 'auto' }}
-          # 2026-12-03：持久 pin（仓库变量，改动即生效/解除）与交接偏好（仅排序）
-          AI_BACKEND_PIN: ${{ vars.OPENCLAW_AI_BACKEND_PIN }}
-          AI_BACKEND_PRIMARY: ${{ vars.OPENCLAW_AI_BACKEND_PRIMARY }}
+          # 2026-12-03：交接带入上一轮生效后端（粘性起点，不是 pin）
           AI_BACKEND_PREFERRED: ${{ inputs.preferred_backend || '' }}
         run: |
           set -uo pipefail
@@ -2147,9 +2143,7 @@ jobs:
         env:
           # 手动运行时可指定本次使用的网关后端（auto = 自动降级链）；定时触发为 auto
           AI_BACKEND_INPUT: ${{ inputs.ai_backend || 'auto' }}
-          # 2026-12-03：持久 pin（仓库变量，改动即生效/解除）与交接偏好（仅排序）
-          AI_BACKEND_PIN: ${{ vars.OPENCLAW_AI_BACKEND_PIN }}
-          AI_BACKEND_PRIMARY: ${{ vars.OPENCLAW_AI_BACKEND_PRIMARY }}
+          # 2026-12-03：交接带入上一轮生效后端（粘性起点，不是 pin）
           AI_BACKEND_PREFERRED: ${{ inputs.preferred_backend || '' }}
           # 归档存在但恢复失败→bootstrap 空库时发 tier=alert 告警（P0 加固 2026-10-11）
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -2501,9 +2495,7 @@ jobs:
           AUTOCLAW_STATS_REMOTE: dropbox:self-hosted/autoclaw-proxy/lifetime_stats.json
           AUTOCLAW_PORT: "8322"
           AI_BACKEND_INPUT: ${{ inputs.ai_backend || 'auto' }}
-          # 2026-12-03：持久 pin（仓库变量，改动即生效/解除）与交接偏好（仅排序）
-          AI_BACKEND_PIN: ${{ vars.OPENCLAW_AI_BACKEND_PIN }}
-          AI_BACKEND_PRIMARY: ${{ vars.OPENCLAW_AI_BACKEND_PRIMARY }}
+          # 2026-12-03：交接带入上一轮生效后端（粘性起点，不是 pin）
           AI_BACKEND_PREFERRED: ${{ inputs.preferred_backend || '' }}
         run: |
           set -uo pipefail
@@ -2894,17 +2886,13 @@ jobs:
           # 当前生效 AI 网关 + 回退原因（状态文件由 AI 网关启动步骤写入）
           AI_BACKEND="omniroute"
           AI_FALLBACK_REASON=""
-          AI_PIN_SOURCE=""
-          AI_PRIMARY_BACKEND="omniroute"
-          AI_PREFERRED_BACKEND=""
+          AI_START_BACKEND="omniroute"
           if [ -f /tmp/active-ai-backend.env ]; then
             AI_BACKEND=$(grep '^ACTIVE_BACKEND=' /tmp/active-ai-backend.env | tail -n 1 | cut -d= -f2- || true)
             AI_FALLBACK_REASON=$(grep '^FALLBACK_REASON=' /tmp/active-ai-backend.env | tail -n 1 | cut -d= -f2- || true)
-            AI_PIN_SOURCE=$(grep '^PIN_SOURCE=' /tmp/active-ai-backend.env | tail -n 1 | cut -d= -f2- || true)
-            AI_PRIMARY_BACKEND=$(grep '^PRIMARY_BACKEND=' /tmp/active-ai-backend.env | tail -n 1 | cut -d= -f2- || true)
-            AI_PREFERRED_BACKEND=$(grep '^PREFERRED_BACKEND=' /tmp/active-ai-backend.env | tail -n 1 | cut -d= -f2- || true)
+            AI_START_BACKEND=$(grep '^START_BACKEND=' /tmp/active-ai-backend.env | tail -n 1 | cut -d= -f2- || true)
           fi
-          AI_PRIMARY_BACKEND="${AI_PRIMARY_BACKEND:-omniroute}"
+          AI_START_BACKEND="${AI_START_BACKEND:-omniroute}"
           AI_BACKEND="${AI_BACKEND:-omniroute}"
 
           # 恢复来源（2026-10-23）：主包正常时不必提示；用了历史 revision 必须
@@ -2998,12 +2986,10 @@ jobs:
           # 此前二者拼成一个串整段套 <code>，等于让自然语言冒充机器值（规范 · 取值行口径）
           tg_add_section msg "🤖 AI 网关 · 1"
           tg_add_block msg "$(tree_lines "后端：<code>$(escape_html "${_ai_backend}")</code> · $(escape_html "${_ai_state}")")"
-          if [ -n "$AI_PIN_SOURCE" ]; then
-            tg_add_note msg "模式：pinned（${AI_PIN_SOURCE}）· 不降级"
-          elif [ -n "$AI_PREFERRED_BACKEND" ]; then
-            tg_add_note msg "模式：auto（降级链）· 首选 ${AI_PRIMARY_BACKEND} · 交接偏好 ${AI_PREFERRED_BACKEND}"
+          if [ "$AI_START_BACKEND" != "$AI_BACKEND" ]; then
+            tg_add_note msg "起始：${AI_START_BACKEND}（已降级到 ${AI_BACKEND}）"
           else
-            tg_add_note msg "模式：auto（降级链）· 首选 ${AI_PRIMARY_BACKEND}"
+            tg_add_note msg "起始：${AI_START_BACKEND}"
           fi
           if [ -n "$AI_FALLBACK_REASON" ]; then
             tg_add_note msg "回退原因：${AI_FALLBACK_REASON}"
