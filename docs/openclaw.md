@@ -233,6 +233,7 @@ OmniRoute（主用）→ CliRelay（全栈）→ CLIProxyAPI（单容器）。
 | 定时触发 / 普通轮 | `auto`：**每轮都重试** OmniRoute，失败再 CliRelay → CLIProxyAPI |
 | 手动 `workflow_dispatch` 指定 `ai_backend` | 一次性 pin：只跑该后端，失败即失败（便于定点验证） |
 | 仓库变量 `OPENCLAW_AI_BACKEND_PIN` | 持久 pin：每轮都读，改动即固定/解除，不依赖某次 dispatch |
+| 仓库变量 `OPENCLAW_AI_BACKEND_PRIMARY` | **首选后端**（默认 `omniroute`）：auto 轮先试它，失败仍走降级链；置 `clirelay` 即「首选 CliRelay」 |
 | 交接继任轮 | 只继承 `preferred_backend`（回退顺序偏好），**不再继承 pin** |
 
 **为什么不再继承 pin：** 旧逻辑把上一轮 `ACTIVE_BACKEND` 当 `ai_backend` 传给继任轮，
@@ -246,13 +247,17 @@ OmniRoute 再也不会被尝试 —— 2026-12-02 14:44 → 12-03 10:18 连续�
 # 一次性（定点验证，只影响这一轮）
 gh workflow run openclaw.yml --repo jarvanh/actions1 --ref main -f ai_backend=clirelay
 
-# 持久（每轮生效，置空或 auto 解除）
+# 持久 pin（独占，不降级；置空或 auto 解除）
 gh variable set OPENCLAW_AI_BACKEND_PIN --repo jarvanh/actions1 --body clirelay
 gh variable delete OPENCLAW_AI_BACKEND_PIN --repo jarvanh/actions1
+
+# 首选后端（仍保留降级链；默认 omniroute）
+gh variable set OPENCLAW_AI_BACKEND_PRIMARY --repo jarvanh/actions1 --body clirelay
+gh variable delete OPENCLAW_AI_BACKEND_PRIMARY --repo jarvanh/actions1   # 回到 OmniRoute 首选
 ```
 
 状态文件 `/tmp/active-ai-backend.env` 记录 `ACTIVE_BACKEND`、`FALLBACK_REASON`、
-`PIN_SOURCE`（`input` / `repo-variable`）与 `PREFERRED_BACKEND`；启动通知与 SSH 入口
+`PIN_SOURCE`（`input` / `repo-variable`）、`PRIMARY_BACKEND` 与 `PREFERRED_BACKEND`；启动通知与 SSH 入口
 通知都会显示「pinned（来源）」或「auto（降级链）· 交接偏好」，避免把定点验证误读成降级卡死。
 
 **归档口径：** 最终归档只刷新生效后端的包；非生效后端目录不存在属正常态，

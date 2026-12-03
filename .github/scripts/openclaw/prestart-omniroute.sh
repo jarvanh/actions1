@@ -35,6 +35,15 @@ if [ "$BACKEND" != "auto" ] && [ "$BACKEND" != "omniroute" ]; then
   echo 2 > "$RC"
   exit 0
 fi
+# 2026-12-03：首选后端不是 OmniRoute 时同样不能预起 —— 预起会启动容器占住
+# 20128，与首选后端端口冲突。auto 轮由网关步在首选失败后同步拉起 OmniRoute。
+PRIMARY="${AI_BACKEND_PRIMARY:-omniroute}"
+case "$PRIMARY" in omniroute|clirelay|cliproxyapi) ;; *) PRIMARY="omniroute" ;; esac
+if [ "$BACKEND" = "auto" ] && [ "$PRIMARY" != "omniroute" ]; then
+  log "primary=${PRIMARY}，跳过 OmniRoute 预起（避免占用 20128）"
+  echo 2 > "$RC"
+  exit 0
+fi
 
 # 复用网关脚本里的真源逻辑，避免逻辑漂移：抽取它的「变量段 + 函数定义段」
 # （从 BACKEND_STATE 定义到「主流程」注释之前，不含 P5b barrier / 降级链），

@@ -558,6 +558,7 @@ jobs:
           AI_BACKEND_INPUT: ${{ inputs.ai_backend || 'auto' }}
           # 2026-12-03：持久 pin（仓库变量，改动即生效/解除）与交接偏好（仅排序）
           AI_BACKEND_PIN: ${{ vars.OPENCLAW_AI_BACKEND_PIN }}
+          AI_BACKEND_PRIMARY: ${{ vars.OPENCLAW_AI_BACKEND_PRIMARY }}
           AI_BACKEND_PREFERRED: ${{ inputs.preferred_backend || '' }}
         run: |
           set -uo pipefail
@@ -1712,6 +1713,7 @@ jobs:
           AI_BACKEND_INPUT: ${{ inputs.ai_backend || 'auto' }}
           # 2026-12-03：持久 pin（仓库变量，改动即生效/解除）与交接偏好（仅排序）
           AI_BACKEND_PIN: ${{ vars.OPENCLAW_AI_BACKEND_PIN }}
+          AI_BACKEND_PRIMARY: ${{ vars.OPENCLAW_AI_BACKEND_PRIMARY }}
           AI_BACKEND_PREFERRED: ${{ inputs.preferred_backend || '' }}
         run: |
           set -uo pipefail
@@ -2147,6 +2149,7 @@ jobs:
           AI_BACKEND_INPUT: ${{ inputs.ai_backend || 'auto' }}
           # 2026-12-03：持久 pin（仓库变量，改动即生效/解除）与交接偏好（仅排序）
           AI_BACKEND_PIN: ${{ vars.OPENCLAW_AI_BACKEND_PIN }}
+          AI_BACKEND_PRIMARY: ${{ vars.OPENCLAW_AI_BACKEND_PRIMARY }}
           AI_BACKEND_PREFERRED: ${{ inputs.preferred_backend || '' }}
           # 归档存在但恢复失败→bootstrap 空库时发 tier=alert 告警（P0 加固 2026-10-11）
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -2500,6 +2503,7 @@ jobs:
           AI_BACKEND_INPUT: ${{ inputs.ai_backend || 'auto' }}
           # 2026-12-03：持久 pin（仓库变量，改动即生效/解除）与交接偏好（仅排序）
           AI_BACKEND_PIN: ${{ vars.OPENCLAW_AI_BACKEND_PIN }}
+          AI_BACKEND_PRIMARY: ${{ vars.OPENCLAW_AI_BACKEND_PRIMARY }}
           AI_BACKEND_PREFERRED: ${{ inputs.preferred_backend || '' }}
         run: |
           set -uo pipefail
@@ -2891,13 +2895,16 @@ jobs:
           AI_BACKEND="omniroute"
           AI_FALLBACK_REASON=""
           AI_PIN_SOURCE=""
+          AI_PRIMARY_BACKEND="omniroute"
           AI_PREFERRED_BACKEND=""
           if [ -f /tmp/active-ai-backend.env ]; then
             AI_BACKEND=$(grep '^ACTIVE_BACKEND=' /tmp/active-ai-backend.env | tail -n 1 | cut -d= -f2- || true)
             AI_FALLBACK_REASON=$(grep '^FALLBACK_REASON=' /tmp/active-ai-backend.env | tail -n 1 | cut -d= -f2- || true)
             AI_PIN_SOURCE=$(grep '^PIN_SOURCE=' /tmp/active-ai-backend.env | tail -n 1 | cut -d= -f2- || true)
+            AI_PRIMARY_BACKEND=$(grep '^PRIMARY_BACKEND=' /tmp/active-ai-backend.env | tail -n 1 | cut -d= -f2- || true)
             AI_PREFERRED_BACKEND=$(grep '^PREFERRED_BACKEND=' /tmp/active-ai-backend.env | tail -n 1 | cut -d= -f2- || true)
           fi
+          AI_PRIMARY_BACKEND="${AI_PRIMARY_BACKEND:-omniroute}"
           AI_BACKEND="${AI_BACKEND:-omniroute}"
 
           # 恢复来源（2026-10-23）：主包正常时不必提示；用了历史 revision 必须
@@ -2994,9 +3001,9 @@ jobs:
           if [ -n "$AI_PIN_SOURCE" ]; then
             tg_add_note msg "模式：pinned（${AI_PIN_SOURCE}）· 不降级"
           elif [ -n "$AI_PREFERRED_BACKEND" ]; then
-            tg_add_note msg "模式：auto（降级链）· 交接偏好 ${AI_PREFERRED_BACKEND}"
+            tg_add_note msg "模式：auto（降级链）· 首选 ${AI_PRIMARY_BACKEND} · 交接偏好 ${AI_PREFERRED_BACKEND}"
           else
-            tg_add_note msg "模式：auto（降级链）"
+            tg_add_note msg "模式：auto（降级链）· 首选 ${AI_PRIMARY_BACKEND}"
           fi
           if [ -n "$AI_FALLBACK_REASON" ]; then
             tg_add_note msg "回退原因：${AI_FALLBACK_REASON}"
