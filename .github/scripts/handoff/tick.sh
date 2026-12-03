@@ -33,17 +33,22 @@ if [ -f "$FORCE_FILE" ]; then FORCE=1; fi
 
 # ── 1. 触发继任者（T-12min 或手动请求，一次性）──
 if [ ! -f "$SID_FILE" ] && [ "$REMAIN" -gt 0 ] && { [ "$FORCE" = 1 ] || [ "$REMAIN" -le "$TRIGGER_AT" ]; }; then
+  # 2026-12-03（主人拍板）：只传「偏好」，绝不传 pin。
+  # 旧逻辑把上一轮 ACTIVE_BACKEND 当 ai_backend 传给继任轮，而 ai_backend 非 auto
+  # 就是 pinned（不降级、不重试主用）——一次瞬时降级被永久继承，OmniRoute 再也
+  # 不会被尝试（12-02 起连续多轮「CLIProxyAPI（pinned）」实锤）。现在继任轮恒走
+  # auto 降级链；此值仅用于让继任轮在 OmniRoute 失败时优先回退到上一轮的后端。
   _backend="$(grep -E '^ACTIVE_BACKEND=' /tmp/active-ai-backend.env 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
   _backend="${_backend//[^a-z]/}"
-  _backend="${_backend:-auto}"
+  case "$_backend" in omniroute|clirelay|cliproxyapi) ;; *) _backend="" ;; esac
   _t0=$(date +%s)
   if [ "$FORCE" = 1 ]; then
     echo "[handoff-tick] 🖐 手动交接请求：立即派发继任者（不等 T-${TRIGGER_AT}s，剩余 ${REMAIN}s）"
   else
-    echo "[handoff-tick] T-${REMAIN}s：触发继任者（handoff_of=$GITHUB_RUN_ID ai_backend=$_backend）"
+    echo "[handoff-tick] T-${REMAIN}s：触发继任者（handoff_of=$GITHUB_RUN_ID preferred_backend=${_backend:-none}）"
   fi
   if gh workflow run openclaw.yml --repo "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF_NAME:-main}" \
-      -f handoff_of="$GITHUB_RUN_ID" -f ai_backend="$_backend" 2>/dev/null; then
+      -f handoff_of="$GITHUB_RUN_ID" -f preferred_backend="$_backend" 2>/dev/null; then
     # 拿新 run id：workflow_dispatch 里 createdAt 晚于触发瞬间、且非本 run 的最新一个。
     # 手动 dispatch 撞车的概率 = 用户恰在这 2s 内手动跑（可忽略），createdAt 过滤兜一层。
     _sid=""

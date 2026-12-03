@@ -25,6 +25,15 @@ on:
         type: string
         required: false
         default: ""
+      # 2026-12-03（主人拍板）：交接只传「偏好」不传 pin。
+      # 语义 = OmniRoute 仍必须每轮重试；它失败后若此值为 cliproxyapi，先回退
+      # CLIProxyAPI 以缩短交接空窗，否则按 CliRelay → CLIProxyAPI 的默认顺序。
+      # 普通/定时触发的 run 留空即可。
+      preferred_backend:
+        description: "交接偏好后端（仅影响回退顺序，不是 pin）"
+        type: string
+        required: false
+        default: ""
       # 2026-11-11：启动方式开关。auto 跟随仓库变量 OPENCLAW_HANDOFF（生产默认）；
       # traditional 强制关闭交接（本轮不派发继任者、不交出，死线走传统收尾）；
       # handoff 强制开启（即使仓库变量被关掉，也按交接模式跑，便于定点验证）。
@@ -547,6 +556,9 @@ jobs:
         continue-on-error: true
         env:
           AI_BACKEND_INPUT: ${{ inputs.ai_backend || 'auto' }}
+          # 2026-12-03：持久 pin（仓库变量，改动即生效/解除）与交接偏好（仅排序）
+          AI_BACKEND_PIN: ${{ vars.OPENCLAW_AI_BACKEND_PIN }}
+          AI_BACKEND_PREFERRED: ${{ inputs.preferred_backend || '' }}
         run: |
           set -uo pipefail
           rm -f /tmp/omniroute-prestart.rc /tmp/omniroute-prestart.log /tmp/omniroute-prestart.pid
@@ -1698,6 +1710,9 @@ jobs:
           AUTOCLAW_STATS_REMOTE: dropbox:self-hosted/autoclaw-proxy/lifetime_stats.json
           AUTOCLAW_PORT: "8322"
           AI_BACKEND_INPUT: ${{ inputs.ai_backend || 'auto' }}
+          # 2026-12-03：持久 pin（仓库变量，改动即生效/解除）与交接偏好（仅排序）
+          AI_BACKEND_PIN: ${{ vars.OPENCLAW_AI_BACKEND_PIN }}
+          AI_BACKEND_PREFERRED: ${{ inputs.preferred_backend || '' }}
         run: |
           set -uo pipefail
           OC_DIR="${GITHUB_WORKSPACE}/.github/scripts/openclaw"
@@ -2130,6 +2145,9 @@ jobs:
         env:
           # 手动运行时可指定本次使用的网关后端（auto = 自动降级链）；定时触发为 auto
           AI_BACKEND_INPUT: ${{ inputs.ai_backend || 'auto' }}
+          # 2026-12-03：持久 pin（仓库变量，改动即生效/解除）与交接偏好（仅排序）
+          AI_BACKEND_PIN: ${{ vars.OPENCLAW_AI_BACKEND_PIN }}
+          AI_BACKEND_PREFERRED: ${{ inputs.preferred_backend || '' }}
           # 归档存在但恢复失败→bootstrap 空库时发 tier=alert 告警（P0 加固 2026-10-11）
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -2480,6 +2498,9 @@ jobs:
           AUTOCLAW_STATS_REMOTE: dropbox:self-hosted/autoclaw-proxy/lifetime_stats.json
           AUTOCLAW_PORT: "8322"
           AI_BACKEND_INPUT: ${{ inputs.ai_backend || 'auto' }}
+          # 2026-12-03：持久 pin（仓库变量，改动即生效/解除）与交接偏好（仅排序）
+          AI_BACKEND_PIN: ${{ vars.OPENCLAW_AI_BACKEND_PIN }}
+          AI_BACKEND_PREFERRED: ${{ inputs.preferred_backend || '' }}
         run: |
           set -uo pipefail
           OC_DIR="${GITHUB_WORKSPACE}/.github/scripts/openclaw"
@@ -2869,9 +2890,13 @@ jobs:
           # 当前生效 AI 网关 + 回退原因（状态文件由 AI 网关启动步骤写入）
           AI_BACKEND="omniroute"
           AI_FALLBACK_REASON=""
+          AI_PIN_SOURCE=""
+          AI_PREFERRED_BACKEND=""
           if [ -f /tmp/active-ai-backend.env ]; then
             AI_BACKEND=$(grep '^ACTIVE_BACKEND=' /tmp/active-ai-backend.env | tail -n 1 | cut -d= -f2- || true)
             AI_FALLBACK_REASON=$(grep '^FALLBACK_REASON=' /tmp/active-ai-backend.env | tail -n 1 | cut -d= -f2- || true)
+            AI_PIN_SOURCE=$(grep '^PIN_SOURCE=' /tmp/active-ai-backend.env | tail -n 1 | cut -d= -f2- || true)
+            AI_PREFERRED_BACKEND=$(grep '^PREFERRED_BACKEND=' /tmp/active-ai-backend.env | tail -n 1 | cut -d= -f2- || true)
           fi
           AI_BACKEND="${AI_BACKEND:-omniroute}"
 
@@ -2966,6 +2991,13 @@ jobs:
           # 此前二者拼成一个串整段套 <code>，等于让自然语言冒充机器值（规范 · 取值行口径）
           tg_add_section msg "🤖 AI 网关 · 1"
           tg_add_block msg "$(tree_lines "后端：<code>$(escape_html "${_ai_backend}")</code> · $(escape_html "${_ai_state}")")"
+          if [ -n "$AI_PIN_SOURCE" ]; then
+            tg_add_note msg "模式：pinned（${AI_PIN_SOURCE}）· 不降级"
+          elif [ -n "$AI_PREFERRED_BACKEND" ]; then
+            tg_add_note msg "模式：auto（降级链）· 交接偏好 ${AI_PREFERRED_BACKEND}"
+          else
+            tg_add_note msg "模式：auto（降级链）"
+          fi
           if [ -n "$AI_FALLBACK_REASON" ]; then
             tg_add_note msg "回退原因：${AI_FALLBACK_REASON}"
           fi
@@ -5592,9 +5624,11 @@ jobs:
                     send_archive_alert "CliRelay.tar.gz" "归档失败 · 退出码 $rc" "归档脚本执行失败，详见原始输出" "${clirelay_final_output:-归档脚本无输出}"
                   fi
                 else
-                  echo "⚠️ /tmp/local_CliRelay 不存在，跳过 CliRelay 归档"
-                  record_archive_result "CliRelay.tar.gz" fail 0 "部署目录未初始化"
-                  send_archive_alert "CliRelay.tar.gz" "归档失败 · 退出码 3" "CliRelay 本地部署目录未初始化 · 通常表示回退路径未执行" "clirelay_dir_missing"
+                  # 2026-12-03（主人拍板）：非生效后端的部署目录缺失属正常态
+                  #（例如全程由 OmniRoute 服务，CliRelay 回退路径未执行）。此时
+                  # 云端旧包仍可恢复，不覆盖、不发失败告警，只记 skip。
+                  echo "ℹ️ /tmp/local_CliRelay 不存在（本轮未走 CliRelay），保留云端旧快照"
+                  record_archive_result "CliRelay.tar.gz" skip 0 "本轮未启用 · 沿用云端旧快照"
                 fi
                 ;;
               cliproxyapi)
@@ -5610,9 +5644,8 @@ jobs:
                     send_archive_alert "CLIProxyAPI.tar.gz" "归档失败 · 退出码 $rc" "归档脚本执行失败，详见原始输出" "${cliproxyapi_final_output:-归档脚本无输出}"
                   fi
                 else
-                  echo "⚠️ /tmp/local_CLIPProxyAPI 不存在，跳过 CLIProxyAPI 归档"
-                  record_archive_result "CLIProxyAPI.tar.gz" fail 0 "数据目录未初始化"
-                  send_archive_alert "CLIProxyAPI.tar.gz" "归档失败 · 退出码 3" "CLIProxyAPI 本地数据目录未初始化 · 通常表示回退路径未执行" "cliproxyapi_dir_missing"
+                  echo "ℹ️ /tmp/local_CLIPProxyAPI 不存在（本轮未走 CLIProxyAPI），保留云端旧快照"
+                  record_archive_result "CLIProxyAPI.tar.gz" skip 0 "本轮未启用 · 沿用云端旧快照"
                 fi
                 ;;
               *)

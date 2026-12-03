@@ -23,7 +23,13 @@ log() { echo "[$(date '+%F %T')] $*" >> "$LOG" 2>&1; }
 
 # pinned 到 clirelay / cliproxyapi 时不该抢先起 OmniRoute（占 20128 会让
 # pinned 后端端口冲突）。auto / omniroute 才预起；后者仍由网关步做健康判定。
+# 2026-12-03：pin 口径与 run-ai-gateway.sh 对齐 —— 输入优先，其次仓库变量；
+# 交接偏好（AI_BACKEND_PREFERRED）不是 pin，auto 轮照样预起 OmniRoute。
 BACKEND="${AI_BACKEND_INPUT:-auto}"
+if [ -z "$BACKEND" ] || [ "$BACKEND" = "auto" ]; then
+  BACKEND="${AI_BACKEND_PIN:-auto}"
+fi
+[ -z "$BACKEND" ] && BACKEND="auto"
 if [ "$BACKEND" != "auto" ] && [ "$BACKEND" != "omniroute" ]; then
   log "pinned=${BACKEND}，跳过 OmniRoute 预起"
   echo 2 > "$RC"

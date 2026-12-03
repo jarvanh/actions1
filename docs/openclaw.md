@@ -213,13 +213,50 @@ cutover 在停服务**之前**落 `/tmp/openclaw-handoff/switching`：
 | Prepare runtime env | 生成 `~/runtime-env.sh` 并设为 `BASH_ENV`：加载 `~/.openclaw/.env`、继承 runner add_path、本地化 gh/git 认证 | — |
 | Install / Run Cloudflared Tunnel | 命名隧道 `oc`（`ai-api` 在网关步骤起） | `oc.<VD>.eu.org`→18789 |
 | Run rss-to-telegram container | `rongronggg9/rss-to-telegram:latest`，启动门禁 = 独立 bot secret `TELEGRAM_BOT_TOKEN_RSS_SB_BOT`（未配置则跳过启动，本轮不产生数据、最终归档也跳过上传） | 数据 `/tmp/local_rsstt`（config + data） |
-| Run AI API gateway | OmniRoute 单后端（回退链：CliRelay → CLIProxyAPI） | 20128 → 隧道 `ai-api` |
+| Run AI API gateway | 三后端降级链 OmniRoute → CliRelay → CLIProxyAPI（见「AI 网关后端选择与 pin」） | 20128 → 隧道 `ai-api` |
 | Run workbuddy-gateway | 先查 GitHub Releases 决定是否更新二进制，再 `serve`（见第八节） | 8318（仅本机） |
 | Run OpenClaw | 自愈主流程（本文第三、四章） | 18789 |
 | Start background archive loop | 主包每 60 分钟、小包（AI 网关 / zcode / rsstt / zcode2api-data）每 20 分钟归档，`flock` 防重入（2026-11-19 主包降频） | Dropbox |
 | Keep alive → Stop OpenClaw and Final Archive → Notify OpenClaw final archive result → Trigger next OpenClaw run | 收尾与自我接力；失败轮也会触发继任 run（cancel/guard 让位除外） | — |
 
 > rss-to-telegram 带一层自愈：登录被 `AuthKeyDuplicatedError` 判废时删掉 `bot.session*` 重启一次并立即归档。
+
+### AI 网关后端选择与 pin（2026-12-03）
+
+三个后端统一服务在 `127.0.0.1:20128`，降级不换端口、不改客户端、不重建隧道：
+OmniRoute（主用）→ CliRelay（全栈）→ CLIProxyAPI（单容器）。
+
+**行为口径：**
+
+| 场景 | 行为 |
+|---|---|
+| 定时触发 / 普通轮 | `auto`：**每轮都重试** OmniRoute，失败再 CliRelay → CLIProxyAPI |
+| 手动 `workflow_dispatch` 指定 `ai_backend` | 一次性 pin：只跑该后端，失败即失败（便于定点验证） |
+| 仓库变量 `OPENCLAW_AI_BACKEND_PIN` | 持久 pin：每轮都读，改动即固定/解除，不依赖某次 dispatch |
+| 交接继任轮 | 只继承 `preferred_backend`（回退顺序偏好），**不再继承 pin** |
+
+**为什么不再继承 pin：** 旧逻辑把上一轮 `ACTIVE_BACKEND` 当 `ai_backend` 传给继任轮，
+而任何非 `auto` 值都是 pinned（不降级、不重试主用）。一次瞬时降级因此被一轮轮继承，
+OmniRoute 再也不会被尝试 —— 2026-12-02 14:44 → 12-03 10:18 连续多轮
+`CLIProxyAPI（pinned）`，约 19.5 小时主用与备胎都没跑，直到某轮 cron（无输入）才恢复。
+
+**如何 pin：**
+
+```bash
+# 一次性（定点验证，只影响这一轮）
+gh workflow run openclaw.yml --repo jarvanh/actions1 --ref main -f ai_backend=clirelay
+
+# 持久（每轮生效，置空或 auto 解除）
+gh variable set OPENCLAW_AI_BACKEND_PIN --repo jarvanh/actions1 --body clirelay
+gh variable delete OPENCLAW_AI_BACKEND_PIN --repo jarvanh/actions1
+```
+
+状态文件 `/tmp/active-ai-backend.env` 记录 `ACTIVE_BACKEND`、`FALLBACK_REASON`、
+`PIN_SOURCE`（`input` / `repo-variable`）与 `PREFERRED_BACKEND`；启动通知与 SSH 入口
+通知都会显示「pinned（来源）」或「auto（降级链）· 交接偏好」，避免把定点验证误读成降级卡死。
+
+**归档口径：** 最终归档只刷新生效后端的包；非生效后端目录不存在属正常态，
+记 `skip · 沿用云端旧快照`，不再发失败告警（旧包仍可用于恢复）。
 > Sub-Store 不在本 workflow 内运行（2026-09-13 移除）：本 workflow 无任何步骤消费它，原先只是借这台 runner 当第二宿主；服务由 `sub-store.yml` 单宿主提供。
 
 ## 一、设计目标
