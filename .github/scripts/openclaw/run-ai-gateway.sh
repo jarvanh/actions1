@@ -893,12 +893,6 @@ FALLBACK_REASON=""
 # pinned 模式：手动运行时显式指定后端 → 只跑它，失败即失败（不降级），
 # 便于定点验证单个后端；auto（默认/定时触发）走完整降级链
 PINNED_BACKEND="${AI_BACKEND_INPUT:-auto}"
-# 2026-12-03（主人拍板）：交接继任轮不接受 pinned 继承。继任轮是对等托管轮，
-# 不是定点验证轮；旧版 tick 或提前派发带进来的 pinned 一律按 auto 走降级链，
-# 避免某个降级后端被一轮轮锁死（12-02 起连续多轮「CLIProxyAPI（pinned）」实锤）。
-if [ -n "${HANDOFF_OF:-}" ]; then
-  PINNED_BACKEND="auto"
-fi
 
 if [ "$PINNED_BACKEND" = "omniroute" ]; then
   if { [ "${OMNIROUTE_PRESTART:-0}" = "1" ] || start_omniroute; } && wait_api_ready "omniroute" 150; then
