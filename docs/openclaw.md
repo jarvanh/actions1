@@ -255,6 +255,15 @@ gh workflow run openclaw.yml --repo jarvanh/actions1 --ref main -f ai_backend=cl
 gh workflow run openclaw.yml --repo jarvanh/actions1 --ref main -f ai_backend=omniroute
 ```
 
+**在交接时指定后端**（不用等下一轮自然启动）：
+
+```bash
+echo clirelay > /tmp/openclaw-ai-start-backend   # 下次交接从这个后端起
+touch /tmp/openclaw-handoff-request              # 立刻交接（不写文件则等 T-12min）
+```
+
+文件被交接消费后自动删除；下一轮以该后端为粘性起点。
+
 ## 一、设计目标
 
 1. **主状态包永远可用**：`openclaw.tar.gz` 只由健康运行写入，任何时刻恢复它都能得到一个可启动的状态。

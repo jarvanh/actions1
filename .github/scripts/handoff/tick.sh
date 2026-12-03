@@ -41,6 +41,21 @@ if [ ! -f "$SID_FILE" ] && [ "$REMAIN" -gt 0 ] && { [ "$FORCE" = 1 ] || [ "$REMA
   _backend="$(grep -E '^ACTIVE_BACKEND=' /tmp/active-ai-backend.env 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
   _backend="${_backend//[^a-z]/}"
   case "$_backend" in omniroute|clirelay|cliproxyapi) ;; *) _backend="" ;; esac
+  # 一次性交接指定后端（2026-12-03 主人要求）：
+  #   echo clirelay > /tmp/openclaw-ai-start-backend
+  # 下次交接即从该后端起，并作为下一轮的粘性起点；文件用后即删。
+  _req_file="${HANDOFF_AI_BACKEND_FILE:-/tmp/openclaw-ai-start-backend}"
+  if [ -f "$_req_file" ]; then
+    _req="$(tr -d '[:space:]' < "$_req_file" | tr 'A-Z' 'a-z')"
+    case "$_req" in
+      omniroute|clirelay|cliproxyapi)
+        _backend="$_req"
+        echo "[handoff-tick] 🎯 交接指定后端：${_backend}（来自 ${_req_file}）"
+        rm -f "$_req_file"
+        ;;
+      *) echo "[handoff-tick] ⚠️ 忽略非法交接后端：${_req}" ;;
+    esac
+  fi
   _t0=$(date +%s)
   if [ "$FORCE" = 1 ]; then
     echo "[handoff-tick] 🖐 手动交接请求：立即派发继任者（不等 T-${TRIGGER_AT}s，剩余 ${REMAIN}s）"
