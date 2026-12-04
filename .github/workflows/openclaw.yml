@@ -4412,11 +4412,24 @@ jobs:
           #（实测 NRestarts=121，每 30s 一轮，每轮还顺手 cleanup 一次）。
           # 真源仓库检出路径固定，缺失时回落到该路径；文件不存在则只降级告警能力，
           # 绝不能因此让整个归档循环退出。
-          WS_DIR="${GITHUB_WORKSPACE:-/home/runner/work/actions/actions}"
-          if [ -f "$WS_DIR/.github/scripts/telegram/tg_notify.sh" ]; then
+          # 2026-12-04：systemd 重启不继承 GITHUB_WORKSPACE，旧默认路径 actions/actions
+          # 已不存在 → tg_notify 长期加载失败、归档失败只进日志。改为多候选探测：
+          # 当前 job 工作区 → 旧路径 → 持久 home 的 dsh/repo（最新克隆）。
+          WS_DIR=""
+          for _ws in "${GITHUB_WORKSPACE:-}" \
+                     "/home/runner/work/actions1/actions1" \
+                     "/home/runner/work/actions/actions" \
+                     "$HOME/.openclaw/dsh/repo"; do
+            if [ -n "$_ws" ] && [ -f "$_ws/.github/scripts/telegram/tg_notify.sh" ]; then
+              WS_DIR="$_ws"
+              break
+            fi
+          done
+          if [ -n "$WS_DIR" ]; then
             source "$WS_DIR/.github/scripts/telegram/tg_notify.sh"
+            echo "[$(date '+%F %T')] ✅ tg_notify 已加载: $WS_DIR"
           else
-            echo "[$(date '+%F %T')] ⚠️ tg_notify.sh not found at $WS_DIR; alerts degraded to log-only"
+            echo "[$(date '+%F %T')] ⚠️ tg_notify.sh not found（已试 GITHUB_WORKSPACE/work 路径/~/..../dsh/repo）; alerts degraded to log-only"
             send_tg() { echo "[send_tg degraded] $1" >&2; return 0; }
             tg_add_title() { :; }
             tg_add_path() { :; }
@@ -4424,6 +4437,10 @@ jobs:
             tg_add_section() { :; }
             tg_add_pre() { :; }
             tg_add_footer() { :; }
+            # 降级分支必须把助手函数也 stub 掉：调用点会先做 $(tg_tail_safe ...)
+            # 命令替换，缺函数会直接 command not found（2026-12-04 实测）。
+            tg_tail_safe() { printf '%s' "${1:-}" | tail -c "${2:-1200}" 2>/dev/null || true; }
+            tg_tail_file_safe() { [ -r "${1:-}" ] && tail -c "${2:-1200}" "$1" 2>/dev/null || true; }
           fi
 
 
