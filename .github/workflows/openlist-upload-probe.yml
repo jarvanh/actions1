@@ -77,21 +77,23 @@ jobs:
           SZ="$PROBE_SIZE_GIB"
           dd if=/dev/urandom of=/tmp/probe.bin bs=1M count=$(( SZ * 1024 )) status=none
           ls -lh /tmp/probe.bin
-      - name: A1/A2 · rclone WebDAV 整包 PUT
+      - name: A1 · rclone WebDAV 整包 PUT（2GiB / 3.4GiB 阈值探测）
+        continue-on-error: true
         run: |
           set -uo pipefail
-          for sz in 2 1.5; do
-            f=/tmp/probe_${sz}.bin
-            dd if=/tmp/probe.bin of="$f" bs=1M count=$(( sz * 1024 )) status=none 2>/dev/null || true
-            echo "=== WebDAV PUT ${sz}GiB ==="
+          for mb in 2048 3482; do
+            f=/tmp/probe_${mb}m.bin
+            head -c $(( mb * 1024 * 1024 )) /tmp/probe.bin > "$f" 2>/dev/null || cp /tmp/probe.bin "$f"
+            echo "=== WebDAV PUT ${mb}MiB ==="
             start=$(date +%s)
-            if timeout 1800 rclone copyto "$f" "$TARGET/webdav_${sz}g.bin" --timeout 1700s 2>&1 | tail -3; then
-              echo "结果: 成功 用时 $(( $(date +%s) - start ))s"
+            if timeout 2400 rclone copyto "$f" "$TARGET/webdav_${mb}m.bin" --timeout 2300s 2>&1 | tail -3; then
+              echo "结果_${mb}MiB: 成功 用时 $(( $(date +%s) - start ))s"
             else
-              echo "结果: 失败 用时 $(( $(date +%s) - start ))s"
+              echo "结果_${mb}MiB: 失败 用时 $(( $(date +%s) - start ))s"
             fi
           done
       - name: A3/A4 · OpenList 原生 API 上传
+        continue-on-error: true
         run: |
           set -uo pipefail
           source "$GITHUB_WORKSPACE/.github/scripts/openlist/load_all.sh"
@@ -111,6 +113,7 @@ jobs:
             -F "file=@/tmp/probe.bin" -m 3600) || code=curl_fail
           echo "http=$code 用时 $(( $(date +%s) - start ))s 响应: $(head -c 300 /tmp/form_resp.json)"
       - name: A5 · 1.5GiB 分卷上传（切分方案验证）
+        continue-on-error: true
         run: |
           set -uo pipefail
           mkdir -p /tmp/vols
