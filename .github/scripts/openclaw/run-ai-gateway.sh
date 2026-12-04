@@ -678,6 +678,14 @@ start_clirelay() {
     echo "✅ PostgreSQL 数据导入完成"
   fi
   $COMPOSE -f "$CLIRELAY_DIR/docker-compose.yml" -f "$CLIRELAY_DIR/docker-compose.port-override.yml" up -d || return 1
+  # CliRelay 全栈起来后再确保 hostagent（面板「主机/数据库」上报）。
+  # setup-env 在启动前调用会因 PG 未运行而 SKIP（2026-12-04 实测：10:44 环境
+  # 重建时 PG 尚未起，直到手工补跑才恢复），所以收口放在这里，失败不阻塞启动。
+  local _ha_script="$HOME/.openclaw/workspace/scripts/clirelay-hostagent-ensure.sh"
+  if [ -f "$_ha_script" ]; then
+    bash "$_ha_script" >/tmp/clirelay-hostagent-ensure.log 2>&1 || true
+    echo "🩺 clirelay-hostagent ensure: $(tail -n 1 /tmp/clirelay-hostagent-ensure.log 2>/dev/null || echo 'no output')"
+  fi
 }
 
 # ---------- CLIProxyAPI 单容器启动（回退后端；端口改绑 20128→容器 8317） ----------
