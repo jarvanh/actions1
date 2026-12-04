@@ -1,0 +1,137 @@
+# OpenList 联通云盘上传探针（2026-12-04）
+#
+# 目的: 定位 wopan175/wopan176Crypt 大文件 `unchunked simple update failed: 500` 的绕行方案。
+# 已知: rclone v1.76 webdav 无 chunk 选项，整包 PUT 在两个 wopan 后端对 2~4GB 文件 100% 复现 500；
+#       同一文件在 wopan176Crypt 偶发成功（size 相关而非文件损坏）。
+#
+# 探针矩阵（每个用例独立文件名，跑完统一删除;只写 wopan175 测试目录，不碰源端）:
+#   A1 rclone WebDAV 整包 PUT  2.0GiB  —— 复现 500 的基线
+#   A2 rclone WebDAV 整包 PUT  1.5GiB  —— 阈值探测（若成功，说明上限在 1.5~2G 之间）
+#   A3 OpenList /api/fs/put    2.0GiB  —— OpenList 原生上传通道（header token）
+#   A4 OpenList /api/fs/form   2.0GiB  —— 表单上传通道
+#   A5 7z 分卷 1.5GiB×N 上传           —— 验证切分方案可行性（模拟 file_split）
+#
+# 安全: 测试目录 /_upload_probe_<ts>/，结束时统一删除; 不触碰源端 onedrive:
+name: openlist-upload-probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      probe_size_gib:
+        description: "探针大文件大小（GiB）"
+        required: false
+        type: string
+        default: "2"
+      target:
+        description: "探针目标目录（openlist: 开头）"
+        required: false
+        type: string
+        default: "openlist:wopan175/_upload_probe"
+
+concurrency: openlist-upload-probe
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      OPENLIST_ADMIN_PASSWORD: ${{ secrets.OPENLIST_ADMIN_PASSWORD }}
+      PROBE_SIZE_GIB: ${{ inputs.probe_size_gib || '2' }}
+      TARGET: ${{ inputs.target || 'openlist:wopan175/_upload_probe' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: rclone-install
+        run: |
+          set -e
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" install
+      - name: rclone-config
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE }}
+        run: |
+          set -e
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" config
+      - name: 拉起 OpenList 容器（探针副本）
+        run: |
+          set -e
+          docker rm -f openlist-probe 2>/dev/null || true
+          sudo mkdir -p /opt/openlist-data
+          sudo chmod 0777 /opt/openlist-data
+          rclone copy dropbox:self-hosted/openlist/data /opt/openlist-data \
+            --exclude "data.db-wal" --exclude "data.db-shm" --exclude "data.db-journal" \
+            --exclude "log/**" --exclude "temp/**"
+          docker run -d --restart=no -v /opt/openlist-data:/opt/openlist/data \
+            -p 5244:5244 -e PUID=0 -e PGID=0 -e UMASK=022 \
+            --name=openlist-probe openlistteam/openlist:beta
+      - name: 校验 OpenList 就绪
+        run: |
+          set -e
+          source "$GITHUB_WORKSPACE/.github/scripts/openlist/load_all.sh"
+          if wait_openlist_ready; then echo "✅ 探针副本容器已就绪"; else echo "❌ 容器未能就绪"; exit 1; fi
+      - name: 生成探针数据
+        run: |
+          set -e
+          SZ="$PROBE_SIZE_GIB"
+          dd if=/dev/urandom of=/tmp/probe.bin bs=1M count=$(( SZ * 1024 )) status=none
+          ls -lh /tmp/probe.bin
+      - name: A1/A2 · rclone WebDAV 整包 PUT
+        run: |
+          set -uo pipefail
+          for sz in 2 1.5; do
+            f=/tmp/probe_${sz}.bin
+            dd if=/tmp/probe.bin of="$f" bs=1M count=$(( sz * 1024 )) status=none 2>/dev/null || true
+            echo "=== WebDAV PUT ${sz}GiB ==="
+            start=$(date +%s)
+            if timeout 1800 rclone copyto "$f" "$TARGET/webdav_${sz}g.bin" --timeout 1700s 2>&1 | tail -3; then
+              echo "结果: 成功 用时 $(( $(date +%s) - start ))s"
+            else
+              echo "结果: 失败 用时 $(( $(date +%s) - start ))s"
+            fi
+          done
+      - name: A3/A4 · OpenList 原生 API 上传
+        run: |
+          set -uo pipefail
+          source "$GITHUB_WORKSPACE/.github/scripts/openlist/load_all.sh"
+          TOKEN=$(_get_openlist_token) || { echo '❌ 取 token 失败'; exit 1; }
+          HOST=http://127.0.0.1:5244
+          DIR=$(echo "$TARGET" | sed 's|^openlist:||')
+          echo "=== /api/fs/put 整包 2GiB（header token）==="
+          start=$(date +%s)
+          code=$(curl -s -o /tmp/put_resp.json -w '%{http_code}' -X PUT "$HOST/api/fs/put" \
+            -H "Authorization: $TOKEN" -H "File-Path: $(python3 -c "import urllib.parse,sys;print(urllib.parse.quote('/'+ '$DIR'.strip('/') + '/api_put_2g.bin'))")" \
+            -H "Content-Type: application/octet-stream" --data-binary @/tmp/probe.bin -m 3600) || code=curl_fail
+          echo "http=$code 用时 $(( $(date +%s) - start ))s 响应: $(head -c 300 /tmp/put_resp.json)"
+          echo "=== /api/fs/form 表单 2GiB ==="
+          start=$(date +%s)
+          code=$(curl -s -o /tmp/form_resp.json -w '%{http_code}' -X POST "$HOST/api/fs/form" \
+            -H "Authorization: $TOKEN" -H "File-Path: $(python3 -c "import urllib.parse;print(urllib.parse.quote('/' + '$DIR'.strip('/') + '/api_form_2g.bin'))")" \
+            -F "file=@/tmp/probe.bin" -m 3600) || code=curl_fail
+          echo "http=$code 用时 $(( $(date +%s) - start ))s 响应: $(head -c 300 /tmp/form_resp.json)"
+      - name: A5 · 1.5GiB 分卷上传（切分方案验证）
+        run: |
+          set -uo pipefail
+          mkdir -p /tmp/vols
+          split -b 1610612736 -d /tmp/probe.bin /tmp/vols/probe.bin.part
+          echo "分卷数: $(ls /tmp/vols | wc -l)"
+          ok=0; fail=0
+          for v in /tmp/vols/*; do
+            start=$(date +%s)
+            if timeout 900 rclone copyto "$v" "$TARGET/$(basename $v)" --timeout 850s 2>&1 | tail -2; then
+              ok=$((ok+1)); echo "  成功 $(basename $v) 用时 $(( $(date +%s) - start ))s"
+            else
+              fail=$((fail+1)); echo "  失败 $(basename $v)"
+            fi
+          done
+          echo "分卷结果: 成功 $ok · 失败 $fail"
+      - name: 校验落盘 + 清理
+        if: always()
+        run: |
+          set -uo pipefail
+          echo "=== 目标端实际落盘（后端真值）==="
+          rclone lsl "$TARGET" 2>/dev/null | tail -20 || true
+          echo "=== 清理探针目录 ==="
+          rclone purge "$TARGET" --retries 1 --timeout 600s 2>&1 | tail -3 || true
+          echo "探针结束"
