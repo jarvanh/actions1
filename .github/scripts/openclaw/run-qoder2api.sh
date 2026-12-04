@@ -163,12 +163,18 @@ else
   # ≤30s 的上游短频控窗服务端 sleep 等过后正常服务，客户端不再看到瞬态 429
   #（2026-11-01 Kimi 21s 实锤：10s 预算接不住 + 客户端不认 Retry-After 直接抛错）。
   # 远小于排队既有 600s 等待预算，无占坑风险。
+  # 2026-12-04（1.9.20 用量落盘修复）：新版本默认把 usage 写到 /app/logs/usage
+  # （容器内匿名卷，重建即丢），而看板与历史真源在 Dropbox 挂载的 /app/usage。
+  # 显式指回，保证用量落盘连续、看板不再永久「陈旧」。
+  # ⚠️ 环境变量变更需先手工 docker rm -f qoder2api，下一轮才会按新参数重建
+  # （幂等跳过只比对镜像 ID + /ping 200，不看 env）。
   if ! docker run -d --name qoder2api \
     --restart unless-stopped \
     --network omniroute_default \
     -p ${QODER_PORT}:8790 \
     -e HOST=0.0.0.0 -e PORT=8790 -e TZ=Asia/Shanghai \
     -e QD_ERROR_COOLDOWN_WAIT_MAX=30 \
+    -e QD_PROXY_USAGE_DIR=/app/usage \
     -v "$QODER_DATA/accounts:/app/accounts" \
     -v "$QODER_DATA/usage:/app/usage" \
     "$QODER_IMAGE"; then
