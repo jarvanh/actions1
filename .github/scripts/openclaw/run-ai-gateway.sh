@@ -601,6 +601,25 @@ restore_clirelay_data() {
 # ---------- CliRelay 全栈启动：postgres 先行 → SQL 导入 → 全栈 up（旧逻辑移植 + 统一端口） ----------
 start_clirelay() {
   echo "🚀 Starting CliRelay compose stack..."
+  # 2026-12-04（主人）：固定容器名写进 base compose，不只放 override ——
+  # updater 或手工 `docker compose` 只读 base 文件，不写就会退回 clirelay-postgres-1 /
+  # clirelay-redis-1（面板「db 上报过时」复发路径）。此处幂等注入，下面 override 同值保留。
+  python3 - "$CLIRELAY_DIR/docker-compose.yml" <<'PY' || true
+import re, sys
+path = sys.argv[1]
+lines = open(path, encoding="utf-8").read().splitlines()
+def ensure(service, name):
+    start = next((i for i, l in enumerate(lines) if l == f"  {service}:"), None)
+    if start is None:
+        return
+    end = next((i for i in range(start + 1, len(lines))
+                if re.match(r"^  [A-Za-z0-9_.-]+:\s*$", lines[i])), len(lines))
+    if not any(l.strip() == f"container_name: {name}" for l in lines[start+1:end]):
+        lines.insert(start + 1, f"    container_name: {name}")
+ensure("postgres", "clirelay-postgres")
+ensure("redis", "clirelay-redis")
+open(path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+PY
   docker rm -f cli-proxy-api clirelay 2>/dev/null || true
   # CliRelay 路径若残留上一轮 socat/端口桥接，先拆
   sudo pkill -f 'socat.*TCP-LISTEN:20128' 2>/dev/null || true
