@@ -3113,7 +3113,7 @@ jobs:
           # dropbox:self-hosted/openclaw.tar.gz（两台 VM 无共享 flock，会互相覆盖）。
           # 旧轮死在归档中途时 gate 超时放行（降级，见 gate.sh 注）。
           bash "$GITHUB_WORKSPACE/.github/scripts/handoff/gate.sh" archives_done || true
-          echo "Starting background archive tasks: archive ~/.openclaw every 20 minutes; OmniRoute data is archived periodically and at final shutdown..."
+          echo "Starting background archive tasks: archive ~/.openclaw every 20 minutes; AI gateway data is archived periodically and at final shutdown..."
           cat > /tmp/create-openclaw-archive.sh <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
@@ -4485,7 +4485,7 @@ jobs:
             case "$1" in
               openclaw.tar.gz)                  echo "OpenClaw 主包" ;;
               zcode.tar.gz)                     echo "ZCode" ;;
-              OmniRoute|OmniRoute.tar.gz)       echo "OmniRoute" ;;
+              OmniRoute|OmniRoute.tar.gz)       echo "AI 网关归档" ;;
               rsstt|rsstt.tar.gz)               echo "rss-to-telegram" ;;
               zcode2api-data.tar.gz)            echo "zcode2api 数据" ;;
               *)                                echo "$1" ;;
@@ -5336,7 +5336,7 @@ jobs:
             case "$1" in
               openclaw.tar.gz)                  echo "OpenClaw 主包" ;;
               zcode.tar.gz)                     echo "ZCode" ;;
-              OmniRoute|OmniRoute.tar.gz)       echo "OmniRoute" ;;
+              OmniRoute|OmniRoute.tar.gz)       echo "AI 网关归档" ;;
               rsstt|rsstt.tar.gz)               echo "rss-to-telegram" ;;
               zcode2api-data.tar.gz)            echo "zcode2api 数据" ;;
               *)                                echo "$1" ;;

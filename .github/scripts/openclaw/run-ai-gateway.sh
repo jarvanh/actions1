@@ -264,16 +264,16 @@ restore_omniroute_data() {
     sleep 15
   done
   if [ "$OMNIROUTE_ARCHIVE_PRESENT" != "1" ]; then
-    echo "ℹ️ 未找到 OmniRoute 归档，走全新 bootstrap"
+    echo "ℹ️ 未找到 AI 网关归档，走全新 bootstrap"
     return 1
   fi
   OMNIROUTE_ARCHIVE_SEEN=1
-  echo "📦 Found OmniRoute.tar.gz! Downloading and validating..."
+  echo "📦 找到 AI 网关归档，开始下载校验…"
   # 2026-10-29（B2）：OmniRoute.tar.gz 已在 Prefetch 后台预取，命中则 mv 收货；
   # 未命中/失败回落原同步下载，判据与语义不变。
   if ! fetch_via_prefetch OmniRoute "$OMNIROUTE_TAR"; then
     if ! rclone copyto "$OMNIROUTE_ARCHIVE" "$OMNIROUTE_TAR"; then
-      echo "⚠️ OmniRoute.tar.gz 下载失败，走全新 bootstrap"
+      echo "⚠️ AI 网关归档下载失败，走全新 bootstrap"
       cleanup_archive_workdir
       return 1
     fi
@@ -281,15 +281,15 @@ restore_omniroute_data() {
   local archive_kb actual_size
   archive_kb=$(du -sk "$OMNIROUTE_TAR" | awk '{print $1}')
   if [ -z "${archive_kb:-}" ] || [ "$archive_kb" -le 0 ]; then
-    echo "❌ OmniRoute extract preflight: unable to calculate archive size" >&2
+    echo "❌ AI 网关归档 preflight：无法计算归档大小" >&2
     exit 1
   fi
-  echo "OmniRoute.tar.gz 大小: ${archive_kb}KB"
-  require_free_kb /tmp $((archive_kb * 3 + 512 * 1024)) "OmniRoute extract preflight"
+  echo "AI 网关归档大小: ${archive_kb}KB"
+  require_free_kb /tmp $((archive_kb * 3 + 512 * 1024)) "AI gateway extract preflight"
   local min_size=$((1024 * 1024))
   actual_size=$(stat -c%s "$OMNIROUTE_TAR" 2>/dev/null || echo 0)
   if [ "$actual_size" -lt "$min_size" ] || ! tar -tzf "$OMNIROUTE_TAR" >/dev/null 2>&1; then
-    echo "⚠️ OmniRoute.tar.gz validation failed，走全新 bootstrap"
+    echo "⚠️ AI 网关归档校验失败，走全新 bootstrap"
     cleanup_archive_workdir
     return 1
   fi
@@ -299,7 +299,7 @@ restore_omniroute_data() {
   # cleanup_archive_workdir 会 rm -rf /tmp/omniroute-restore，
   # 必须等数据卷恢复消费完 data.tar.gz 之后才能调用，不能放在检查前
   if [ ! -f /tmp/omniroute-restore/docker-compose.yml ] || [ ! -f /tmp/omniroute-restore/.env ]; then
-    echo "⚠️ OmniRoute.tar.gz 缺少 docker-compose.yml/.env，走全新 bootstrap"
+    echo "⚠️ AI 网关归档缺少 docker-compose.yml/.env，走全新 bootstrap"
     cleanup_archive_workdir
     return 1
   fi
@@ -949,10 +949,10 @@ if ! restore_omniroute_data; then
   if [ "$OMNIROUTE_ARCHIVE_SEEN" = "1" ]; then
     if source "${GITHUB_WORKSPACE}/.github/scripts/telegram/tg_notify.sh" 2>/dev/null; then
       msg=""
-      tg_add_title msg "🚨 OmniRoute 归档恢复失败 · 空库兜底"
+      tg_add_title msg "🚨 AI 网关归档恢复失败 · 空库兜底"
       tg_add_kv msg "现象" "Dropbox 归档存在，但本轮恢复未走通，已 bootstrap 空库"
       tg_add_kv msg "影响" "无渠道/无入站 key，客户端 401；1MB 体积门将拦住空库回传"
-      tg_add_note msg "根因看本轮日志 OmniRoute 步骤 Found OmniRoute.tar.gz 之后的段"
+      tg_add_note msg "根因看本轮日志 AI 网关恢复步骤（下载归档之后）的段落"
       tg_add_footer msg
       send_tg "$msg" alert || true
     fi
