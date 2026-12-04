@@ -4049,6 +4049,7 @@ jobs:
           # 2. 打包：auths + config.yaml + .env + compose 文件 + sql/（跳过 postgres-data/redis-data/logs/data 原始目录）
           mkdir -p "$STAGE_DIR"
           cp -a "$SRC_DIR/config.yaml" "$SRC_DIR/.env" "$SRC_DIR/docker-compose.yml" "$STAGE_DIR/"
+          if [ -f "$SRC_DIR/.env.generated" ]; then cp -a "$SRC_DIR/.env.generated" "$STAGE_DIR/"; fi
           mkdir -p "$STAGE_DIR/auths" "$STAGE_DIR/sql"
           cp -a "$SRC_DIR/auths/." "$STAGE_DIR/auths/" 2>/dev/null || true
           find "$STAGE_DIR/auths" -name '._*' -delete 2>/dev/null || true

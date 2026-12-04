@@ -589,6 +589,7 @@ bootstrap_clirelay_from_cliproxyapi() {
     printf 'CLIRELAY_POSTGRES_PASSWORD=%s\n' "$pgpass"
   } > "$CLIRELAY_DIR/.env"
   chmod 600 "$CLIRELAY_DIR/.env"
+  cp -a "$CLIRELAY_DIR/.env" "$CLIRELAY_DIR/.env.generated"
   echo "✅ CliRelay 部署目录就绪: $CLIRELAY_DIR"
 }
 
@@ -651,6 +652,7 @@ ensure("postgres", "clirelay-postgres")
 ensure("redis", "clirelay-redis")
 open(path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
 PY
+  [ -f "$CLIRELAY_DIR/.env.generated" ] || cp -a "$CLIRELAY_DIR/.env" "$CLIRELAY_DIR/.env.generated" 2>/dev/null || true
   docker rm -f cli-proxy-api clirelay 2>/dev/null || true
   # CliRelay 路径若残留上一轮 socat/端口桥接，先拆
   sudo pkill -f 'socat.*TCP-LISTEN:20128' 2>/dev/null || true
