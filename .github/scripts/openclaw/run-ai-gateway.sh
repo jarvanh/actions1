@@ -697,6 +697,19 @@ PY
     echo "✅ PostgreSQL 数据导入完成"
   fi
   $COMPOSE -f "$CLIRELAY_DIR/docker-compose.yml" -f "$CLIRELAY_DIR/docker-compose.port-override.yml" up -d || return 1
+  # updater（clirelay-updater）只按 CLIRELAY_PROJECT_DIR 找 docker-compose.yml；
+  # 该目录是持久数据目录（dsh/clirelay-restore），本身没有 compose → 自动更新会失败。
+  # 把 base + 端口/固定名 override 合并后的最终配置写过去（0600），让 updater
+  # 重建服务时端口、容器名、数据路径与应用完全一致。
+  local _upd_dir
+  _upd_dir="$(sed -n 's/^CLIRELAY_PROJECT_DIR=//p' "$CLIRELAY_DIR/.env" | tail -n 1)"
+  if [ -n "$_upd_dir" ] && [ -d "$_upd_dir" ]; then
+    $COMPOSE -f "$CLIRELAY_DIR/docker-compose.yml" -f "$CLIRELAY_DIR/docker-compose.port-override.yml" config \
+      > "$_upd_dir/docker-compose.yml.tmp" 2>/dev/null \
+      && mv "$_upd_dir/docker-compose.yml.tmp" "$_upd_dir/docker-compose.yml" \
+      && chmod 600 "$_upd_dir/docker-compose.yml"
+    echo "🧩 CliRelay updater compose 已生成: $_upd_dir/docker-compose.yml"
+  fi
   # CliRelay 全栈起来后再确保 hostagent（面板「主机/数据库」上报）。
   # setup-env 在启动前调用会因 PG 未运行而 SKIP（2026-12-04 实测：10:44 环境
   # 重建时 PG 尚未起，直到手工补跑才恢复），所以收口放在这里，失败不阻塞启动。
