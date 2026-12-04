@@ -970,7 +970,11 @@ fi
 REQ_BACKEND="${AI_BACKEND_INPUT:-auto}"
 START_BACKEND="$REQ_BACKEND"
 if [ -z "$START_BACKEND" ] || [ "$START_BACKEND" = "auto" ]; then
-  START_BACKEND="${AI_BACKEND_PREFERRED:-omniroute}"
+  # 2026-12-04 主人要求：空值/auto 时默认「当前正在使用的网关」，
+  # 而不是固定 OmniRoute。优先级：preferred > active-ai-backend.env > omniroute。
+  _prev=""
+  [ -f /tmp/active-ai-backend.env ] && _prev="$(grep -m1 '^ACTIVE_BACKEND=' /tmp/active-ai-backend.env | cut -d= -f2- || true)"
+  START_BACKEND="${AI_BACKEND_PREFERRED:-${_prev:-omniroute}}"
 fi
 case "$START_BACKEND" in
   omniroute|clirelay|cliproxyapi) ;;
