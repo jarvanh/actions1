@@ -153,6 +153,22 @@ has_bare_instance() {
 log() { printf '[services] %s\n' "$*"; }
 die() { log "❌ $*"; exit 1; }
 
+# 服务动作来源日志（2026-12-04）：rclone-dropbox 11:27:45 被重启，journal 只有
+# Stopping/Started，查不到是谁下的手。凡经本脚本的 restart/stop 都留一行来源：
+# 时间、动作、单元、调用函数、pid/ppid、父进程命令行、GitHub job/run。
+# 落 ~/.openclaw/logs/service-actions.log（持久盘），同时写 logger 供 journal 检索。
+SERVICE_ACTIONS_LOG="${SERVICE_ACTIONS_LOG:-$HOME/.openclaw/logs/service-actions.log}"
+log_service_action() {
+  local action="$1" unit="$2" ppid_cmd caller
+  ppid_cmd=$(ps -o args= -p "$PPID" 2>/dev/null | tr '\n' ' ' | cut -c1-240)
+  caller="${FUNCNAME[1]:-main}@$(basename "${BASH_SOURCE[1]:-unknown}")"
+  mkdir -p "$(dirname "$SERVICE_ACTIONS_LOG")" 2>/dev/null || true
+  printf '%s\t%s\t%s\tcaller=%s\tpid=%s\tppid=%s\tppid_cmd=%s\tjob=%s\tworkflow=%s\trun=%s\n' \
+    "$(TZ=Asia/Shanghai date '+%F %T')" "$action" "$unit" "$caller" "$$" "$PPID" "$ppid_cmd" \
+    "${GITHUB_JOB:-}" "${GITHUB_WORKFLOW:-}" "${GITHUB_RUN_ID:-}" >> "$SERVICE_ACTIONS_LOG" 2>/dev/null || true
+  logger -t services "action=$action unit=$unit caller=$caller ppid_cmd=$ppid_cmd" 2>/dev/null || true
+}
+
 # ───────────────────────── 日志保留（自动清理） ─────────────────────────
 # 背景（2026-10-05）：日志统一落 Dropbox 后只增不减 ——
 #   - gateway-*.log 按天切分，但网关 config.json 的 keepDays: 7 **实测未生效**
@@ -782,6 +798,7 @@ cmd_ensure() {
   fi
 
   # 每轮重启一次（语义对齐原 nohup 方案的 pkill + 重启；理由见文件头）
+  log_service_action restart "$unit"
   log "重启 $unit（每轮 run 起点，确保跑在最新二进制/依赖上）"
   # 2026-11-11：刚写完单元文件时 restart 可能撞上 "Unit not found"（daemon-reload
   # 与 manager 载入的窗口）—— 实测 archive-loop 因此静默 inactive，watchdog 连报
@@ -827,6 +844,7 @@ cmd_stop() {
 
   # 必须走 systemd stop 而不是 pkill：Restart=always 会把 pkill 杀掉的进程
   # 在 5 秒内拉回来，「等待退出」循环会误判进程残留（收尾步骤语义见 openclaw.yml）
+  log_service_action stop "$unit"
   svc "$name" stop || true
   for _ in $(seq 1 30); do
     svc "$name" is-active --quiet || { log "✅ $name 已停止"; return 0; }

@@ -42,6 +42,30 @@ GRACE="${DROPBOX_DEPS_GRACE_SECS:-180}"
 
 mono_now_us() { awk '{printf "%d", $1 * 1000000}' /proc/uptime 2>/dev/null || echo 0; }
 
+# 挂载换代留痕（2026-12-04）：有人重启 rclone 时 journal 只有 Stopping/Started。
+# 本脚本每轮巡检（健康定时器 5 分钟 / ensure）都会对一次挂载启动时刻，变了就
+# 记一行到 service-actions.log，至少能锁定「何时被换」，与 services.sh 的调用方
+# 日志对照即可定位。状态存持久盘，首轮只落基线不算变更。
+MOUNT_WATCH_STATE="${DROPBOX_DEPS_STATE:-$HOME/.openclaw/state/dropbox-mount-watch.state}"
+ACTIONS_LOG="${SERVICE_ACTIONS_LOG:-$HOME/.openclaw/logs/service-actions.log}"
+record_mount_change() {
+  local rs="$1" prev prev_mono cur_ts
+  [ "$rs" -le 0 ] && return 0
+  prev=$(cat "$MOUNT_WATCH_STATE" 2>/dev/null || true)
+  prev_mono="${prev%%|*}"
+  cur_ts=$(systemctl --user show -p ActiveEnterTimestamp --value rclone-dropbox 2>/dev/null || true)
+  if [ "$prev_mono" = "$rs" ]; then
+    return 0
+  fi
+  mkdir -p "$(dirname "$MOUNT_WATCH_STATE")" 2>/dev/null || true
+  printf '%s|%s' "$rs" "$cur_ts" > "$MOUNT_WATCH_STATE" 2>/dev/null || true
+  [ -n "$prev" ] || return 0
+  mkdir -p "$(dirname "$ACTIONS_LOG")" 2>/dev/null || true
+  printf '%s\tmount-change\trclone-dropbox\told=%s\tnew=%s\tdetected_by=dropbox_dependents\n' \
+    "$(TZ=Asia/Shanghai date '+%F %T')" "${prev#*|}" "$cur_ts" >> "$ACTIONS_LOG" 2>/dev/null || true
+  log "⚠️ 挂载启动时刻变化：${prev#*|} → ${cur_ts}（已记 service-actions.log）"
+}
+
 # 用 Monotonic 时间戳比较，避开 systemctl 输出里的时区缩写歧义
 # （CST 会被 date -d 当成美国中部时间，实测差 14 小时）
 rclone_start_mono() {
@@ -133,6 +157,7 @@ main() {
     log "rclone-dropbox 未运行，跳过"
     return 0
   fi
+  record_mount_change "$rs"
   now_us=$(mono_now_us)
   if [ "$MODE" = heal ] && [ $(( (now_us - rs) / 1000000 )) -lt "$GRACE" ]; then
     log "挂载刚启动 $(( (now_us - rs) / 1000000 ))s（宽限 ${GRACE}s），交给部署步骤接管"
