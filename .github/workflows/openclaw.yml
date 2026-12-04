@@ -446,7 +446,9 @@ jobs:
           set +e
           NAME="$1"; P="$2"
           KEY="$(printf '%s' "$NAME" | tr 'A-Z' 'a-z')"
-          rclone copyto "dropbox:self-hosted/${NAME}.tar.gz" "$P/${NAME}.tar.gz.part" --multi-thread-streams 16
+          _src="dropbox:self-hosted/ai-gateway/$(printf '%s' "$NAME" | tr 'A-Z' 'a-z').tar.gz"
+          rclone lsf "$_src" >/dev/null 2>&1 || _src="dropbox:self-hosted/${NAME}.tar.gz"
+          rclone copyto "$_src" "$P/${NAME}.tar.gz.part" --multi-thread-streams 16
           rc=$?
           if [ "$rc" -eq 0 ] && [ -s "$P/${NAME}.tar.gz.part" ]; then
             mv "$P/${NAME}.tar.gz.part" "$P/${NAME}.tar.gz"
@@ -3317,6 +3319,9 @@ jobs:
             --exclude '*.pid' \
             --exclude '*.jsonl.lock' \
             --exclude 'health-watchdog.env' \
+            --exclude 'ai-gateway/clirelay/postgres-data/**' \
+            --exclude 'ai-gateway/clirelay/redis-data/**' \
+            --exclude 'ai-gateway/*/logs/**' \
             "$SRC_DIR"/ "$STAGE_DIR/.openclaw"/
             rsync_rc=$?
             if [ "$rsync_rc" -eq 0 ] || [ "$rsync_rc" -eq 24 ]; then
@@ -3762,7 +3767,8 @@ jobs:
           # 卷快照走 helper 容器（主容器没起也能打）；sqlite 先做在线一致性备份，
           # 恢复侧优先用 storage-backup.sqlite（活库文件可能撕裂，只作兜底）。
           MIN_SIZE=$((1024 * 1024))
-          SRC_DIR="/home/runner/omniroute"
+          SRC_DIR="/home/runner/.openclaw/ai-gateway/omniroute"
+          [ -d "$SRC_DIR" ] || SRC_DIR="/home/runner/omniroute"
           VOLUME="omniroute_omniroute-data"
           # 2026-11-07（主人拍板）：helper 容器跟随部署目录 compose 的 :latest，
           # 不 pin 具体 tag（prefetch / run-ai-gateway.sh 同口径）；读不到则 :latest 兜底。
@@ -3906,7 +3912,8 @@ jobs:
           fi
 
           MIN_SIZE=$((5 * 1024))
-          SRC_DIR="/tmp/local_CLIPProxyAPI"
+          SRC_DIR="/home/runner/.openclaw/ai-gateway/cliproxyapi"
+          [ -d "$SRC_DIR" ] || SRC_DIR="/tmp/local_CLIPProxyAPI"
           STAGE_DIR=""
 
           cleanup() {
@@ -3976,7 +3983,8 @@ jobs:
           fi
 
           MIN_SIZE=$((5 * 1024))
-          SRC_DIR="/tmp/local_CliRelay"
+          SRC_DIR="/home/runner/.openclaw/ai-gateway/clirelay"
+          [ -d "$SRC_DIR" ] || SRC_DIR="/tmp/local_CliRelay"
           COMPOSE="docker compose -p clirelay -f $SRC_DIR/docker-compose.yml --project-directory $SRC_DIR"
           STAGE_DIR=""
           SQL_TMP=""
@@ -4632,21 +4640,21 @@ jobs:
             case "$ACTIVE_BACKEND" in
               clirelay)
                 AI_ARCHIVE_TAR="$TMP_CLIRELAY_TAR"
-                AI_ARCHIVE_DEST="dropbox:self-hosted/CliRelay.tar.gz"
+                AI_ARCHIVE_DEST="dropbox:self-hosted/ai-gateway/clirelay.tar.gz"
                 AI_ARCHIVE_SCRIPT="/tmp/create-clirelay-archive.sh"
                 AI_LABEL="CliRelay"
                 AI_SUDO_RM="no"
                 ;;
               cliproxyapi)
                 AI_ARCHIVE_TAR="$TMP_CLIPROXYAPI_TAR"
-                AI_ARCHIVE_DEST="dropbox:self-hosted/CLIProxyAPI.tar.gz"
+                AI_ARCHIVE_DEST="dropbox:self-hosted/ai-gateway/cliproxyapi.tar.gz"
                 AI_ARCHIVE_SCRIPT="/tmp/create-cliproxyapi-archive.sh"
                 AI_LABEL="CLIProxyAPI"
                 AI_SUDO_RM="yes"
                 ;;
               *)
                 AI_ARCHIVE_TAR="$TMP_OMNIROUTE_TAR"
-                AI_ARCHIVE_DEST="dropbox:self-hosted/OmniRoute.tar.gz"
+                AI_ARCHIVE_DEST="dropbox:self-hosted/ai-gateway/omniroute.tar.gz"
                 AI_ARCHIVE_SCRIPT="/tmp/create-omniroute-archive.sh"
                 AI_LABEL="OmniRoute"
                 AI_SUDO_RM="no"
@@ -5666,6 +5674,7 @@ jobs:
                 if [ -f "${CLIRELAY_DIR:-/tmp/local_CliRelay}/docker-compose.yml" ] || [ -f /tmp/local_CliRelay/docker-compose.yml ]; then
                   CLIRELAY_FINAL_TAR="/tmp/CliRelay-final.tar.gz"
                   if clirelay_final_output=$(flock -w 600 -E 200 "$LOCK_AIGW" timeout 40m bash /tmp/create-clirelay-archive.sh "$CLIRELAY_FINAL_TAR" 2>&1); then
+                    upload_final_archive "CliRelay.tar.gz" "$CLIRELAY_FINAL_TAR" "dropbox:self-hosted/ai-gateway/clirelay.tar.gz" "$MIN_SIZE" || true
                     upload_final_archive "CliRelay.tar.gz" "$CLIRELAY_FINAL_TAR" "dropbox:self-hosted/CliRelay.tar.gz" "$MIN_SIZE" || true
                   else
                     rc=$?
@@ -5686,6 +5695,7 @@ jobs:
                 if [ -d /tmp/local_CLIPProxyAPI ]; then
                   CLIPROXYAPI_FINAL_TAR="/tmp/CLIProxyAPI-final.tar.gz"
                   if cliproxyapi_final_output=$(flock -w 600 -E 200 "$LOCK_AIGW" timeout 40m bash /tmp/create-cliproxyapi-archive.sh "$CLIPROXYAPI_FINAL_TAR" 2>&1); then
+                    upload_final_archive "CLIProxyAPI.tar.gz" "$CLIPROXYAPI_FINAL_TAR" "dropbox:self-hosted/ai-gateway/cliproxyapi.tar.gz" "$MIN_SIZE" || true
                     upload_final_archive "CLIProxyAPI.tar.gz" "$CLIPROXYAPI_FINAL_TAR" "dropbox:self-hosted/CLIProxyAPI.tar.gz" "$MIN_SIZE" || true
                   else
                     rc=$?
@@ -5723,6 +5733,7 @@ jobs:
                   fi
                   OMNIROUTE_FINAL_TAR="/tmp/OmniRoute-final.tar.gz"
                   if omniroute_final_output=$(flock -w 600 -E 200 "$LOCK_AIGW" timeout 40m bash /tmp/create-omniroute-archive.sh "$OMNIROUTE_FINAL_TAR" 2>&1); then
+                    upload_final_archive "OmniRoute.tar.gz" "$OMNIROUTE_FINAL_TAR" "dropbox:self-hosted/ai-gateway/omniroute.tar.gz" "$MIN_SIZE" || true
                     upload_final_archive "OmniRoute.tar.gz" "$OMNIROUTE_FINAL_TAR" "dropbox:self-hosted/OmniRoute.tar.gz" "$MIN_SIZE" || true
                   else
                     rc=$?

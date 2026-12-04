@@ -113,9 +113,20 @@ mkdir -p /home/runner/omniroute ~/.openclaw/logs
 BACKEND_STATE=/tmp/active-ai-backend.env
 : > "$BACKEND_STATE"
 
-OMNIROUTE_DIR=/home/runner/omniroute
+OMNIROUTE_DIR="${OMNIROUTE_DIR:-}"
+if [ -z "$OMNIROUTE_DIR" ]; then
+  if [ -d "$HOME/.openclaw/ai-gateway/omniroute" ]; then
+    OMNIROUTE_DIR="$HOME/.openclaw/ai-gateway/omniroute"
+  else
+    OMNIROUTE_DIR=/home/runner/omniroute
+  fi
+fi
 OMNIROUTE_TAR=/tmp/OmniRoute.tar.gz
-OMNIROUTE_ARCHIVE="dropbox:self-hosted/OmniRoute.tar.gz"
+if rclone lsf dropbox:self-hosted/ai-gateway/omniroute.tar.gz >/dev/null 2>&1; then
+  OMNIROUTE_ARCHIVE="dropbox:self-hosted/ai-gateway/omniroute.tar.gz"
+else
+  OMNIROUTE_ARCHIVE="dropbox:self-hosted/OmniRoute.tar.gz"
+fi
 # 2026-11-07（主人拍板）：每次部署拉最新版。所有路径的镜像引用恒为
 # :latest（不 pin 具体 tag），启动时显式 compose pull 强制刷新 :latest；
 # 云端归档/交接部署目录可能残留旧 pin（如 3.8.52、本地 patched tag），
@@ -462,9 +473,20 @@ OMNIROUTE_COMPOSE_EOF
 #   ① 端口统一：官方 compose "8317:8317" → 降级路径 docker run 侧 -p 20128:8317
 #     （容器内仍 8317，凭据/配置零改动）；健康检查探测 20128。
 #   ② 函数化保持旧语义：归档恢复优先，无效则 bootstrap。
-CLIRELAY_DIR=/tmp/local_CliRelay
+CLIRELAY_DIR="${CLIRELAY_DIR:-}"
+if [ -z "$CLIRELAY_DIR" ]; then
+  if [ -d "$HOME/.openclaw/ai-gateway/clirelay" ]; then
+    CLIRELAY_DIR="$HOME/.openclaw/ai-gateway/clirelay"
+  else
+    CLIRELAY_DIR=/tmp/local_CliRelay
+  fi
+fi
 CLIRELAY_TAR=/tmp/CliRelay.tar.gz
-CLIRELAY_ARCHIVE="dropbox:self-hosted/CliRelay.tar.gz"
+if rclone lsf dropbox:self-hosted/ai-gateway/clirelay.tar.gz >/dev/null 2>&1; then
+  CLIRELAY_ARCHIVE="dropbox:self-hosted/ai-gateway/clirelay.tar.gz"
+else
+  CLIRELAY_ARCHIVE="dropbox:self-hosted/CliRelay.tar.gz"
+fi
 COMPOSE="docker compose -p clirelay -f $CLIRELAY_DIR/docker-compose.yml --project-directory $CLIRELAY_DIR"
 
 # CliRelay/CLIProxyAPI 服务 8317（容器内），宿主侧统一映射 20128：
@@ -488,7 +510,7 @@ wait_clirelay_ready() {
 
 # ---------- CLIProxyAPI 数据恢复（旧逻辑原样移植，幂等；回退与 bootstrap 共用） ----------
 restore_cliproxyapi_data() {
-  if [ -f /tmp/local_CLIPProxyAPI/config.yaml ]; then
+  if [ -f "$CLIPROXYAPI_DIR/config.yaml" ]; then
     echo "ℹ️ CLIProxyAPI 数据目录已就绪，跳过恢复"
     return 0
   fi
@@ -532,18 +554,27 @@ restore_cliproxyapi_data() {
   find /tmp/local_CLIPProxyAPI -maxdepth 3 | sort || true
 }
 
+CLIPROXYAPI_DIR="${CLIPROXYAPI_DIR:-}"
+if [ -z "$CLIPROXYAPI_DIR" ]; then
+  if [ -d "$HOME/.openclaw/ai-gateway/cliproxyapi" ]; then
+    CLIPROXYAPI_DIR="$HOME/.openclaw/ai-gateway/cliproxyapi"
+  else
+    CLIPROXYAPI_DIR=/tmp/local_CLIPProxyAPI
+  fi
+fi
+
 # ---------- CLIProxyAPI 数据 → CliRelay 部署目录（bootstrap 迁移，旧逻辑原样移植） ----------
 bootstrap_clirelay_from_cliproxyapi() {
   echo "🔄 Bootstrapping CliRelay deployment from CLIProxyAPI data..."
   rm -rf "$CLIRELAY_DIR"
   mkdir -p "$CLIRELAY_DIR"/auths "$CLIRELAY_DIR"/sql "$CLIRELAY_DIR"/postgres-data "$CLIRELAY_DIR"/redis-data "$CLIRELAY_DIR"/logs "$CLIRELAY_DIR"/data
-  if [ -f /tmp/local_CLIPProxyAPI/config.yaml ]; then
-    cp -a /tmp/local_CLIPProxyAPI/config.yaml "$CLIRELAY_DIR/config.yaml"
+  if [ -f "$CLIPROXYAPI_DIR/config.yaml" ]; then
+    cp -a "$CLIPROXYAPI_DIR/config.yaml" "$CLIRELAY_DIR/config.yaml"
   else
     touch "$CLIRELAY_DIR/config.yaml"
   fi
-  if [ -d /tmp/local_CLIPProxyAPI/auth-dir ]; then
-    cp -a /tmp/local_CLIPProxyAPI/auth-dir/. "$CLIRELAY_DIR/auths/" 2>/dev/null || true
+  if [ -d "$CLIPROXYAPI_DIR/auth-dir" ]; then
+    cp -a "$CLIPROXYAPI_DIR/auth-dir/." "$CLIRELAY_DIR/auths/" 2>/dev/null || true
   fi
   find "$CLIRELAY_DIR/auths" -name '._*' -delete 2>/dev/null || true
   curl -fsSL --retry 3 https://raw.githubusercontent.com/kittors/CliRelay/main/docker-compose.yml \
