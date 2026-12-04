@@ -584,8 +584,8 @@ bootstrap_clirelay_from_cliproxyapi() {
   {
     printf 'CLIRELAY_PROJECT_DIR=%s\n' "$CLIRELAY_DIR"
     printf 'AUTH_PATH=/root/.cli-proxy-api\n'
-    printf 'CLIRELAY_POSTGRES_DB=clirelay\n'
-    printf 'CLIRELAY_POSTGRES_USER=clirelay\n'
+    printf 'CLIRELAY_POSTGRES_DB=cliproxy\n'
+    printf 'CLIRELAY_POSTGRES_USER=cliproxy\n'
     printf 'CLIRELAY_POSTGRES_PASSWORD=%s\n' "$pgpass"
   } > "$CLIRELAY_DIR/.env"
   chmod 600 "$CLIRELAY_DIR/.env"
