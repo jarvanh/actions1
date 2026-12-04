@@ -108,7 +108,7 @@ set -euo pipefail
 # 本机渠道上游（workbuddy 8318 / zcode2api 8319 / qingyan 8320 / trae 7864）
 # 由 extra_hosts host.docker.internal:host-gateway 回连。
 echo "Configuring AI API gateway: requested backend = ${AI_BACKEND_INPUT:-auto} (port 20128)..."
-mkdir -p /home/runner/omniroute ~/.openclaw/logs
+mkdir -p ~/.openclaw/ai-gateway/omniroute ~/.openclaw/logs
 
 BACKEND_STATE=/tmp/active-ai-backend.env
 : > "$BACKEND_STATE"
