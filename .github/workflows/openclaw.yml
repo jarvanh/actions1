@@ -3284,8 +3284,14 @@ jobs:
           # Copy a stable snapshot first. rsync may return 24 when live files vanish
           # during copy; that is expected for active OpenClaw session/lock files, so
           # accept 24 and still validate the final tarball.
+          # 2026-12-04：容器用户（uid 70/1001）写入的配置/数据文件 runner 读不到
+          # （dsh/clirelay-restore/config.yaml 0640、local_CliRelay/postgres-data 0700），
+          # 以 runner 跑 rsync 必 rc=23 → 整个主包放弃（12-02、12-04 两次实测）。
+          # 改为 root 读源 + staging 属主归一化；rc=23 再给一次重试（活跃 sqlite
+          # 的 ENODATA 读竞态是同类偶发，见 2026-12-03 18:47 心跳）。
           set +e
-          nice -n 19 ionice -c3 rsync -a --delete \
+          for _try in 1 2; do
+            sudo -n nice -n 19 ionice -c3 rsync -a --delete \
             --exclude '/logs/**' \
             --exclude '/cache/**' \
             --exclude '/backups/**' \
@@ -3306,7 +3312,20 @@ jobs:
             --exclude '*.jsonl.lock' \
             --exclude 'health-watchdog.env' \
             "$SRC_DIR"/ "$STAGE_DIR/.openclaw"/
-          rsync_rc=$?
+            rsync_rc=$?
+            if [ "$rsync_rc" -eq 0 ] || [ "$rsync_rc" -eq 24 ]; then
+              break
+            fi
+            if [ "$_try" -eq 1 ]; then
+              echo "⚠️ rsync rc=$rsync_rc，10s 后重试一次" >&2
+              sleep 10
+            fi
+          done
+          if [ "$rsync_rc" -eq 0 ] || [ "$rsync_rc" -eq 24 ]; then
+            # root 读源会保留源属主（10001/70），统一归 runner 才能被后续
+            # tar / 关键文件回填 / 校验读取；恢复侧本来也以 runner 解包。
+            sudo -n chown -R runner:runner "$STAGE_DIR" 2>/dev/null || true
+          fi
           set -e
           echo "openclaw_archive_timing rsync_sec=$(( $(date +%s) - ARCH_T0 )) rc=${rsync_rc}"
 
