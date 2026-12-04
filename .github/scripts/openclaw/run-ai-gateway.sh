@@ -1005,8 +1005,9 @@ if [ "${OMNIROUTE_NOTIFY:-1}" != "0" ]; then
     _ai_hc="$(curl -s --connect-timeout 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:20128/healthz 2>/dev/null || true)"
     case "$ACTIVE_BACKEND" in
       omniroute)   _ai_ct="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' omniroute 2>/dev/null || true)" ;;
-      clirelay)    _ai_ct="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' clirelay 2>/dev/null || true)" ;;
-      cliproxyapi) _ai_ct="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' cli-proxy-api 2>/dev/null || true)" ;;
+      # CliRelay 与 CLIProxyAPI 的主容器都叫 cli-proxy-api（compose 固定名），
+      # 旧写法 `clirelay` 在本轮改名后已不存在，会永远取空 → 健康状态当 none。
+      clirelay|cliproxyapi) _ai_ct="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' cli-proxy-api 2>/dev/null || true)" ;;
     esac
     _ai_ct_bad=0
     case "${_ai_ct:-none}" in
