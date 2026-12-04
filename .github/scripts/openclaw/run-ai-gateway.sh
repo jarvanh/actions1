@@ -608,6 +608,9 @@ start_clirelay() {
   # 统一端口 override：官方 compose 绑 8317:8317（0.0.0.0），覆盖为宿主
   # 127.0.0.1:20128 → 容器 8317。与 OmniRoute 同宿主端口，降级后客户端/隧道零改动；
   # override 独立成文件不碰云端归档恢复来的 compose 原件。
+  # 2026-12-04（主人要求）：postgres/redis 固定容器名，去掉 compose 自动加的 -1 后缀。
+  # DSN 用服务名 postgres/redis 解析（compose 网络别名），改 container_name 不影响连接；
+  # 数据卷按 project+service 命名，也不受影响。
   printf '%s\n' \
     'services:' \
     '  cli-proxy-api:' \
@@ -618,6 +621,10 @@ start_clirelay() {
     '      - "127.0.0.1:54545:54545"' \
     '      - "127.0.0.1:51121:51121"' \
     '      - "127.0.0.1:11451:11451"' \
+    '  postgres:' \
+    '    container_name: clirelay-postgres' \
+    '  redis:' \
+    '    container_name: clirelay-redis' \
     > "$CLIRELAY_DIR/docker-compose.port-override.yml"
   $COMPOSE -f "$CLIRELAY_DIR/docker-compose.yml" -f "$CLIRELAY_DIR/docker-compose.port-override.yml" up -d postgres || return 1
   local pg_ok=0
