@@ -77,7 +77,7 @@ case "$stage" in
     [ -n "${KV[new_run]:-}" ] && tg_add_link msg "继任" \
       "${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-jarvanh/actions}/actions/runs/${KV[new_run]}" "run ${KV[new_run]}"
     [ -n "${KV[ai]:-}" ] && tg_add_kv msg "AI 数据" "${KV[ai]}"
-    tg_add_note msg "AI 网关（OmniRoute + 上游）与看板随后就绪；全部服务可用时会再发一条并报整体下线时长。"
+    tg_add_note msg "AI 网关（当前主网关与上游）与看板随后就绪；全部服务可用时会再发一条并报整体下线时长。"
     ;;
   full)
     tg_add_title msg "🏁 OpenClaw 交接完成"

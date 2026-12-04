@@ -547,7 +547,7 @@ jobs:
       # 只保留 P5b 上游等齐门 + 20128 健康判定 + 降级链。
       # 位置：Prefetch 之后 —— 归档本身由脚本内 fetch_via_prefetch 收货
       # （消费 Prefetch 已拉起的 OmniRoute.tar.gz），等不到才回落同步下载。
-      - name: Start OmniRoute prestart (background, 与启动段重叠)
+      - name: Start AI gateway prestart (background, 与启动段重叠)
         id: omniroute_prestart
         # 2026-11-10 Phase 1：交接继任轮跳过 —— prestart 会用 ≤20min 前的周期包恢复
         # OmniRoute 数据并起容器，而旧轮的最终归档（含最新数据）要等接管后才上传；
@@ -1682,7 +1682,7 @@ jobs:
               echo "::warning::dropbox 守卫重装失败（孤儿告警可能退回旧版）"
           fi
 
-      - name: AI 网关优先恢复（交接轮：交出后立刻派发，OmniRoute 靠等齐门最后起）
+      - name: AI 网关优先恢复（交接轮：交出后立刻派发，主网关靠等齐门最后起）
         id: ai_priority_restore
         # 2026-11-11 主人定优先级：交接后**先恢复各个 AI 网关**，其他服务可以稍后；
         # OmniRoute 由 run-ai-gateway.sh 的 P5b 等齐门保证最后起（它依赖 6 个上游）。

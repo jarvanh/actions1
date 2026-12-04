@@ -45,6 +45,15 @@ if [ -z "$SB_TOKEN" ] || [ -z "$QB_TOKEN" ]; then
 fi
 
 API="https://api.telegram.org/bot"
+
+# 脱敏：日志不回显 bot token 与 Mini App 路径 token。
+# 2026-12-04 修复：此前三处调用 redact，但全脚本从未定义它——回读失败时
+# 日志抛 `redact: command not found`，且把「实际 URL」吞成空串，排查时看不到真值。
+redact() {
+  local s="$1"
+  [ -n "${SB_TOKEN:-}" ] && s="${s//$SB_TOKEN/<bot-token>}"
+  printf '%s' "$s" | sed -E 's#(/p/)[A-Za-z0-9_-]+#\1<token>#g'
+}
 QB_URL="${QB_URL_BASE}/p/${QB_TOKEN}/"
 
 # ⚠️ setChatMenuButton 不得传 "chat_id": null（实测 400 invalid chat_id）；

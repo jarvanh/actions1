@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ── 「整体上线」判据（2026-11-10，主人定：所有服务都能正常使用才算上线）──
 # 只探本地端口（与生产实际入口一致），逐个探活，全部就绪才算整体上线：
-#   18789 openclaw 网关 / 20128 OmniRoute / 8318 workbuddy / 8319 zcode2api
+#   18789 openclaw 网关 / 20128 AI 主网关（随生效后端） / 8318 workbuddy / 8319 zcode2api
 #   8320 qingyan / 8322 autoclaw / 8790 qoder2api-hub / 8321 quota-board
 # 用法: full-ready.sh [超时秒数，默认 600]
 #       full-ready.sh --check        # 单次快照，不等待、不通知（看门狗用）
@@ -23,7 +23,7 @@ for a in "$@"; do
 done
 P0=$(date +%s)
 # 端口 → 服务名（顺序 = 依赖序，便于日志阅读）
-PORTS="18789:openclaw 20128:omniroute 8318:workbuddy 8319:zcode2api 8320:qingyan 8322:autoclaw 8790:qoder2api 8321:quota-board"
+PORTS="18789:openclaw 20128:ai-gateway 8318:workbuddy 8319:zcode2api 8320:qingyan 8322:autoclaw 8790:qoder2api 8321:quota-board"
 
 port_up() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
@@ -61,7 +61,7 @@ while :; do
     if [ "$ref" -gt 0 ] 2>/dev/null; then
       _total=$(( $(date +%s) - ref ))
       echo "★ 整体上线：旧轮停机 → 全部服务可用 = ${_total}s"
-      # 2026-11-11：单独报「AI 网关恢复」时刻（OmniRoute 起完的标记文件），
+      # 2026-11-11：单独报「AI 网关恢复」时刻（主网关起完的标记文件），
       # 与聊天入口分开 —— 主人要求两个指标都写明，别混成一个「上线」。
       _ai_ready=0
       if [ -f /tmp/ai-gateway-started ]; then
@@ -69,7 +69,7 @@ while :; do
         case "$_ai_ts" in ''|*[!0-9]*) _ai_ts=0 ;; esac
         [ "$_ai_ts" -gt "$ref" ] && _ai_ready=$(( _ai_ts - ref ))
       fi
-      [ "$_ai_ready" -gt 0 ] && echo "★ AI 网关恢复：旧轮停机 → OmniRoute 就绪 = ${_ai_ready}s"
+      [ "$_ai_ready" -gt 0 ] && echo "★ AI 网关恢复：旧轮停机 → 主网关就绪 = ${_ai_ready}s"
       _ai="$(handoff_ai_source_label)"
       bash "$here/handoff-notify.sh" full "downtime=$_total" "ai=$_ai" "ai_ready=${_ai_ready}" \
         "run=${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID:-0}" || true
