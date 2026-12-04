@@ -4412,6 +4412,21 @@ jobs:
           #（实测 NRestarts=121，每 30s 一轮，每轮还顺手 cleanup 一次）。
           # 真源仓库检出路径固定，缺失时回落到该路径；文件不存在则只降级告警能力，
           # 绝不能因此让整个归档循环退出。
+          # 2026-12-04：systemd 不继承 job env → TELEGRAM_* 缺失，tg_notify 的
+          # alert 档（要求 *_ALERT，且不回落主 bot）会直接失败留痕。从持久
+          # .env 载入凭据；本机主 token 即 @SaberFuckBot（与重要通知同通道），
+          # 未单独配置时显式映射到 *_ALERT。
+          _tg_env="$HOME/.openclaw/.env"
+          if [ -f "$_tg_env" ]; then
+            set +eu
+            set -a
+            . "$_tg_env" >/dev/null 2>&1 || true
+            set +a
+            set -eu
+          fi
+          : "${TELEGRAM_BOT_TOKEN_ALERT:=${TELEGRAM_BOT_TOKEN:-}}"
+          : "${TELEGRAM_CHAT_ID_ALERT:=${TELEGRAM_CHAT_ID:-}}"
+          export TELEGRAM_BOT_TOKEN_ALERT TELEGRAM_CHAT_ID_ALERT
           # 2026-12-04：systemd 重启不继承 GITHUB_WORKSPACE，旧默认路径 actions/actions
           # 已不存在 → tg_notify 长期加载失败、归档失败只进日志。改为多候选探测：
           # 当前 job 工作区 → 旧路径 → 持久 home 的 dsh/repo（最新克隆）。
