@@ -2975,13 +2975,19 @@ jobs:
           # 「状态」是自然语言结论 → 说明段，留在取值行里会变成 code/裸交错（规范 · 取值行口径）
           tg_add_note msg "状态：已广播 · 可作为出口节点"
 
-          # 三后端显示映射（2026-10-11 恢复自动降级）：主用 omniroute，降级链 clirelay/cliproxyapi
+          # 三后端显示映射（2026-12-04 改）：状态按「起始 vs 生效」判，
+          # 不再把 CliRelay/CLIProxyAPI 一律标成「已降级」—— 起点就是它时是常态。
           case "$AI_BACKEND" in
-            omniroute)   _ai_backend="OmniRoute";    _ai_state="主用" ;;
-            clirelay)    _ai_backend="CliRelay";     _ai_state="⚠️ 已降级 · 回退后端" ;;
-            cliproxyapi) _ai_backend="CLIProxyAPI";  _ai_state="⚠️ 已降级 · 末级回退" ;;
-            *)           _ai_backend="$AI_BACKEND";  _ai_state="状态未知" ;;
+            omniroute)   _ai_backend="OmniRoute" ;;
+            clirelay)    _ai_backend="CliRelay" ;;
+            cliproxyapi) _ai_backend="CLIProxyAPI" ;;
+            *)           _ai_backend="$AI_BACKEND" ;;
           esac
+          if [ "$AI_BACKEND" = "$AI_START_BACKEND" ]; then
+            _ai_state="本轮起点"
+          else
+            _ai_state="⚠️ 已降级（起始 ${AI_START_BACKEND}）"
+          fi
           # 后端**标识**是机器值 → <code>；「主用」是自然语言结论 → 裸文本。
           # 此前二者拼成一个串整段套 <code>，等于让自然语言冒充机器值（规范 · 取值行口径）
           tg_add_section msg "🤖 AI 网关 · 1"
