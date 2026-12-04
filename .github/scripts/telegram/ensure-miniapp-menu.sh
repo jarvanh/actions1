@@ -10,7 +10,7 @@
 #   不再依赖 workspace 副本，runner 重置也冲不掉。
 #
 # 动作（幂等，重复执行无害）：
-#   1) @openclaw_sb_bot → 设 chat 级 web_app 按钮「📊 看板」→ {QB_URL_BASE}/p/<QUOTA_BOARD_TOKEN>
+#   1) @openclaw_sb_bot → 设默认 web_app 按钮「📊 看板」→ {QB_URL_BASE}/p/<QUOTA_BOARD_TOKEN>/（并清掉本私聊的 chat 级覆盖）
 #   2) @sbsbsbsbsb_openclaw_bot（旧入口 bot）→ 清成 type=commands，避免双入口
 #   3) @openclaw_sb_bot → 读回校验；若 chat 级未生效则清掉该 chat 的菜单覆盖（回到默认按钮）
 #
@@ -52,25 +52,56 @@ QB_URL="${QB_URL_BASE}/p/${QB_TOKEN}/"
 payload_web_app=$(printf '{"menu_button":{"type":"web_app","text":"📊 看板","web_app":{"url":"%s"}}}' "$QB_URL")
 payload_commands='{"menu_button":{"type":"commands"}}'
 
-# setChatMenuButton（不带 chat_id = 默认全局菜单）
-tg_set() {
-  local token="$1" body="$2" name="$3"
-  local resp
-  resp=$(curl -fsS -m 20 -X POST "${API}${token}/setChatMenuButton" \
-    -H 'Content-Type: application/json' -d "$body" 2>&1) || { echo "❌ ${name} setChatMenuButton 请求失败"; return 1; }
-  if printf '%s' "$resp" | grep -q '"ok":true'; then
-    echo "✅ ${name} 菜单按钮已重建"
-  else
-    echo "❌ ${name} setChatMenuButton 返回异常"
-    return 1
-  fi
+# Telegram API 调用：带退避重试（2026-12-03 事故）
+#   16:10 那轮 getChatMenuButton 遇到一次 `curl: (35) Recv failure: Connection
+#   reset by peer`，旧实现 `|| true` 后把空响应当成「按钮没设上」→ ::warning::
+#   误报。网络瞬时抖动不该等于功能故障：这里对 000/5xx 退避重试 3 次，
+#   只有 HTTP 200 且 ok:true 才算成功；HTTP 200 但 ok:false 属确定性失败，不重试。
+tg_api() {
+  local token="$1" method="$2" body="$3" tag="$4"
+  local attempt=1 max_attempts=3 resp http_code wait
+  while [ "$attempt" -le "$max_attempts" ]; do
+    resp=$(curl -sS -m 20 -w $'\n%{http_code}' -X POST "${API}${token}/${method}" \
+      -H 'Content-Type: application/json' -d "$body" 2>&1) || true
+    http_code="${resp##*$'\n'}"
+    resp="${resp%$'\n'*}"
+    case "$http_code" in
+      200)
+        if printf '%s' "$resp" | grep -q '"ok":true'; then
+          return 0
+        fi
+        echo "❌ ${tag} ${method} 返回异常: $(redact "$resp")"
+        return 1
+        ;;
+      *)
+        if [ "$attempt" -lt "$max_attempts" ]; then
+          wait=$((attempt * 2))
+          echo "⚠️ ${tag} ${method} 网络/HTTP 异常（HTTP ${http_code:-?}），${wait}s 后重试（${attempt}/${max_attempts}）"
+          sleep "$wait"
+          attempt=$((attempt + 1))
+          continue
+        fi
+        echo "❌ ${tag} ${method} 请求失败（重试 ${max_attempts} 次仍失败，HTTP ${http_code:-?}）: $(redact "$resp" | tail -n 1)"
+        return 1
+        ;;
+    esac
+  done
+  return 1
 }
 
 rc=0
-tg_set "$SB_TOKEN" "$payload_web_app" "openclaw_sb_bot(web_app)" || rc=1
+if tg_api "$SB_TOKEN" setChatMenuButton "$payload_web_app" "openclaw_sb_bot(web_app)"; then
+  echo "✅ openclaw_sb_bot(web_app) 菜单按钮已重建"
+else
+  rc=1
+fi
 # 旧 bot 清理属尽力而为：缺 token 或失败不阻断主入口判定
 if [ -n "$OLD_TOKEN" ]; then
-  tg_set "$OLD_TOKEN" "$payload_commands" "sbsbsbsbsb_openclaw_bot(commands)" || echo "⚠️ 旧 bot 清理失败（不影响主入口）"
+  if tg_api "$OLD_TOKEN" setChatMenuButton "$payload_commands" "sbsbsbsbsb_openclaw_bot(commands)"; then
+    echo "✅ sbsbsbsbsb_openclaw_bot(commands) 菜单按钮已重建"
+  else
+    echo "⚠️ 旧 bot 清理失败（不影响主入口）"
+  fi
 else
   echo "⚠️ .env 无旧 bot token，跳过双入口清理"
 fi
@@ -83,19 +114,47 @@ CHAT_ID="${TELEGRAM_CHAT_ID:-}"
 case "$CHAT_ID" in
   ''|*[!0-9]*) : ;;
   *)
-    if curl -fsS -m 20 -X POST "${API}${SB_TOKEN}/setChatMenuButton" \
-         -H 'Content-Type: application/json' -d "{\"chat_id\":${CHAT_ID}}" >/dev/null 2>&1; then
+    # chat 级按钮优先级高于默认菜单：清不掉意味着客户端可能仍显示旧 token 的按钮，
+    # 这是真故障（不是「不影响」），必须计入 rc。
+    if tg_api "$SB_TOKEN" setChatMenuButton "{\"chat_id\":${CHAT_ID}}" "chat ${CHAT_ID} 按钮覆盖"; then
       echo "🧹 已清除 chat ${CHAT_ID} 的按钮覆盖（回落默认菜单）"
     else
-      echo "⚠️ 清除 chat ${CHAT_ID} 按钮覆盖失败（不影响默认菜单）"
+      echo "❌ 清除 chat ${CHAT_ID} 按钮覆盖失败（chat 级覆盖优先级更高，客户端可能仍显示旧按钮）"
+      rc=1
     fi
     ;;
 esac
 
 # 回读校验：主入口当前值必须 == 期望
-verify=$(curl -fsS -m 20 "${API}${SB_TOKEN}/getChatMenuButton" -H 'Content-Type: application/json' -d '{}' 2>/dev/null || true)
-if printf '%s' "$verify" | grep -q "$QB_URL"; then
-  echo "🔎 回读校验通过：web_app 指向 ${QB_URL_BASE}/p/<token>"
+#   · 期望 URL 末尾带 /（app.html 相对路径依赖，2026-10-27 教训）→ 用精确比较，不用 grep 正则
+#   · 请求本身失败（连接重置等）与「读到了但不是看板」分开报，避免再次把网络抖动
+#     误报成按钮故障。
+verify_ok=0
+verify_state=""
+for attempt in 1 2 3; do
+  verify=$(curl -sS -m 20 -w $'\n%{http_code}' "${API}${SB_TOKEN}/getChatMenuButton" \
+    -H 'Content-Type: application/json' -d '{}' 2>&1) || true
+  http_code="${verify##*$'\n'}"
+  verify="${verify%$'\n'*}"
+  if [ "$http_code" = "200" ] && printf '%s' "$verify" | grep -q '"ok":true'; then
+    got_url=$(printf '%s' "$verify" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+    if [ "$got_url" = "$QB_URL" ]; then
+      verify_ok=1
+      break
+    fi
+    verify_state="mismatch"
+    echo "⚠️ 回读 URL 不匹配（实际 $(redact "${got_url:-<无 url 字段>}")），重试（${attempt}/3）"
+  else
+    verify_state="network"
+    echo "⚠️ 回读请求失败（HTTP ${http_code:-?}），重试（${attempt}/3）"
+  fi
+  [ "$attempt" -lt 3 ] && sleep $((attempt * 2))
+done
+if [ "$verify_ok" = 1 ]; then
+  echo "🔎 回读校验通过：web_app 指向 ${QB_URL_BASE}/p/<token>/"
+elif [ "$verify_state" = "network" ]; then
+  echo "❌ 回读校验失败：Telegram API 请求连续失败（网络原因），无法确认按钮状态"
+  rc=1
 else
   echo "❌ 回读校验失败：菜单按钮未设置为看板"
   rc=1
