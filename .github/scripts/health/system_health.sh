@@ -55,8 +55,17 @@ if [ "$st" = active ]; then ok_notes+=("rclone=$st"); else fails+=("❌ rclone-d
 # 这里每 5 分钟体检一次，发现 stale 自动重建/重启，修不好才告警。
 DEPS="$HOME/.openclaw/bin/dropbox_dependents.sh"
 if [ -x "$DEPS" ]; then
+  # 宽限期（与 dropbox_dependents.sh 的 GRACE 同源，不重复定义）：rclone 刚重启时
+  # 依赖方短暂 stale 是必然过渡态，部署步骤还没轮到；此时告警会在每次挂载换代后
+  # 刷一条（2026-12-04 11:29 实测）。宽限内不判失败，只记状态。
+  deps_grace=$("$DEPS" grace 2>/dev/null || true)
+  deps_age=$("$DEPS" mount-age 2>/dev/null || true)
+  case "$deps_grace" in ''|*[!0-9]*) deps_grace=180 ;; esac
+  case "$deps_age" in ''|*[!0-9]*) deps_age=999999 ;; esac
   if "$DEPS" check >/dev/null 2>&1; then
     ok_notes+=("dropbox-deps=ok")
+  elif [ "$deps_age" -lt "$deps_grace" ]; then
+    ok_notes+=("dropbox-deps=启动期 ${deps_age}s(<${deps_grace}s)")
   elif "$DEPS" heal >/dev/null 2>&1 && "$DEPS" check >/dev/null 2>&1; then
     ok_notes+=("dropbox-deps=自动重建")
   else

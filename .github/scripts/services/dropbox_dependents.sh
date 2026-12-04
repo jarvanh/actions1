@@ -13,6 +13,8 @@
 # 用法：
 #   dropbox_dependents.sh check   # 只体检；有 stale 退出 1
 #   dropbox_dependents.sh heal    # 体检并修复，修复后退出 0（硬失败仍 1）
+#   dropbox_dependents.sh mount-age  # 打印当前挂载已运行秒数（供 system_health 宽限期判定）
+#   dropbox_dependents.sh grace      # 打印宽限秒数（DROPBOX_DEPS_GRACE_SECS，默认 180）
 #
 # 环境：
 #   DROPBOX_DEPS_DRY_RUN=1        只打印将执行的动作
@@ -226,4 +228,14 @@ main() {
   return 0
 }
 
-main
+case "${1:-check}" in
+  check|heal) main ;;
+  # 供调用方（system_health.sh）判定宽限期用，避免两边各算一遍、口径漂移。
+  mount-age)
+    rs=$(rclone_start_mono)
+    [ "$rs" -gt 0 ] || { echo 0; exit 0; }
+    echo $(( ( $(mono_now_us) - rs ) / 1000000 ))
+    ;;
+  grace) echo "$GRACE" ;;
+  *) echo "用法: $0 {check|heal|mount-age|grace}" >&2; exit 2 ;;
+esac
