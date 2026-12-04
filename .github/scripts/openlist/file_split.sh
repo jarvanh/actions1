@@ -219,6 +219,17 @@ _upload_split_parts() {
 # 用法: _delete_original_file <remote_full_path> <log_file> <log_label>
 _delete_original_file() {
   local remote_full="$1" log_file="$2" log_label="$3"
+  # ===== 「切分但保留源文件」模式（2026-12-04 加）=====
+  # 为什么要这个开关: split_on_sync_failure 的切分路径在分片上传成功后会
+  #   rclone deletefile 删掉**源端原件**（见本函数原实现）。对「绝对不能修改
+  #   源端」的场景（红线），切分本身是有用的（绕开后端单文件上限/大文件 500），
+  #   但删源端不可接受。开启后: 分片照常上传，源端原件保留，返回 2（调用方据此
+  #   走「保留」分支，不算失败）。默认 0/未设 = 历史行为（删源件）。
+  case "${OPENLIST_SPLIT_KEEP_SOURCE:-0}" in
+    1|true|TRUE|yes|YES|on|ON)
+      log_fix "$log_file" "保留源端原件（OPENLIST_SPLIT_KEEP_SOURCE=${OPENLIST_SPLIT_KEEP_SOURCE}），跳过删除 ${log_label}: $remote_full"
+      return 2 ;;
+  esac
   rclone deletefile "$remote_full" 2>&1 | \
     while IFS= read -r line; do
       log_fix "$log_file" "rclone delete ${log_label}: $line"
@@ -435,8 +446,19 @@ split_large_video() {
 
   check_upload="✅ 通过 · ${part_count}/${generated_count}"
 
-  # 所有分片上传成功后删除原始大文件
-  if ! _delete_original_file "${remote_source}:${remote_path}/${file_name}" "$video_split_log" "original"; then
+  # 所有分片上传成功后删除原始大文件（返回 2 = 保留源件模式，非失败）
+  local _del_rc=0
+  _delete_original_file "${remote_source}:${remote_path}/${file_name}" "$video_split_log" "original" || _del_rc=$?
+  if [ "$_del_rc" -eq 2 ]; then
+    log_fix "$video_split_log" "保留源端原始大文件（未删除）: ${remote_source}:${remote_path}/${file_name}"
+    rm -f "$local_file_path" 2>/dev/null || true
+    rm -rf "$split_dir" 2>/dev/null || true
+    echo "$(date +%Y-%m-%d_%H:%M:%S) - ${remote_source}:${remote_path}/${file_name} - 分割成 $part_count 个部分（源件保留）" >> "$PROCESSED_FILES_LOG"
+    check_delete="✅ 保留 · OPENLIST_SPLIT_KEEP_SOURCE 开启（源端未改动）"
+    send_split_notification_with_checks "$part_count" "success"
+    return 0
+  fi
+  if [ "$_del_rc" -ne 0 ]; then
     log_fix "$video_split_log" "删除原始大文件失败: ${remote_source}:${remote_path}/${file_name}"
     rm -f "$local_file_path" 2>/dev/null || true
     rm -rf "$split_dir" 2>/dev/null || true
@@ -546,8 +568,17 @@ split_large_binary_file() {
     return 1
   fi
 
-  # 删除原始大文件
-  if ! _delete_original_file "${remote_source}:${remote_path}/${file_name}" "$video_split_log" "original binary"; then
+  # 删除原始大文件（返回 2 = 保留源件模式，非失败）
+  local _del_rc=0
+  _delete_original_file "${remote_source}:${remote_path}/${file_name}" "$video_split_log" "original binary" || _del_rc=$?
+  if [ "$_del_rc" -eq 2 ]; then
+    log_fix "$video_split_log" "保留源端原始非视频大文件（未删除）: ${remote_source}:${remote_path}/${file_name}"
+    rm -f "$local_file_path" 2>/dev/null || true
+    rm -rf "$split_dir" 2>/dev/null || true
+    send_binary_split_notification "${remote_source}:${remote_path}/${file_name}" "$file_size" "$generated_count" "success" "$video_split_log"
+    return 0
+  fi
+  if [ "$_del_rc" -ne 0 ]; then
     log_fix "$video_split_log" "删除原始非视频大文件失败: ${remote_source}:${remote_path}/${file_name}"
     rm -f "$local_file_path" 2>/dev/null || true
     rm -rf "$split_dir" 2>/dev/null || true

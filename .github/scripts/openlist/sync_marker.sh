@@ -27,7 +27,7 @@
 # 依赖环境变量:
 #   FORCE_SYNC      — 为 "true" 时跳过所有标记检查（全量）
 #   FORCE_SYNC_TASK — 任务级强制同步键（逗号分隔，仅点名的任务跳过标记检查）
-#   OPENLIST_CARRY_DELETE_ALIGNED — 已对齐收尾删除开关（=0 只剔记录不删远端短名，默认开）
+#   OPENLIST_CARRY_DELETE_ALIGNED — 已对齐收尾删除开关（=0 只剔记录不删远端短名；**默认关**，见 README §4 与 test_marker_fixed.sh 用例 8j）
 
 # 标记存储目录
 SYNC_STATE_DIR="onedrive:/logs/sync_state"
