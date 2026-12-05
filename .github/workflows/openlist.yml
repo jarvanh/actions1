@@ -327,7 +327,7 @@ jobs:
       # openlist_driver.sh _backend_write_probe 与 file_fix.sh _BACKEND_DEAD）
       OPENLIST_BACKEND_WRITE_PROBE: "1"
       OPENLIST_BACKEND_WRITE_PROBE_TIMEOUT: "60"
-      OPENLIST_BACKEND_DEAD_THRESHOLD: "3"
+      OPENLIST_BACKEND_DEAD_THRESHOLD: "5"
 
       # 目录级批量折叠（快路径，见 file_fix_pipeline.sh _sync_bulk_hash_dir_fold）:
       # 整目录写不进（加密后路径超长 → 后端 405）时，把整组缺失文件一次

@@ -652,7 +652,11 @@ _rotation_load() {
 # 健康后端 wopan175（A 轮刚真实搬了 13.08GB）被判死，经本文件跨轮传播后
 # 其 6 个同步对被整体跳过；TTL 越长，一次误判的代价越大。4h 足够覆盖
 # "暂态故障 + 一轮观察"（一轮 5.5h，误判最多影响下一轮的前半段）。
-OPENLIST_BACKEND_DEAD_TTL="${OPENLIST_BACKEND_DEAD_TTL:-14400}"   # 4h
+# TTL 4h → 30min（2026-12-05）: wopan176Crypt 的弱证据 streak 已累积到 8，
+# 每轮都按 4h 熔断 → 7 个同步对整轮闲置；而同日的低并发轮（2×1）里
+# 实际写入了 21 个 last_success marker ⇒ 熔断多为批次级误判。30min 足够覆盖
+# 一次抖动，又不会让整个后端停摆半天。
+OPENLIST_BACKEND_DEAD_TTL="${OPENLIST_BACKEND_DEAD_TTL:-1800}"   # 30min
 declare -A _BACKEND_DEAD_ROUND=()
 
 _backend_dead_state_path() {
