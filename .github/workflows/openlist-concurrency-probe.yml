@@ -1,0 +1,91 @@
+# OpenList 并发阈值探针（2026-12-05）
+#
+# 目的: 找「单后端多少个并发 PUT 会开始 500」的真实拐点。
+# 已知: 12 流(x transfers=6 × subdir=2) 时 500 爆量(1415 行/606 文件)；2 流时只有 20 行/4 文件；
+#       单文件 3GiB 单流可成功。本探针在 512MiB × 12 个文件上逐档测 2/4/6/8 流。
+# 方法: 每个档位单独 rclone copy（--transfers N），统计失败文件数与耗时，档间清空目标目录。
+# 安全: 全部写 openlist:wopan175/_conc_probe，结束 purge；不触碰源端。
+name: openlist-concurrency-probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "探针目录"
+        required: false
+        type: string
+        default: "openlist:wopan175/_conc_probe"
+
+concurrency: openlist-concurrency-probe
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      OPENLIST_ADMIN_PASSWORD: ${{ secrets.OPENLIST_ADMIN_PASSWORD }}
+      TARGET: ${{ inputs.target }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: rclone-install
+        run: |
+          set -e
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" install
+      - name: rclone-config
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE }}
+        run: |
+          set -e
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" config
+      - name: 拉起 OpenList 容器
+        run: |
+          set -e
+          docker rm -f openlist-conc 2>/dev/null || true
+          sudo mkdir -p /opt/openlist-data; sudo chmod 0777 /opt/openlist-data
+          rclone copy dropbox:self-hosted/openlist/data /opt/openlist-data \
+            --exclude 'data.db-wal' --exclude 'data.db-shm' --exclude 'data.db-journal' \
+            --exclude 'log/**' --exclude 'temp/**'
+          docker run -d --restart=no -v /opt/openlist-data:/opt/openlist/data \
+            -p 5244:5244 -e PUID=0 -e PGID=0 -e UMASK=022 \
+            --name=openlist-conc openlistteam/openlist:beta
+      - name: 校验就绪
+        run: |
+          set -e
+          source "$GITHUB_WORKSPACE/.github/scripts/openlist/load_all.sh"
+          wait_openlist_ready && echo READY || { echo NOT_READY; exit 1; }
+      - name: 生成 12 × 512MiB 测试文件
+        run: |
+          set -e
+          mkdir -p /tmp/conc
+          for i in $(seq 1 12); do
+            dd if=/dev/urandom of=/tmp/conc/f$(printf '%02d' $i).bin bs=1M count=512 status=none
+          done
+          ls -lh /tmp/conc | tail -3; du -sh /tmp/conc
+      - name: 逐档测并发（2/4/6/8）
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          for n in 2 4 6 8; do
+            echo "===== transfers=$n ====="
+            rclone purge "$TARGET" --retries 1 --timeout 300s >/dev/null 2>&1 || true
+            start=$(date +%s)
+            out=$(timeout 2400 rclone copy /tmp/conc "$TARGET" --transfers $n --checkers 2 \
+                  --retries 1 --low-level-retries 2 --stats-one-line --stats 60s 2>&1 | tail -40)
+            rc=$?
+            dur=$(( $(date +%s) - start ))
+            fails=$(echo "$out" | grep -c 'ERROR :' || true)
+            e500=$(echo "$out" | grep -c 'unchunked simple update failed' || true)
+            e409=$(echo "$out" | grep -c '409 Conflict' || true)
+            landed=$(rclone lsf "$TARGET" --files-only 2>/dev/null | wc -l)
+            echo "RESULT transfers=$n rc=$rc dur=${dur}s landed=${landed}/12 errLines=$fails e500=$e500 e409=$e409"
+            echo "$out" | tail -5
+          done
+      - name: 清理
+        if: always()
+        run: |
+          rclone purge "$TARGET" --retries 1 --timeout 600s 2>&1 | tail -2 || true
+          docker rm -f openlist-conc 2>/dev/null || true
