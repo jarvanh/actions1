@@ -84,11 +84,25 @@ jobs:
           docker run -d --restart=no -v /opt/openlist-data:/opt/openlist/data \
             -p 5244:5244 -e PUID=0 -e PGID=0 -e UMASK=022 \
             --name=openlist-cleanup openlistteam/openlist:beta
-      - name: 校验 OpenList 容器运行状态
+      - name: 校验 OpenList 容器运行状态（失败自动重建，最多 3 次）
         run: |
-          set -e
+          set -euo pipefail
           source "$GITHUB_WORKSPACE/.github/scripts/openlist/load_all.sh"
-          if wait_openlist_ready; then echo "✅ 清理副本容器已就绪"; else echo "❌ 容器未能就绪"; exit 1; fi
+          for i in 1 2 3; do
+            echo "== 第 $i 次校验 =="
+            if wait_openlist_ready; then echo "✅ 清理副本容器已就绪"; exit 0; fi
+            echo "⚠️ 第 $i 次未就绪（多为 data.db 拉取时撞上主轮回传的半写状态），重建容器..."
+            docker rm -f openlist-cleanup 2>/dev/null || true
+            sudo rm -rf /opt/openlist-data; sudo mkdir -p /opt/openlist-data; sudo chmod 0777 /opt/openlist-data
+            rclone copy dropbox:self-hosted/openlist/data /opt/openlist-data \
+              --exclude "data.db-wal" --exclude "data.db-shm" --exclude "data.db-journal" \
+              --exclude "log/**" --exclude "temp/**"
+            docker run -d --restart=no -v /opt/openlist-data:/opt/openlist/data \
+              -p 5244:5244 -e PUID=0 -e PGID=0 -e UMASK=022 \
+              --name=openlist-cleanup openlistteam/openlist:beta
+            sleep 30
+          done
+          echo "❌ 重建 3 次后容器仍未就绪"; exit 1
       - name: 拉取 marker（只读）
         run: |
           set -euo pipefail
