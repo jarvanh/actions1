@@ -1,0 +1,93 @@
+# wopan175 六种上传方案对照测试（2026-12-05）
+# 只在 openlist:wopan175/_upload_matrix/ 写测试文件，结束 purge；源端零写入。
+name: openlist-upload-matrix
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "测试目录"
+        required: false
+        type: string
+        default: "openlist:wopan175/_upload_matrix"
+concurrency: openlist-upload-matrix
+permissions:
+  contents: read
+jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      OPENLIST_ADMIN_PASSWORD: ${{ secrets.OPENLIST_ADMIN_PASSWORD }}
+      TARGET: ${{ inputs.target }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: rclone-install
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" install
+      - name: rclone-config
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE }}
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" config
+      - name: 拉起 OpenList
+        run: |
+          set -euo pipefail
+          source "$GITHUB_WORKSPACE/.github/scripts/openlist/load_all.sh"
+          for i in 1 2 3; do
+            docker rm -f openlist-mx 2>/dev/null || true
+            sudo mkdir -p /opt/openlist-data; sudo chmod 0777 /opt/openlist-data
+            rclone copy dropbox:self-hosted/openlist/data /opt/openlist-data --exclude 'data.db-wal' --exclude 'data.db-shm' --exclude 'data.db-journal' --exclude 'log/**' --exclude 'temp/**'
+            docker run -d --restart=no -v /opt/openlist-data:/opt/openlist/data -p 5244:5244 -e PUID=0 -e PGID=0 -e UMASK=022 --name=openlist-mx openlistteam/openlist:beta
+            if wait_openlist_ready; then echo "READY attempt=$i"; exit 0; fi
+            echo "retry $i"; sleep 20
+          done
+          echo 'NOT_READY'; exit 1
+      - name: 生成测试数据
+        run: |
+          set -e
+          mkdir -p /tmp/mx
+          for i in $(seq 1 6); do head -c 536870912 /dev/urandom > /tmp/mx/f$i.bin; done
+      - name: M1 WebDAV 单流
+        continue-on-error: true
+        run: |
+          s=$(date +%s); rclone copyto /tmp/mx/f1.bin "$TARGET/m1.bin" --retries 1 2>&1 | tail -3
+          echo "RESULT M1 rc=$? dur=$(( $(date +%s)-s ))s"
+      - name: M2 WebDAV 6并发
+        continue-on-error: true
+        run: |
+          s=$(date +%s); rclone copy /tmp/mx "$TARGET/m2" --transfers 6 --checkers 6 --retries 1 2>&1 | tail -5
+          echo "RESULT M2 rc=$? dur=$(( $(date +%s)-s ))s landed=$(rclone lsf "$TARGET/m2" --files-only 2>/dev/null | wc -l)"
+      - name: M3 OpenList API put
+        continue-on-error: true
+        run: |
+          source "$GITHUB_WORKSPACE/.github/scripts/openlist/load_all.sh"
+          TOK=$(_get_openlist_token)
+          DIR=$(echo "$TARGET" | sed 's|^openlist:||')
+          EP=$(python3 -c "import urllib.parse;print(urllib.parse.quote('/'+'$DIR'+'/m3.bin'))")
+          s=$(date +%s)
+          out=$(curl -s -m 1200 -X PUT "http://127.0.0.1:5244/api/fs/put" -H "Authorization: $TOK" -H "File-Path: $EP" --data-binary @/tmp/mx/f3.bin)
+          echo "RESULT M3 dur=$(( $(date +%s)-s ))s resp=$(echo "$out" | head -c 200)"
+      - name: M4 7z分卷
+        continue-on-error: true
+        run: |
+          mkdir -p /tmp/mxparts; 7z a -mx=0 -v100m /tmp/mxparts/f4.7z /tmp/mx/f4.bin >/dev/null 2>&1
+          s=$(date +%s); rclone copy /tmp/mxparts "$TARGET/m4" --transfers 4 --retries 1 2>&1 | tail -4
+          echo "RESULT M4 rc=$? dur=$(( $(date +%s)-s ))s parts=$(ls /tmp/mxparts | wc -l) landed=$(rclone lsf "$TARGET/m4" --files-only 2>/dev/null | wc -l)"
+      - name: M5 ffmpeg分段
+        continue-on-error: true
+        run: |
+          ffmpeg -y -f lavfi -i testsrc=duration=60:size=640x480:rate=25 -c:v libx264 /tmp/mx/f5.mp4 >/dev/null 2>&1
+          mkdir -p /tmp/mxseg; ffmpeg -y -i /tmp/mx/f5.mp4 -c copy -f segment -segment_time 10 /tmp/mxseg/seg%03d.mp4 >/dev/null 2>&1
+          s=$(date +%s); rclone copy /tmp/mxseg "$TARGET/m5" --transfers 4 --retries 1 2>&1 | tail -4
+          echo "RESULT M5 rc=$? dur=$(( $(date +%s)-s ))s segs=$(ls /tmp/mxseg | wc -l) landed=$(rclone lsf "$TARGET/m5" --files-only 2>/dev/null | wc -l)"
+      - name: M6 WebDAV 强化重试
+        continue-on-error: true
+        run: |
+          s=$(date +%s); rclone copyto /tmp/mx/f6.bin "$TARGET/m6.bin" --transfers 1 --retries 5 --low-level-retries 10 --timeout 20m 2>&1 | tail -3
+          echo "RESULT M6 rc=$? dur=$(( $(date +%s)-s ))s"
+      - name: 汇总清理
+        if: always()
+        run: |
+          echo '=== 落盘 ==='
+          rclone lsl "$TARGET" --recursive 2>/dev/null | awk '{print $1, $4}' | head -30
+          rclone purge "$TARGET" --retries 1 --timeout 600s 2>&1 | tail -2 || true
+          docker rm -f openlist-mx 2>/dev/null || true
