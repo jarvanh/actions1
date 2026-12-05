@@ -1207,9 +1207,36 @@ _batch_409_deadlock() {
 }
 
 # 顺序执行清单中的全部任务（支持同步对轮转，防饿死，见上方说明）
+# 后端过滤（2026-12-05）: 某后端容量耗尽时整轮只服务健康后端。
+# OPENLIST_BACKEND_FILTER 为逗号分隔的后端根；留空=全部。
+_sync_backend_filtered() {
+  local dest="$1" root f
+  [ -z "${OPENLIST_BACKEND_FILTER:-}" ] && return 0
+  root=$(_task_backend_root_of "$dest" 2>/dev/null || true)
+  local IFS=','
+  for f in ${OPENLIST_BACKEND_FILTER}; do
+    f="$(echo "$f" | xargs)"
+    [ -n "$f" ] || continue
+    [ "$root" = "$f" ] && return 0
+  done
+  return 1
+}
 run_all_tasks() {
   local n=${#SYNC_TASK_REGISTRY[@]}
   [ "$n" -eq 0 ] && return 0
+  # 后端过滤（容量故障隔离）: 只保留指定后端的同步对
+  if [ -n "${OPENLIST_BACKEND_FILTER:-}" ]; then
+    local -a _filtered=()
+    local _fe _fd
+    for _fe in "${SYNC_TASK_REGISTRY[@]}"; do
+      IFS="|" read -r _ _ _fd _ _ <<< "$_fe"
+      _sync_backend_filtered "$_fd" && _filtered+=("$_fe")
+    done
+    [ "${#_filtered[@]}" -eq 0 ] && { echo "⛔ OPENLIST_BACKEND_FILTER 未匹配任何同步对"; return 1; }
+    echo "🎯 后端过滤生效: ${#_filtered[@]}/${n} 对"
+    SYNC_TASK_REGISTRY=("${_filtered[@]}")
+    n=${#SYNC_TASK_REGISTRY[@]}
+  fi
 
   local rotation_enabled=1
   [ "${OPENLIST_TASK_ROTATION:-1}" = "0" ] && rotation_enabled=0

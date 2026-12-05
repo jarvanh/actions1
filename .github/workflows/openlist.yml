@@ -71,6 +71,11 @@ on:
         #   wopan176Crypt / wopan175 在两分钟内被判死（streak 9/3、dead_at 覆盖），整段零产出；
         #   2 流同条件下 4h44m 稳定跑出 60 GiB、500 仅 20 行。⇒ 生产默认回到 2 流；
         #   探针的 6 流 12/12 只覆盖「同一目录 12 个文件」，不代表跨目录 mkdir 竞争场景。
+      backend_filter:
+        description: "只同步指定后端（逗号分隔，如 openlist:wopan175,openlist:baidupanCrypt；留空=全部）。容量故障时可隔离满盘后端"
+        required: false
+        type: string
+        default: ""
       transfers:
         # 默认 1 → 4（2026-09-14 用户批准并发提速 + 诊断给出可行条件）:
         #   诊断实测（openlist-diag 34814298033，wopan176Crypt/2）:
@@ -356,6 +361,8 @@ jobs:
       # 跳过窗口 24h -> 6h（2026-12-05）: 实测 36 分钟只跑 2 个 marker，其余 14 对全被
       #   「24h 内已成功」跳过 ⇒ 每轮真正干活的只有 2~3 对，大坑长期得不到机会。
       #   6h 让每对每天至少被服务 4 次；sync_marker.sh 已改为 env 可覆盖（此前无条件赋值）。
+      # 后端过滤（2026-12-05）: 留空=全部；逗号分隔后端根，容量故障时可只跑健康后端。
+      OPENLIST_BACKEND_FILTER: ${{ inputs.backend_filter || '' }}
       SYNC_SKIP_SECONDS: "21600"
 
       OPENLIST_ADMIN_PASSWORD: ${{ secrets.OPENLIST_ADMIN_PASSWORD }}
