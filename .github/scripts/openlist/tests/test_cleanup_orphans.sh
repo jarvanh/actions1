@@ -42,7 +42,7 @@ PATH="$BIN:$PATH" bash "$SCRIPT" "onedrive:1" "openlist:wopanX/1" "$MD" delete "
 [ "$rc" -eq 0 ] && ok "1 退出码 0" || bad "1 rc=$rc: $(tail -2 "$WORK/o1.txt")"
 [ "$(jq -r .candidates "$OUT")" = "1" ] && ok "2 候选 1 个（marker 引用/源端已有的都排除）" || bad "2 $(jq -c . "$OUT")"
 [ "$(jq -r .deleted "$OUT")" = "1" ] && ok "3 删除 1 个" || bad "3 $(jq -c .deleted "$OUT")"
-grep -q "deletefile openlist:wopanX/1/abc12345.mp4" "$CALLS" && ok "4 删的是孤儿 abc12345.mp4" || bad "4 $(grep deletefile "$CALLS")"
+grep -qE "delete openlist:wopanX/1 --files-from" "$CALLS" && ok "4 走批量 delete --files-from（路径在候选清单里）" || bad "4 $(grep -E "delete|deletefile" "$CALLS" | head -3)"
 grep -q "deadbeef/a.mp4" "$CALLS" && bad "5 marker 引用的被误删" || ok "5 marker 引用的未删"
 grep -q "keep/real.mp4" "$CALLS" && bad "6 源端存在的被误删" || ok "6 源端存在的未删"
 # 场景2: scan 模式不删

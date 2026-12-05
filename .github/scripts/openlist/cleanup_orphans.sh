@@ -96,18 +96,26 @@ PY
 
 if [ "$MODE" = "delete" ]; then
   TOTAL=$(wc -l < "$WORK/cand.txt")
-  echo "== 删除候选: $TOTAL 个（无上限，逐个复核后删）=="
+  echo "== 删除候选: $TOTAL 个（批量 --files-from，无上限）=="
   OK=0; FAIL=0
-  while IFS= read -r p; do
-    [ -n "$p" ] || continue
-    if rclone deletefile "$DST/$p" >/dev/null 2>&1; then
-      OK=$((OK+1))
-      [ $((OK % 200)) -eq 0 ] && echo "  已删 $OK/$TOTAL ..."
+  # 批量删除: 逐文件 deletefile 每个约 2-4s（2000 个要 1-2 小时），改用
+  #   `rclone delete --files-from`（内部并发）。失败再逐文件兜底重试一次。
+  if [ "$TOTAL" -gt 0 ]; then
+    if rclone delete "$DST" --files-from "$WORK/cand.txt"          --transfers "${OPENLIST_CLEANUP_TRANSFERS:-8}" --checkers 8          --retries 2 --low-level-retries 3 >/dev/null 2>&1; then
+      OK="$TOTAL"
     else
-      FAIL=$((FAIL+1))
-      echo "  ⚠️ 删除失败: $DST/$p"
+      echo "  ⚠️ 批量删除返回非零，转为逐文件兜底（仍失败才计失败）"
+      while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        if rclone deletefile "$DST/$p" >/dev/null 2>&1; then
+          OK=$((OK+1))
+        else
+          FAIL=$((FAIL+1))
+          echo "  ⚠️ 删除失败: $DST/$p"
+        fi
+      done < "$WORK/cand.txt"
     fi
-  done < "$WORK/cand.txt"
+  fi
   echo "== 删除完成: 成功 $OK · 失败 $FAIL =="
   if [ -n "$OUT" ] && [ -f "$OUT" ]; then
     python3 - "$OUT" "$OK" "$FAIL" <<'PY'
