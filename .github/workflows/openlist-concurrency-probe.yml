@@ -73,8 +73,8 @@ jobs:
             echo "===== transfers=$n ====="
             rclone purge "$TARGET" --retries 1 --timeout 300s >/dev/null 2>&1 || true
             start=$(date +%s)
-            out=$(timeout 2400 rclone copy /tmp/conc "$TARGET" --transfers $n --checkers 2 \
-                  --retries 1 --low-level-retries 2 --stats-one-line --stats 60s 2>&1 | tail -40)
+            out=$(set +e; timeout 2400 rclone copy /tmp/conc "$TARGET" --transfers $n --checkers 2 \
+                  --retries 1 --low-level-retries 2 --stats-one-line --stats 60s 2>&1 | tail -40; true)
             rc=$?
             dur=$(( $(date +%s) - start ))
             fails=$(echo "$out" | grep -c 'ERROR :' || true)
