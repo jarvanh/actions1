@@ -685,6 +685,10 @@ _backend_dead_load() {
   while IFS=$'\t' read -r _k _v; do
     [ -n "$_k" ] || continue
     [[ "$_v" =~ ^[0-9]+$ ]] || continue
+    # 紧急放行开关（2026-12-05）: 历史 streak 被旧代码累到远超阈值时，
+    # 每次抖动都会立刻重新熔断，形成「永不恢复」死锁。置 1 可临时忽略熔断台账一轮，
+    # 让后端重新参战；一旦有成功写入，新代码会把 weak streak 清零。
+    [ "${OPENLIST_BACKEND_DEAD_IGNORE:-0}" = "1" ] && continue
     [ $(( _v + OPENLIST_BACKEND_DEAD_TTL )) -ge "$now" ] || continue
     _BACKEND_DEAD_ROUND["$_k"]="$_v"
   done < <(printf '%s' "$json" \
