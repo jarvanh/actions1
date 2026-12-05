@@ -117,7 +117,18 @@ if [ "$MODE" = "delete" ]; then
     fi
   fi
   echo "== 删除完成: 成功 $OK · 失败 $FAIL =="
-  if [ -n "$OUT" ] && [ -f "$OUT" ]; then
+    # 安全闸: 候选占比过高（>30% 目标端文件）多半是「列举不全」而不是真孤儿，
+  # 默认拒绝删除，需人工看台账后用 OPENLIST_CLEANUP_MAX_RATIO=1.0 放行。
+  _max_ratio="${OPENLIST_CLEANUP_MAX_RATIO:-0.30}"
+  _dst_n=$(python3 -c "import json,sys;print(len(json.load(open('$WORK/dst.json'))))" 2>/dev/null || echo 0)
+  if [ "${_dst_n:-0}" -gt 0 ] && [ "$TOTAL" -gt 0 ]; then
+    _too_many=$(python3 -c "print(1 if $TOTAL/$_dst_n > $_max_ratio else 0)" 2>/dev/null || echo 0)
+    if [ "$_too_many" = "1" ]; then
+      echo "⛔ 候选 $TOTAL / 目标端 $_dst_n 超过比例闸 $_max_ratio —— 疑似列举不全，跳过删除（可用 OPENLIST_CLEANUP_MAX_RATIO=1.0 放行）"
+      TOTAL=0
+    fi
+  fi
+if [ -n "$OUT" ] && [ -f "$OUT" ]; then
     python3 - "$OUT" "$OK" "$FAIL" <<'PY'
 import json, sys
 p, ok, fail = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
