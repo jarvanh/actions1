@@ -68,6 +68,38 @@ chmod +x "$BIN/rclone"
 PATH="$BIN:$PATH" bash "$SCRIPT" "onedrive:1" "openlist:wopanX/1" "$MD" delete "$WORK/o3.json" > "$WORK/o3.txt" 2>&1; rc=$?
 [ "$rc" -ne 0 ] && ok "8 源端列举失败时非零退出" || bad "8 rc=$rc"
 grep -q deletefile "$CALLS" && bad "9 源端列举失败仍删除" || ok "9 源端列举失败不删除"
+
+# 场景4: INCLUDE_PLAIN=1 普通孤儿也进候选
+cat > "$WORK/dst2.json" <<'JSON'
+[{"Path":"abc12345.mp4","Size":100},{"Path":"plain/leftover.mkv","Size":500},{"Path":"keep/real.mp4","Size":300}]
+JSON
+cat > "$BIN/rclone" <<STUB4
+#!/bin/bash
+case "\$1" in
+  lsjson) case "\$2" in onedrive:*) cat "$WORK/src.json" ;; openlist:*) cat "$WORK/dst2.json" ;; esac ;;
+  deletefile) echo "deletefile \$*" >> "\$CALLS" ;;
+esac
+STUB4
+chmod +x "$BIN/rclone"
+CALLS="$WORK/calls2.log"; : > "$CALLS"
+OUT2="$WORK/out2.json"
+INCLUDE_PLAIN=1 PATH="$BIN:$PATH" bash "$SCRIPT" "onedrive:1" "openlist:wopanX/1" "$MD" scan "$OUT2" > "$WORK/o4.txt" 2>&1; rc=$?
+[ "$rc" -eq 0 ] && ok "10 INCLUDE_PLAIN 扫描成功" || bad "10 rc=$rc: $(tail -2 "$WORK/o4.txt")"
+[ "$(jq -r .candidates "$OUT2")" = "2" ] && ok "11 候选含短哈希+普通孤儿共 2 个" || bad "11 $(jq -c .candidates "$OUT2")，内容 $(jq -c . "$OUT2" 2>/dev/null | head -c 200)"
+
+# 场景5: INCLUDE_PLAIN=1 且源端为空 → 拒绝
+cat > "$WORK/src_empty.json" <<'JSON'
+[]
+JSON
+cat > "$BIN/rclone" <<STUB5
+#!/bin/bash
+case "\$1" in
+  lsjson) case "\$2" in onedrive:*) cat "$WORK/src_empty.json" ;; openlist:*) cat "$WORK/dst2.json" ;; esac ;;
+esac
+STUB5
+chmod +x "$BIN/rclone"
+INCLUDE_PLAIN=1 PATH="$BIN:$PATH" bash "$SCRIPT" "onedrive:1" "openlist:wopanX/1" "$MD" scan "$WORK/out5.json" > "$WORK/o5.txt" 2>&1; rc=$?
+[ "$rc" -ne 0 ] && ok "12 源端为空时拒绝（防空源误删）" || bad "12 rc=$rc"
 rm -rf "$WORK"
 echo "TOTAL PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1

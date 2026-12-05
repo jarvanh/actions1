@@ -57,7 +57,7 @@ for p in sorted(out):
     print(p)
 PY
 python3 - "$WORK/src.json" "$WORK/dst.json" "$WORK/refs.txt" "$DST" "$MODE" "$OUT" "$WORK/cand.txt" <<'PY'
-import json, re, sys
+import json, os, re, sys
 src_p, dst_p, ref_p, dst_root, mode, out_json, cand_p = sys.argv[1:8]
 src = json.load(open(src_p, encoding="utf-8")) or []
 dst = json.load(open(dst_p, encoding="utf-8")) or []
@@ -71,7 +71,11 @@ def is_shorthash(p):
         return True
     return len(parts) > 1 and bool(hash_dir.match(parts[0])) and parts[0] != parts[-1]
 short = [f for f in dst if is_shorthash(f.get("Path") or "")]
-cand = [f for f in short if (f.get("Path") or "") not in refs and (f.get("Path") or "") not in src_set]
+include_plain = os.environ.get('INCLUDE_PLAIN', '0') in ('1', 'true', 'yes')
+if include_plain and len(src) == 0:
+    raise SystemExit('INCLUDE_PLAIN=1 but source listing is empty; refuse')
+pool = dst if include_plain else short
+cand = [f for f in pool if (f.get("Path") or "") not in refs and (f.get("Path") or "") not in src_set]
 with open(cand_p, "w", encoding="utf-8") as fh:
     for f in cand:
         fh.write(f.get("Path") or ""); fh.write("\n")
@@ -86,6 +90,10 @@ if out_json:
     json.dump(res, open(out_json, "w"), ensure_ascii=False, indent=1)
 print(json.dumps(res, ensure_ascii=False))
 PY
+# 候选生成失败（如 INCLUDE_PLAIN=1 但源端为空）时 python 非零退出且不产出 cand.txt，
+# 这里必须兜住；否则脚本会带着空候选继续跑并 exit 0，把拒绝逻辑吞掉。
+[ -f "$WORK/cand.txt" ] || { echo "⛔ 候选生成失败，中止（不删除任何文件）" >&2; exit 5; }
+
 if [ "$MODE" = "delete" ]; then
   TOTAL=$(wc -l < "$WORK/cand.txt")
   echo "== 删除候选: $TOTAL 个（无上限，逐个复核后删）=="
