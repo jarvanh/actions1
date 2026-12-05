@@ -238,6 +238,14 @@ _pairs_parallel_reap_one() {
           _dead_root=$(_task_backend_root_of "${_pp_dst[$_idx]:-}" 2>/dev/null || true)
           [ -n "$_dead_root" ] && _backend_dead_mark "$_dead_root" || true
         fi
+        local _succ_f
+        _succ_f=$(sed -n 's/^succ=//p' "$_f" | head -1)
+        if [ "${_succ_f:-0}" = "1" ] && [ -n "${_be:-}" ] \
+           && declare -F _backend_dead_weak_reset >/dev/null 2>&1; then
+          local _ok_root
+          _ok_root=$(_task_backend_root_of "${_pp_dst[$_idx]:-}" 2>/dev/null || true)
+          [ -n "$_ok_root" ] && _backend_dead_weak_reset "$_ok_root" >/dev/null 2>&1 || true
+        fi
         [[ "$_tr" =~ ^[0-9]+$ ]] || _tr=0
         rm -f "$_f"
         _pp_done_set[$idx]=1   # 真正交回结果，参与游标推进（见上方注释）
@@ -482,6 +490,9 @@ _run_registry_pairs_parallel() {
           #   ⇒ 33f0bd1 修好的「并行读台账」永远读不到东西（读端修了、写端没修）。
           printf 'dead=%s\n' "${SYNC_BACKEND_DEAD:-0}"
           printf 'dead_strong=%s\n' "${SYNC_BACKEND_DEAD_STRONG:-0}"
+          # 成功信号（2026-12-05 加）: 并行路径只写 dead= 不写成功 ⇒ 弱证据 streak 只增不减，
+          #   wopan176Crypt 一路累到 10，超过阈值后每轮一次抖动就整轮熔断。这里回传成功供收集端清零。
+          printf 'succ=%s\n' "$([ "$_st" = synced ] || [ "$_st" = truncated ] && echo 1 || echo 0)"
         } > "${_pp_dir}/${idx}.done" 2>/dev/null || true
         exit 0
       ) &
@@ -711,7 +722,11 @@ _backend_dead_weak_bump() {
   [ -n "$json" ] || json='{}'
   prev=$(printf '%s' "$json" | jq -r --arg k "$root" '.[$k].streak // 0' 2>/dev/null) || prev=0
   [[ "$prev" =~ ^[0-9]+$ ]] || prev=0
-  local cur=$((prev + 1))
+  # 封顶（2026-12-05）: 超过阈值后继续累加没有信息量，反而让"一次抖动即熔断"永久生效。
+  local _cap="${OPENLIST_BACKEND_DEAD_THRESHOLD:-5}"
+  [[ "$_cap" =~ ^[0-9]+$ ]] || _cap=5
+  local cur=$(( prev + 1 ))
+  [ "$cur" -gt "$_cap" ] && cur="$_cap"
   local upd
   upd=$(printf '%s' "$json" | jq -c --arg k "$root" --argjson n "$cur" --arg t "$now" '.[$k] = {streak: $n, last_at: ($t|tonumber)}' 2>/dev/null) || upd=""
   [ -n "$upd" ] && _marker_write "$upd" "$(_backend_dead_weak_path)" >/dev/null 2>&1 || true
