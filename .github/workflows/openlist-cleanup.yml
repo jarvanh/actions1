@@ -27,6 +27,12 @@ on:
         required: false
         type: string
         default: ""
+      include_plain:
+        description: "是否把普通孤儿（目标端有、源端无、未被 marker 引用）也纳入：true 时范围更大、风险更高"
+        required: false
+        type: choice
+        options: ["false", "true"]
+        default: "false"
       list_checkers:
         description: "列举并发（默认 2，压低避免与主轮抢限流）"
         required: false
@@ -46,6 +52,7 @@ jobs:
       OPENLIST_ADMIN_PASSWORD: ${{ secrets.OPENLIST_ADMIN_PASSWORD }}
       MODE: ${{ inputs.mode }}
       PAIR_FILTER: ${{ inputs.pair_filter }}
+      INCLUDE_PLAIN: ${{ inputs.include_plain }}
       OPENLIST_CHECKERS: ${{ inputs.list_checkers }}
       OPENLIST_TRANSFERS: ${{ inputs.list_checkers }}
     steps:
