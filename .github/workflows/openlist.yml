@@ -440,18 +440,33 @@ jobs:
           echo "db 拉取指纹: $OPENLIST_DB_MD5_PULL"
           docker run -d --restart=unless-stopped -v /opt/openlist-data:/opt/openlist/data -p 5244:5244 -e PUID=0 -e PGID=0 -e UMASK=022 --name="openlist" openlistteam/openlist:beta
 
-      - name: 校验 OpenList 容器运行状态
+      - name: 校验 OpenList 容器运行状态（失败自动重建，最多 3 次）
         run: |
           # 依赖 openlist_api.sh 的 wait_openlist_ready 检查 OpenList 就绪状态；
-          # 走 load_all.sh 统一入口，避免函数库再拆分时此处漏改
+          # 走 load_all.sh 统一入口，避免函数库再拆分时此处漏改。
+          # 2026-12-05 加重建重试: 实测一天内 3 次「HTTP 就绪但管理面登录失败」——
+          #   拉 data.db 时撞上上一轮/预览轮的周期热备回传（半写库），admin 校验必失败；
+          #   此前直接 exit 1 ⇒ 同步 step 被 skip、整轮零产出。重建一次只需约 2 分钟。
           source "$GITHUB_WORKSPACE/.github/scripts/openlist/load_all.sh"
-          echo "等待 OpenList 就绪..."
-          if wait_openlist_ready; then
-            echo "✅ OpenList 容器及 HTTP 服务正常就绪"
-          else
-            echo "❌ OpenList 容器未能就绪"
-            exit 1
-          fi
+          for i in 1 2 3; do
+            echo "== 第 $i 次校验 OpenList 就绪 =="
+            if wait_openlist_ready; then
+              echo "✅ OpenList 容器及 HTTP 服务正常就绪"
+              exit 0
+            fi
+            echo "⚠️ 第 $i 次未就绪（多为 data.db 半写快照），重建容器后重试..."
+            docker rm -f openlist 2>/dev/null || true
+            sudo rm -rf /opt/openlist-data; sudo mkdir -p /opt/openlist-data; sudo chmod 0777 /opt/openlist-data
+            rclone copy dropbox:self-hosted/openlist/data /opt/openlist-data \
+              --exclude "data.db-wal" --exclude "data.db-shm" --exclude "data.db-journal" \
+              --exclude "log/**" --exclude "temp/**"
+            docker run -d --restart=unless-stopped -v /opt/openlist-data:/opt/openlist/data \
+              -p 5244:5244 -e PUID=0 -e PGID=0 -e UMASK=022 \
+              --name=openlist openlistteam/openlist:beta
+            sleep 30
+          done
+          echo "❌ 重建 3 次后 OpenList 仍未就绪"
+          exit 1
 
       # ===== 存储账号失效巡检 → Telegram 告警 =====
       # 为什么必须放这里（容器就绪之后、任何同步对开跑之前）:
