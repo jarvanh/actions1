@@ -53,6 +53,16 @@ on:
         required: false
         type: boolean
         default: true
+        # 默认 6 → **2**、subdir 2 → **1**、pair 2 → **4**（2026-12-05，证据驱动）:
+        #   · 探针 run 47370867811: 同一 3 GiB 文件走 WebDAV 整包 PUT **成功**
+        #     （742s / 826s，后端落盘字节 3221225472 精确一致）⇒ 单文件大小不是墙。
+        #   · 生产 6×2=12 流时 run 47250795798 出现 1415 行 / 606 个文件的
+        #     `unchunked simple update failed: 500`；降到 2×1 的 run 47446647986
+        #     前 2h20m 写入 24 个 marker（21 个 last_success，仅 1 个拒写）。
+        #   ⇒ 500 由并发压力触发。默认降到单后端 2 流；pair 提到 4 是为了
+        #     同时覆盖 4 个后端（同后端仍串行，单后端并发不变），避免某些后端
+        #     整轮零服务（本轮 wopan176Crypt 2h20m 无任何 marker）。
+        #   · 回退方法: 任一项在 workflow_dispatch 里显式指定即可覆盖默认值。
       transfers:
         # 默认 1 → 4（2026-09-14 用户批准并发提速 + 诊断给出可行条件）:
         #   诊断实测（openlist-diag 34814298033，wopan176Crypt/2）:
@@ -73,10 +83,10 @@ on:
         # ⇒ 拐点在 **12 流**（4 流的 2.1×）；12→16 零增益、16→24 只 +10%（且 423 碰撞
         #   风险随并发上升）⇒ 生产把「本项 × subdir_parallel」提到约 12 流即可:
         #   6 × 2 = 12。再高没有收益，只有碰撞与内存开销。
-        description: "同步模式: OpenList 目标端 rclone 并发上传数（默认 6；与 subdir_parallel 相乘即单后端并发 PUT 数，实测拐点在 12 流。423 只发生在“新目录+重试不足”组合，重试已抬到 retries=3/low-level=5；某后端若现假成功，单独降回 1）"
+        description: "同步模式: OpenList 目标端 rclone 并发上传数（默认 2；与 subdir_parallel 相乘即单后端并发 PUT 数，实测拐点在 12 流。423 只发生在“新目录+重试不足”组合，重试已抬到 retries=3/low-level=5；某后端若现假成功，单独降回 1）"
         required: false
         type: choice
-        default: "6"
+        default: "2"
         options:
           - "1"
           - "2"
@@ -95,10 +105,10 @@ on:
         # F6 跨轮熔断兜底，假成功会被当场暴露并熔断，不再是静默事故。
         # 与 transfers 相乘: 2 × 6 = 同一后端 12 个并发 PUT（= 2026-09-15 实测拐点）。
         # 若某轮出现 object not found / 假成功抬升，把本项降回 1 再看。
-        description: "同步模式: auto-split 子目录并行数（默认 2；与 transfers 相乘即为单后端并发 PUT 数。>=2 时顶层子目录并行同步，递归层始终串行。出现 object not found 或假成功抬升就降回 1）"
+        description: "同步模式: auto-split 子目录并行数（默认 1；与 transfers 相乘即为单后端并发 PUT 数。>=2 时顶层子目录并行同步，递归层始终串行。出现 object not found 或假成功抬升就降回 1）"
         required: false
         type: choice
-        default: "2"
+        default: "1"
         options:
           - "1"
           - "2"
@@ -118,10 +128,10 @@ on:
         # 语义: >=2 时按挂载根分组调度 —— **同一后端同一时刻只跑一个同步对**
         # （不会把单挂载的并发压过其额度），不同后端并行。
         # 代价: 并行模式下不逐对写游标、attempts 不累计，由 F6 跨轮熔断 + 预算闸兜底。
-        description: "同步模式: 并行同步对上限（默认 2。>=2 时按后端分组，同后端串行、跨后端并行；依据: 隔离实测两挂载额度独立——两侧各 12 流合计 3.37 MiB/s vs 单后端 1.78 ≈1.9×，且已用显式 2 跑过验证轮无异常）"
+        description: "同步模式: 并行同步对上限（默认 4。>=2 时按后端分组，同后端串行、跨后端并行；依据: 隔离实测两挂载额度独立——两侧各 12 流合计 3.37 MiB/s vs 单后端 1.78 ≈1.9×，且已用显式 2 跑过验证轮无异常）"
         required: false
         type: choice
-        default: "2"
+        default: "4"
         options:
           - "1"
           - "2"
