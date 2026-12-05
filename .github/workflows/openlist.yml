@@ -362,6 +362,9 @@ jobs:
       #   「24h 内已成功」跳过 ⇒ 每轮真正干活的只有 2~3 对，大坑长期得不到机会。
       #   6h 让每对每天至少被服务 4 次；sync_marker.sh 已改为 env 可覆盖（此前无条件赋值）。
       # 后端过滤（2026-12-05）: 留空=全部；逗号分隔后端根，容量故障时可只跑健康后端。
+      # wopan176 盘 100% 满（官方 API 实证）→ 可逆重定向 7 对到 wopan175 剩余 5.7TiB；
+      # 设为 0 即恢复原目标路径。
+      WOPAN176_REDIRECT: "1"
       OPENLIST_BACKEND_FILTER: ${{ inputs.backend_filter || '' }}
       SYNC_SKIP_SECONDS: "21600"
 

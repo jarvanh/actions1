@@ -1221,6 +1221,28 @@ _sync_backend_filtered() {
   done
   return 1
 }
+# wopan176Crypt → wopan175 重定向（可逆，2026-12-05）
+# 背景: 官方 API 实证 wopan176 8TiB 用满 100%，wopan176Crypt 7 对写不进去；
+#   wopan175 仅用 26%（剩 5.7TiB）。设 WOPAN176_REDIRECT=1 时把 7 对目标重定向到
+#   openlist:wopan175/wopan176Crypt/<原名>，不覆盖 wopan175 原有数据。
+# 可逆: 不设该 env 时 SYNC_TASK_REGISTRY 原样不动。
+_apply_wopan176_redirect() {
+  [ "${WOPAN176_REDIRECT:-0}" = "1" ] || return 0
+  local -a _red=()
+  local _e _id _src _dst _name _flags _nd
+  for _e in "${SYNC_TASK_REGISTRY[@]}"; do
+    IFS='|' read -r _id _src _dst _name _flags <<< "$_e"
+    case "$_dst" in
+      openlist:wopan176Crypt/*)
+        _nd="openlist:wopan175/wopan176Crypt/${_dst#openlist:wopan176Crypt/}"
+        _red+=("$_id|$_src|$_nd|$_name|$_flags")
+        ;;
+      *) _red+=("$_e") ;;
+    esac
+  done
+  echo "🔁 wopan176Crypt → wopan175 重定向生效（${#_red[@]} 对）"
+  SYNC_TASK_REGISTRY=("${_red[@]}")
+}
 run_all_tasks() {
   local n=${#SYNC_TASK_REGISTRY[@]}
   [ "$n" -eq 0 ] && return 0
@@ -1237,6 +1259,8 @@ run_all_tasks() {
     SYNC_TASK_REGISTRY=("${_filtered[@]}")
     n=${#SYNC_TASK_REGISTRY[@]}
   fi
+  _apply_wopan176_redirect
+  n=${#SYNC_TASK_REGISTRY[@]}
 
   local rotation_enabled=1
   [ "${OPENLIST_TASK_ROTATION:-1}" = "0" ] && rotation_enabled=0
