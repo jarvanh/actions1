@@ -32,7 +32,9 @@
 # 标记存储目录
 SYNC_STATE_DIR="onedrive:/logs/sync_state"
 # 默认跳过时间窗口（24 小时，可被 SYNC_SKIP_SECONDS 覆盖）
-SYNC_SKIP_SECONDS=$((24 * 60 * 60))
+# 允许环境变量覆盖（2026-12-05 修）: 原实现无条件赋值，把注释里写的「可被 SYNC_SKIP_SECONDS 覆盖」
+#   彻底作废 —— 想缩短跳过窗口只能改代码。现改为 env 优先，便于按节奏调节（如 6h）。
+SYNC_SKIP_SECONDS="${SYNC_SKIP_SECONDS:-$((24 * 60 * 60))}"
 
 # ===== 任务级强制同步（FORCE_SYNC_TASK）=====
 # 背景: FORCE_SYNC=true 是**全量**开关，没有单任务粒度。源端缩小告警往往只涉及

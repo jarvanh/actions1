@@ -353,6 +353,11 @@ jobs:
       OPENLIST_BULK_FOLD_MAX_DIRS: "40"
 
       # OpenList 管理面账密（动态登录换取 token，取代静态 config.json token）
+      # 跳过窗口 24h -> 6h（2026-12-05）: 实测 36 分钟只跑 2 个 marker，其余 14 对全被
+      #   「24h 内已成功」跳过 ⇒ 每轮真正干活的只有 2~3 对，大坑长期得不到机会。
+      #   6h 让每对每天至少被服务 4 次；sync_marker.sh 已改为 env 可覆盖（此前无条件赋值）。
+      SYNC_SKIP_SECONDS: "21600"
+
       OPENLIST_ADMIN_PASSWORD: ${{ secrets.OPENLIST_ADMIN_PASSWORD }}
 
       # 并发参数
