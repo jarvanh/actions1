@@ -111,6 +111,10 @@ echo "Configuring AI API gateway: requested backend = ${AI_BACKEND_INPUT:-auto} 
 mkdir -p ~/.openclaw/ai-gateway/omniroute ~/.openclaw/logs
 
 BACKEND_STATE=/tmp/active-ai-backend.env
+# 2026-12-06 治本：后端粘性状态的持久真源放 Dropbox（跨 VM 重置存活），
+# /tmp 那份仅作本轮下游消费的镜像。新 VM 冷启动时 /tmp 为空 → 从持久区继承
+# 上一轮生效后端，避免 auto 无条件回落 OmniRoute（revert「应继续 CliRelay」）。
+BACKEND_STATE_PERSIST=/dropbox/self-hosted/ai-gateway/active-backend.env
 : > "$BACKEND_STATE"
 
 OMNIROUTE_DIR="${OMNIROUTE_DIR:-}"
@@ -971,9 +975,14 @@ REQ_BACKEND="${AI_BACKEND_INPUT:-auto}"
 START_BACKEND="$REQ_BACKEND"
 if [ -z "$START_BACKEND" ] || [ "$START_BACKEND" = "auto" ]; then
   # 2026-12-04 主人要求：空值/auto 时默认「当前正在使用的网关」，
-  # 而不是固定 OmniRoute。优先级：preferred > active-ai-backend.env > omniroute。
+  # 而不是固定 OmniRoute。优先级：preferred > 持久区 > /tmp 镜像 > omniroute。
+  # 2026-12-06 治本：持久区优先——新 VM 的 /tmp 会被重置清空，若只读 /tmp
+  # 就会丢掉粘性、回落 OmniRoute（本轮 CliRelay→OmniRoute 事故根因）。
   _prev=""
-  [ -f /tmp/active-ai-backend.env ] && _prev="$(grep -m1 '^ACTIVE_BACKEND=' /tmp/active-ai-backend.env | cut -d= -f2- || true)"
+  [ -f "$BACKEND_STATE_PERSIST" ] && _prev="$(grep -m1 '^ACTIVE_BACKEND=' "$BACKEND_STATE_PERSIST" 2>/dev/null | cut -d= -f2- || true)"
+  if [ -z "$_prev" ] && [ -f /tmp/active-ai-backend.env ]; then
+    _prev="$(grep -m1 '^ACTIVE_BACKEND=' /tmp/active-ai-backend.env 2>/dev/null | cut -d= -f2- || true)"
+  fi
   START_BACKEND="${AI_BACKEND_PREFERRED:-${_prev:-omniroute}}"
 fi
 case "$START_BACKEND" in
@@ -1051,6 +1060,12 @@ fi
   printf 'START_BACKEND=%s\n' "$START_BACKEND"
   if [ -n "${FALLBACK_REASON:-}" ]; then printf 'FALLBACK_REASON=%s\n' "$FALLBACK_REASON"; fi
 } > "$BACKEND_STATE"
+# 2026-12-06 治本：写回持久真源，供下一轮（尤其新 VM 冷启动）继承粘性。
+# mkdir -p 兼顾 dropbox 挂载尚未就绪的竞态；写失败不致命（/tmp 镜像仍在）。
+if mkdir -p "$(dirname "$BACKEND_STATE_PERSIST")" 2>/dev/null; then
+  cp -f "$BACKEND_STATE" "$BACKEND_STATE_PERSIST" 2>/dev/null \
+    || echo "⚠️ 后端粘性持久区写入失败（$BACKEND_STATE_PERSIST），本轮以 /tmp 镜像为准"
+fi
 
 # ── 就绪/降级 TG 通知（2026-11-01 补齐）：OMNIROUTE_NOTIFY=0 可关（pinned
 # 定点验证时免打扰）；降级带回退原因。版式与六网关脚本同款（title+footer）。

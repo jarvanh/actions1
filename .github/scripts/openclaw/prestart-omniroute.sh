@@ -25,7 +25,16 @@ log() { echo "[$(date '+%F %T')] $*" >> "$LOG" 2>&1; }
 # 与起始后端端口冲突。auto 轮若起始失败，网关步会同步拉起 OmniRoute。
 BACKEND="${AI_BACKEND_INPUT:-auto}"
 if [ -z "$BACKEND" ] || [ "$BACKEND" = "auto" ]; then
-  BACKEND="${AI_BACKEND_PREFERRED:-omniroute}"
+  # 2026-12-06 治本：与 run-ai-gateway.sh 同口径——auto 时优先继承持久区里
+  # 上一轮生效后端。否则新 VM 冷启动（/tmp 被清空）会在此抢先起 OmniRoute，
+  # 占住 20128 并使网关步的降级链失效，CliRelay 永远轮不到。
+  _persist=/dropbox/self-hosted/ai-gateway/active-backend.env
+  _prev=""
+  [ -f "$_persist" ] && _prev="$(grep -m1 '^ACTIVE_BACKEND=' "$_persist" 2>/dev/null | cut -d= -f2- || true)"
+  if [ -z "$_prev" ] && [ -f /tmp/active-ai-backend.env ]; then
+    _prev="$(grep -m1 '^ACTIVE_BACKEND=' /tmp/active-ai-backend.env 2>/dev/null | cut -d= -f2- || true)"
+  fi
+  BACKEND="${AI_BACKEND_PREFERRED:-${_prev:-omniroute}}"
 fi
 case "$BACKEND" in
   omniroute) ;;
