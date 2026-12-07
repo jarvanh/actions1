@@ -18,3 +18,5 @@ __pycache__/
 *.deb
 tests/_sync_*.log
 tests/_sync_*.log.last
+.github/scripts/openlist/tests/_sync_*.log
+.github/scripts/openlist/tests/_sync_*.log.last
