@@ -1,21 +1,21 @@
 # 六通道上传基准（2026-12-07）
 #
-# 目的: 用**同一份真实源集**回答两个问题 ——
+# 目的: 用同一份真实源集回答两件事 ——
 #   ① 4 个主方案（WebDAV 单流 / WebDAV 6 并发 / OpenList 原生 API / 7z 分卷）与
-#      2 个外部项目（IPan、tpbackup）哪个吞吐最高、错误最少；
+#      2 个外部项目（IPan、tpbackup）谁的吞吐最高、错误最少；
 #   ② 六条通道同时起跑，谁先完成。
 #
 # 源: onedrive:5/1024j-视频-pornhub-channel/aeon-marks（56 文件 / 约 2.1 GiB）
-# 目标: openlist:wopan175/_bench/<通道>/ —— 全部落在同一个 wopan175 账号，
-#       因此六条通道共享同一份带宽配额，这正是要测的真实竞争场景。
+# 目标: openlist:wopan175/_bench/<通道>/ —— 同一账号、同一带宽配额，是真实竞争场景。
 #
-# 只写 _bench 前缀，结束不删（留证）；源端只读。
+# 设计要点: 外部项目容器（IPan/tpbackup）起不来时**不阻塞**其余通道 ——
+#   它们各自 continue-on-error + 赛跑前用 HTTP 守卫判定，缺失则记 SKIPPED。
 name: openlist-upload-bench6
 on:
   workflow_dispatch:
     inputs:
       run_seconds:
-        description: "每个通道的硬超时（秒，默认 3000）"
+        description: "每通道硬超时（秒）"
         required: false
         type: string
         default: "3000"
@@ -58,7 +58,12 @@ jobs:
             echo "retry $i"; sleep 20
           done
           echo NOT_READY; exit 1
+      - name: 取 wopan175 令牌
+        run: |
+          set -euo pipefail
+          sudo python3 -c "import json,sqlite3;c=sqlite3.connect('/opt/ol-bench/data.db');c.row_factory=sqlite3.Row;r=c.execute(\"select addition from x_storages where mount_path='/wopan175'\").fetchone();a=json.loads(r['addition']);open('/tmp/tok175.json','w').write(json.dumps({'access':a['access_token'],'refresh':a.get('refresh_token') or ''}));print('token len',len(a['access_token']))"
       - name: 起 IPan 并注入 wopan175 令牌
+        continue-on-error: true
         run: |
           set -uo pipefail
           docker rm -f ipan-bench 2>/dev/null || true
@@ -68,107 +73,77 @@ jobs:
           IPW=$(head -c 18 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 16)
           echo "$IPW" > /tmp/ipan-pw
           curl -s -m 20 -X POST http://127.0.0.1:18082/api/setup -H 'Content-Type: application/json' -d "{\"password\":\"$IPW\",\"signParam\":\"\"}" | head -c 120; echo
-          # 直接把 OpenList data.db 里的 wopan175 access_token 注入 IPan，跳过短信登录
-          sudo python3 - <<'PY'
-          import json, sqlite3
-          c = sqlite3.connect('/opt/ol-bench/data.db'); c.row_factory = sqlite3.Row
-          r = c.execute("select addition from x_storages where mount_path='/wopan175'").fetchone()
-          a = json.loads(r['addition'])
-          open('/tmp/tok175.json','w').write(json.dumps({'access': a['access_token'], 'refresh': a.get('refresh_token') or ''}))
-          print('token len', len(a['access_token']))
-          PY
-          # IPan 的库在 WAL 模式：直接 cp 出的 ipan.db 是空壳（表还在 -wal 里）。
-          # 正确做法: 停容器 -> 容器内 python 打开库(自动重放 wal) -> 写 token -> 删 wal -> 起容器。
-          docker stop ipan-bench >/dev/null 2>&1
-          sleep 3
+          docker stop ipan-bench >/dev/null 2>&1; sleep 3
           docker cp /tmp/tok175.json ipan-bench:/tmp/tok175.json
           docker exec ipan-bench python3 -c "import json,sqlite3;t=json.load(open('/tmp/tok175.json'));c=sqlite3.connect('/app/data/ipan.db');c.execute('INSERT OR REPLACE INTO wopan_tokens (id,access_token,refresh_token,updated_at) VALUES (1,?,?,0)',(t['access'],t.get('refresh') or ''));c.commit();print('injected',c.execute('select count(*) from wopan_tokens').fetchone()[0])" 2>&1 | tail -3
           docker exec ipan-bench sh -c 'rm -f /app/data/ipan.db-wal /app/data/ipan.db-shm' 2>/dev/null || true
-          docker start ipan-bench >/dev/null
-          sleep 20
+          docker start ipan-bench >/dev/null; sleep 25
+          if ! docker ps --filter name=ipan-bench --filter status=running -q | grep -q .; then
+            echo 'IPAN_NOT_RUNNING'; docker logs ipan-bench 2>&1 | tail -25; exit 1
+          fi
           curl -s -m 20 -X POST http://127.0.0.1:18082/api/settings/webdav -H 'Content-Type: application/json' -H "Authorization: $IPW" -d '{"enabled":true,"username":"bench","password":"benchpass123"}' | head -c 200; echo
       - name: 起 tpbackup 并注入令牌
+        continue-on-error: true
         run: |
           set -uo pipefail
           docker rm -f tpb-bench 2>/dev/null || true
           docker volume rm tpb-bench-data 2>/dev/null || true
-          mkdir -p /tmp/tpb-lib
-          cp -r /tmp/src/aeon /tmp/tpb-lib/aeon 2>/dev/null || true
+          mkdir -p /tmp/tpb-lib; cp -r /tmp/src/aeon /tmp/tpb-lib/aeon
           docker run -d --name tpb-bench -p 18088:8088 -e TZ=Asia/Shanghai -e TP_USER=admin -e TP_PASS=benchpass -e TP_ALLOWED_ROOTS=/data -v tpb-bench-data:/app/data -v /tmp/tpb-lib:/data ghcr.io/mingyangbest/tpbackup:latest >/dev/null
           sleep 40
           docker exec tpb-bench mkdir -p /app/data/state 2>/dev/null || true
-          python3 - <<'PY'
-          import json
-          t = json.load(open('/tmp/tok175.json'))
-          open('/tmp/token.json','w').write(json.dumps({'access_token': t['access'], 'refresh_token': t.get('refresh') or '', 'updated': '2026-12-07 21:00:00'}, indent=2))
-          PY
+          python3 -c "import json;t=json.load(open('/tmp/tok175.json'));open('/tmp/token.json','w').write(json.dumps({'access_token':t['access'],'refresh_token':t.get('refresh') or '','updated':'2026-12-07 21:00:00'},indent=2))"
           docker cp /tmp/token.json tpb-bench:/app/data/state/token.json
-          docker restart tpb-bench >/dev/null
-          sleep 25
-          echo '=== tpbackup token ==='
+          docker restart tpb-bench >/dev/null; sleep 25
           curl -s -m 20 -u admin:benchpass http://127.0.0.1:18088/api/token | head -c 220; echo
       - name: 六通道并发赛跑
         run: |
           set -uo pipefail
-          PASS=$(cat /tmp/ipan-pw)
+          PASS=$(cat /tmp/ipan-pw 2>/dev/null || echo '')
           OLPW=$(rclone reveal $(grep -A5 '^\[openlist\]' $HOME/.config/rclone/rclone.conf | grep '^pass =' | cut -d' ' -f3))
           SRC=/tmp/src/aeon
-          OUT=/tmp/bench; mkdir -p $OUT
-          : > $OUT/summary.txt
+          OUT=/tmp/bench; mkdir -p $OUT; : > $OUT/summary.txt
+          IPAN_OK=$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18082/api/setup/status || echo 000)
+          TPB_OK=$(curl -s -m 5 -o /dev/null -w '%{http_code}' -u admin:benchpass http://127.0.0.1:18088/api/health || echo 000)
+          echo "guard ipan=$IPAN_OK tpb=$TPB_OK" | tee -a $OUT/summary.txt
           T0=$(date +%s)
-          echo "T0=$(date -u +%H:%M:%S)" >> $OUT/summary.txt
-
-          # 通道 1: WebDAV 单流
-          ( s=$(date +%s); timeout $RUN_SECONDS rclone copy "$SRC" openlist:wopan175/_bench/m1 --transfers 1 --checkers 4 --stats 30s --stats-one-line > $OUT/m1.log 2>&1; rc=$?; e=$(date +%s); echo "m1 WebDAV单流 rc=$rc dur=$((e-s))s" >> $OUT/summary.txt ) &
-
-          # 通道 2: WebDAV 6 并发
-          ( s=$(date +%s); timeout $RUN_SECONDS rclone copy "$SRC" openlist:wopan175/_bench/m2 --transfers 6 --checkers 8 --stats 30s --stats-one-line > $OUT/m2.log 2>&1; rc=$?; e=$(date +%s); echo "m2 WebDAV6并发 rc=$rc dur=$((e-s))s" >> $OUT/summary.txt ) &
-
-          # 通道 3: OpenList 原生 API（curl 逐文件 PUT /api/fs/put）
-          ( s=$(date +%s); rc=0; ok=0; fail=0
+          ( s=$(date +%s); timeout $RUN_SECONDS rclone copy "$SRC" openlist:wopan175/_bench/m1 --transfers 1 --checkers 4 --stats 30s --stats-one-line > $OUT/m1.log 2>&1; rc=$?; e=$(date +%s); echo "m1 WebDAV-1stream rc=$rc dur=$((e-s))s" >> $OUT/summary.txt ) &
+          ( s=$(date +%s); timeout $RUN_SECONDS rclone copy "$SRC" openlist:wopan175/_bench/m2 --transfers 6 --checkers 8 --stats 30s --stats-one-line > $OUT/m2.log 2>&1; rc=$?; e=$(date +%s); echo "m2 WebDAV-6stream rc=$rc dur=$((e-s))s" >> $OUT/summary.txt ) &
+          ( s=$(date +%s)
             TOK=$(curl -s -m 20 -X POST http://127.0.0.1:5244/api/auth/login -H 'Content-Type: application/json' -d "{\"username\":\"admin\",\"password\":\"$OLPW\"}" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("data",{}).get("token",""))')
             export TOK SRC
-            put_one() {
-              f="$1"
-              rel=${f#$SRC/}
-              ep=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote('/wopan175/_bench/m3/'+sys.argv[1]))" "$rel")
-              code=$(timeout 900 curl -s -m 900 -o /dev/null -w '%{http_code}' -X PUT http://127.0.0.1:5244/api/fs/put -H "Authorization: $TOK" -H "File-Path: $ep" --data-binary "@$f")
-              [ "$code" = "200" ] && echo OK || { echo "FAIL $code $rel"; return 1; }
-            }
+            put_one() { f="$1"; rel=${f#$SRC/}; ep=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote('/wopan175/_bench/m3/'+sys.argv[1]))" "$rel"); code=$(timeout 900 curl -s -m 900 -o /dev/null -w '%{http_code}' -X PUT http://127.0.0.1:5244/api/fs/put -H "Authorization: $TOK" -H "File-Path: $ep" --data-binary "@$f"); [ "$code" = "200" ] && echo OK || echo "FAIL:$code:$rel"; }
             export -f put_one
-            ok=$(find "$SRC" -type f -print0 | xargs -0 -P 4 -I{} bash -c 'put_one "$@"' _ {} 2>/tmp/m3.err | grep -c '^OK$' || true)
-            fail=$(grep -c '^FAIL' /tmp/m3.err 2>/dev/null || echo 0)
-            [ "$fail" -gt 0 ] && rc=1 || rc=0
-            e=$(date +%s); echo "m3 OpenList原生API rc=$rc dur=$((e-s))s ok=$ok fail=$fail" >> $OUT/summary.txt ) &
-
-          # 通道 4: 7z 分卷 + 4 并发
-          ( s=$(date +%s); rm -rf /tmp/m4; mkdir -p /tmp/m4; 7z a -mx=0 -v200m /tmp/m4/aeon.7z "$SRC" >/dev/null 2>&1; timeout $RUN_SECONDS rclone copy /tmp/m4 openlist:wopan175/_bench/m4 --transfers 4 --checkers 4 --stats 30s --stats-one-line > $OUT/m4.log 2>&1; rc=$?; e=$(date +%s); echo "m4 7z分卷 rc=$rc dur=$((e-s))s parts=$(ls /tmp/m4 2>/dev/null | wc -l)" >> $OUT/summary.txt ) &
-
-          # 通道 5: IPan WebDAV（8MB 分片）
-          ( s=$(date +%s); timeout $RUN_SECONDS rclone copy "$SRC" ':webdav,url=http://127.0.0.1:18082/dav/,vendor=other,user=bench,pass=benchpass123:_bench/ipan' --transfers 4 --checkers 6 --stats 30s --stats-one-line > $OUT/ipan.log 2>&1; rc=$?; e=$(date +%s); echo "ipan IPan-WebDAV rc=$rc dur=$((e-s))s" >> $OUT/summary.txt ) &
-
-          # 通道 6: tpbackup（建任务 → 运行）
-          ( s=$(date +%s)
-            TID=$(curl -s -m 20 -u admin:benchpass -X POST http://127.0.0.1:18088/api/tasks -H 'Content-Type: application/json' -d '{"name":"bench","src":"/data/aeon","cloud":["/_bench/tpb"],"workers":4,"enabled":true}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("id") or d.get("tid") or "")')
-            echo "tpb task=$TID"
-            if [ -n "$TID" ]; then curl -s -m 30 -u admin:benchpass -X POST http://127.0.0.1:18088/api/tasks/$TID/run | head -c 150; fi
-            # 轮询 run 结束
-            for i in $(seq 1 300); do
-              run=$(curl -s -m 15 -u admin:benchpass http://127.0.0.1:18088/api/runs 2>/dev/null | head -c 2000)
-              case "$run" in *running*|*pending*) sleep 10 ;; *) break ;; esac
-            done
-            e=$(date +%s); echo "tpb tpbackup dur=$((e-s))s task=$TID" >> $OUT/summary.txt ) &
-
+            find "$SRC" -type f -print0 | xargs -0 -P 4 -I{} bash -c 'put_one "$1"' _ {} > /tmp/m3.out 2>&1
+            ok=$(grep -c '^OK$' /tmp/m3.out || true); fail=$(grep -c '^FAIL' /tmp/m3.out || true)
+            e=$(date +%s); rc=0; [ "$fail" -gt 0 ] && rc=1
+            echo "m3 OpenList-native rc=$rc dur=$((e-s))s ok=$ok fail=$fail" >> $OUT/summary.txt ) &
+          ( s=$(date +%s); rm -rf /tmp/m4; mkdir -p /tmp/m4; 7z a -mx=0 -v200m /tmp/m4/aeon.7z "$SRC" >/dev/null 2>&1; timeout $RUN_SECONDS rclone copy /tmp/m4 openlist:wopan175/_bench/m4 --transfers 4 --checkers 4 --stats 30s --stats-one-line > $OUT/m4.log 2>&1; rc=$?; e=$(date +%s); echo "m4 7z-split rc=$rc dur=$((e-s))s parts=$(ls /tmp/m4 2>/dev/null | wc -l)" >> $OUT/summary.txt ) &
+          if [ "$IPAN_OK" = "200" ]; then
+            ( s=$(date +%s); timeout $RUN_SECONDS rclone copy "$SRC" ':webdav,url=http://127.0.0.1:18082/dav/,vendor=other,user=bench,pass=benchpass123:_bench/ipan' --transfers 4 --checkers 6 --stats 30s --stats-one-line > $OUT/ipan.log 2>&1; rc=$?; e=$(date +%s); echo "ipan IPan-WebDAV rc=$rc dur=$((e-s))s" >> $OUT/summary.txt ) &
+          else
+            echo 'ipan SKIPPED container-down' >> $OUT/summary.txt
+          fi
+          if [ "$TPB_OK" = "200" ]; then
+            ( s=$(date +%s)
+              TID=$(curl -s -m 20 -u admin:benchpass -X POST http://127.0.0.1:18088/api/tasks -H 'Content-Type: application/json' -d '{"name":"bench","src":"/data/aeon","cloud":["/_bench/tpb"],"workers":4,"enabled":true}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("id") or d.get("tid") or "")')
+              echo "tpb task=$TID" >> $OUT/summary.txt
+              if [ -n "$TID" ]; then curl -s -m 30 -u admin:benchpass -X POST "http://127.0.0.1:18088/api/tasks/$TID/run" > $OUT/tpb.run 2>&1; fi
+              for i in $(seq 1 280); do
+                st=$(curl -s -m 15 -u admin:benchpass http://127.0.0.1:18088/api/runs 2>/dev/null | head -c 3000)
+                case "$st" in *running*|*pending*|*queued*) sleep 10 ;; *) break ;; esac
+              done
+              e=$(date +%s); echo "tpb tpbackup dur=$((e-s))s task=$TID" >> $OUT/summary.txt ) &
+          else
+            echo 'tpb SKIPPED container-down' >> $OUT/summary.txt
+          fi
           wait
           T1=$(date +%s)
           echo "TOTAL_WALL=$((T1-T0))s" >> $OUT/summary.txt
-          echo '===== 汇总 ====='
-          cat $OUT/summary.txt
+          echo '===== 汇总 ====='; cat $OUT/summary.txt
           echo '===== 落盘核对 ====='
           for c in m1 m2 m3 m4 ipan tpb; do
-            echo -n "$c: "
-            rclone size "openlist:wopan175/_bench/$c" --json 2>/dev/null | head -c 120 || echo n/a
-            echo
+            echo -n "$c: "; rclone size "openlist:wopan175/_bench/$c" --json 2>/dev/null | head -c 120 || echo n/a; echo
           done
       - name: 收尾
         if: always()
