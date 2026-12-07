@@ -184,15 +184,16 @@ on:
         type: number
         default: 320
       session_hold:
-        # 默认改为 false: 同步 step 预算 320min 常态跑满（近 15 轮 duration_s 普遍
-        # 19000-19800s），job 随之撞 6h 上限或被 330min 超时收掉，本 step 实测从未
-        # 真正执行过（run 34660149180 cancelled / 34674196629 skipped）。开着只是
-        # 白占 6h 窗口；关掉后同步结束立即 Persist 回传收摊，窗口全部给同步。
-        # db 周期热备的兜底是 always() 的 Persist 回传，不依赖本 step。
-        description: "同步模式: 同步完成后保持会话 5 小时并周期热备 db（默认关闭: 跑满 320min 预算时本 step 从未执行到，关闭可把 6h 窗口全部让给同步）"
+        # 默认 true（2026-12-07 用户要求，确保网盘令牌持久化）:
+        #   run 47747733192 里用户在容器内重新登录 wopan175，全靠 always() 的 Persist
+        #   才把新令牌回传；但强杀/6h 超时连 Persist 一起丢，下一轮又退回旧库。
+        #   开着本步 = 每 5 分钟在线快照 db，丢失窗口从「整轮」压到 <=5 分钟。
+        #   代价: 同步预算 320min + hold 会撞 6h 上限，所以循环改成「进入即回传一次」，
+        #   被取消时凭据也已落盘；冲刺期若要全窗口给同步，dispatch 时显式传 false。
+        description: "同步模式: 同步完成后保持会话 5 小时并周期热备 db（默认开启: 首次进入立即回传一次，之后每 5 分钟在线快照，防止强杀/超时丢失网盘令牌）"
         required: false
         type: boolean
-        default: false
+        default: true
       self_retrigger:
         description: "同步模式: 本轮收场后立即自动触发下一轮接力（时间预算优雅到站/正常收摊后触发；人工取消且未到 6h 上限时不接力）"
         required: false
@@ -1217,8 +1218,10 @@ jobs:
             exit 0
           fi
           LAST_MD5="${OPENLIST_DB_MD5_PULL:-none}"
-          for _ in $(seq 1 60); do
-            sleep 300
+          # 先立即回传一次再进入周期循环: 6h 上限会在 sleep 期间取消本 step，
+          # 若把首次快照放在 sleep 之后，凭据就永远等不到落盘（run 47747733192 即此情形）。
+          _hold_round() {
+            # 只做快照与回传，不 sleep —— 首次调用必须立刻落盘
             # 容器运行中的在线一致性快照（root 属主，用 sudo 读）
             if sudo python3 -c "import sqlite3; src=sqlite3.connect('file:/opt/openlist-data/data.db?mode=ro', uri=True); dst=sqlite3.connect('/tmp/data.db.snapshot'); src.backup(dst); dst.close(); src.close()" 2>/dev/null; then
               # 快照是 root 产出、随后由 runner 身份的 rclone 上传，显式放开读权限
@@ -1233,6 +1236,11 @@ jobs:
                 fi
               fi
             fi
+          }
+          _hold_round
+          for _ in $(seq 1 59); do
+            sleep 300
+            _hold_round
           done
           docker stop openlist
 
