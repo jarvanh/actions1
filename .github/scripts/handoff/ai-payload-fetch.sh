@@ -59,6 +59,18 @@ echo "[$(date '+%F %T')] ai-fetch 本轮基线 ts=${_TAKEOVER_TS}（早于此的
 # 网关已用 Dropbox 归档起来时，直取再快也没有消费方：直接收尾，省带宽。
 # 必须在每次 rsync 尝试前检查 —— ai-fetch 是后台进程，AI 网关可能随时先就绪。
 _ai_fetch_skip_if_gateway_ready() {
+  # 2026-12-07：除了 /tmp 标记，也直接看容器。网关释放卷锁后到写
+  # ai-gateway-started 之间有一个短窗口；只看标记会继续 rsync/装卷，
+  # 覆盖正在运行的 omniroute 卷。
+  if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx omniroute; then
+    echo "⏹️ [ai-fetch] OmniRoute 容器已启动，停止直取"
+    echo "omniroute already running" > /tmp/handoff-ai-skip.reason
+    local nf=/tmp/handoff-new-ai-fetch.json
+    printf '{"ai_fetch":"skipped","ts":%s}' "$(date +%s)" > "$nf" 2>/dev/null || true
+    rclone copyto "$nf" "${HANDOFF_REMOTE_DIR%/}/ai-fetch.json" >/dev/null 2>&1 || true
+    rm -f "$nf"
+    exit 0
+  fi
   [ -f /tmp/ai-gateway-started ] || return 1
   echo "⏹️ [ai-fetch] AI 网关已启动（Dropbox 归档），停止直取以省带宽"
   echo "AI 网关已用 Dropbox 归档启动" > /tmp/handoff-ai-skip.reason
@@ -78,6 +90,24 @@ _ai_fetch_skip_if_gateway_ready() {
 # 本地只剩 dump.rc + 10KB omnideploy，校验判失败后回退 Dropbox，最终 52 分钟才服务。
 # 修法：单次给 300s、加 --partial 可断点续传、总预算 600s（超时就走 Dropbox 回退）。
 _deadline=$(( $(date +%s) + 600 ))
+# 2026-12-07：从 rsync 开始就持卷锁，直到部署目录+卷装载完成/放弃。
+# run-ai-gateway.sh 的 start_omniroute 等同一把锁；否则网关可能先在空卷上
+# 起容器，这里随后 tar 替换 storage.sqlite → 进程持有已 unlink 的旧 inode
+# （本轮面板 0 渠道事故根因）。
+_vol_lock=/tmp/omniroute-volume.lock
+_ai_fetch_skip_if_gateway_ready || true
+exec 9>"$_vol_lock"
+if ! flock -x -w 180 9; then
+  echo "⏹️ [ai-fetch] 等待卷锁超时（网关正在启动），放弃快路径"
+  echo "volume_lock_timeout" > /tmp/handoff-ai-fail.reason
+  _nf=/tmp/handoff-new-ai-fetch.json
+  printf '{"ai_fetch":"giveup","ts":%s}' "$(date +%s)" > "$_nf" 2>/dev/null || true
+  rclone copyto "$_nf" "${HANDOFF_REMOTE_DIR%/}/ai-fetch.json" >/dev/null 2>&1 || true
+  rm -f "$_nf"
+  exit 0
+fi
+# 抢锁后再确认一次：可能在检查与抢锁之间网关已经启动。
+_ai_fetch_skip_if_gateway_ready || true
 _i=0
 while [ "$(date +%s)" -lt "$_deadline" ]; do
   _ai_fetch_skip_if_gateway_ready || true
@@ -117,12 +147,13 @@ while [ "$(date +%s)" -lt "$_deadline" ]; do
       [ "$_fail" -ge 3 ] && { echo "old_payload_corrupt" > /tmp/handoff-ai-fail.reason; break; }
       sleep 5; continue
     fi
-    # ① 部署目录（compose + .env）：让 run-ai-gateway 的 restore 走「已就绪」短路
+    # ① 部署目录（compose + .env）：让 run-ai-gateway 的 restore 走「已就绪」短路。
+    #    卷锁已在循环外持有，部署目录+卷装载对 start_omniroute 是原子的。
     mkdir -p "$DEB_DIR"
     if ! tar xf "$AI_PAYLOAD_DIR/omnideploy.tar" -C "$DEB_DIR" 2>/dev/null; then
       echo "⚠️ [ai-fetch] 部署目录解包失败，走 Dropbox 回退"; break
     fi
-    # ② 装载命名卷
+    # ② 装载命名卷（已持卷锁；start_omniroute 会等锁，避免空库视图）
     docker volume create "$OMNI_VOL" >/dev/null 2>&1 || true
     if docker run --rm --user root -v "${OMNI_VOL}:/target" -v "$AI_PAYLOAD_DIR:/src:ro" "$OMNI_IMG" \
          sh -c 'nice -n 19 ionice -c3 tar xf /src/omnivol.tar -C /target' >/dev/null 2>&1 \

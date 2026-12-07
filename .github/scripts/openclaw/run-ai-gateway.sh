@@ -703,31 +703,52 @@ PY
     local latest_sql
     latest_sql=$(ls -1t "${sql_files[@]}" | head -n 1)
     echo "📥 Importing PostgreSQL snapshot: $latest_sql"
+    # 2026-12-07：pg_isready 会在 initdb 的临时实例上提前返回成功，随后 entrypoint
+    # 关闭临时实例再起正式实例；此时 psql 会报 "the database system is shutting down"，
+    # 把可自愈的启动误判为失败并降级。导入改为单事务 + 对瞬态错误重试：
+    # 失败会整体回滚，不会留下半套 schema/数据。
     # 2026-12-02：存量归档的 dump 可能带 ACL（`GRANT ... TO clirelay_hostagent`
     # 等），而全新库没有这些角色，psql -v ON_ERROR_STOP=1 会因第一条 GRANT
     # 整体中止 → start_clirelay 返回 1 → 回退。归档侧已改 --no-owner
     # --no-privileges；这里再对存量包做一次过滤，否则旧包会持续锁死恢复。
     # COPY 数据段原样透传（数据行可能恰好以 GRANT 开头，不能误删），
     # 只过滤 COPY 块之外的 ACL/属主语句。
-    if ! awk '
-      BEGIN { copy = 0; skipped = 0 }
-      copy {
-        print
-        if ($0 == "\\.") copy = 0
-        next
-      }
-      /^COPY .*FROM stdin/ { copy = 1; print; next }
-      /^(GRANT|REVOKE)[[:space:]]/ { skipped++; next }
-      /^ALTER[[:space:]].*[[:space:]]OWNER[[:space:]]+TO[[:space:]]/ { skipped++; next }
-      /^ALTER[[:space:]]+DEFAULT[[:space:]]+PRIVILEGES[[:space:]]/ { skipped++; next }
-      { print }
-      END {
-        if (skipped > 0) {
-          print "ℹ️ 已跳过 " skipped " 条 ACL/属主语句（存量归档兼容；新归档已用 --no-privileges）" > "/dev/stderr"
+    local import_log=/tmp/clirelay-sql-import.log
+    local import_ok=0
+    local attempt
+    : > "$import_log"
+    for attempt in $(seq 1 6); do
+      if awk '
+        BEGIN { copy = 0; skipped = 0 }
+        copy {
+          print
+          if ($0 == "\\.") copy = 0
+          next
         }
-      }
-    ' "$latest_sql" \
-      | $COMPOSE exec -T postgres sh -c '. /clirelay-deploy/.env; exec psql -U "$CLIRELAY_POSTGRES_USER" -d "$CLIRELAY_POSTGRES_DB" -v ON_ERROR_STOP=1'; then
+        /^COPY .*FROM stdin/ { copy = 1; print; next }
+        /^(GRANT|REVOKE)[[:space:]]/ { skipped++; next }
+        /^ALTER[[:space:]].*[[:space:]]OWNER[[:space:]]+TO[[:space:]]/ { skipped++; next }
+        /^ALTER[[:space:]]+DEFAULT[[:space:]]+PRIVILEGES[[:space:]]/ { skipped++; next }
+        { print }
+        END {
+          if (skipped > 0) {
+            print "ℹ️ 已跳过 " skipped " 条 ACL/属主语句（存量归档兼容；新归档已用 --no-privileges）" > "/dev/stderr"
+          }
+        }
+      ' "$latest_sql" \
+        | $COMPOSE exec -T postgres sh -c '. /clirelay-deploy/.env; exec psql -U "$CLIRELAY_POSTGRES_USER" -d "$CLIRELAY_POSTGRES_DB" -v ON_ERROR_STOP=1 --single-transaction' \
+          2>&1 | tee "$import_log"; then
+        import_ok=1
+        break
+      fi
+      if grep -qiE 'the database system is (shutting down|starting up)|connection to server .* failed|database ".*" does not exist|server closed the connection unexpectedly|could not connect' "$import_log"; then
+        echo "⏳ PostgreSQL 尚未稳定（第 ${attempt}/6 次），5s 后重试导入..."
+        sleep 5
+        continue
+      fi
+      break
+    done
+    if [ "$import_ok" != 1 ]; then
       echo "❌ PostgreSQL 快照导入失败（详见上方 psql 输出）"
       return 1
     fi
@@ -881,8 +902,13 @@ patch_omniroute_usage_evidence() {
 
 # ---------- 启动：恢复路径走 compose（卷已由 compose 声明复用），bootstrap 路径走 docker run ----------
 
-start_omniroute() {
-  echo "🚀 Starting OmniRoute container..."
+# 2026-12-07：卷装载（ai-fetch 解 2.9G tar，实测约 80s）与容器启动必须互斥。
+# 事故形态：容器先在空卷上启动并打开 storage.sqlite，随后 tar 替换卷内文件，
+# 进程一直持有已 unlink 的旧 inode → 面板/API 看到 0 渠道、0 key，/healthz 仍 200。
+# 锁文件与 .github/scripts/handoff/ai-payload-fetch.sh 共用。
+_OMNIROUTE_VOLUME_LOCK=/tmp/omniroute-volume.lock
+
+_start_omniroute_body() {
   # 2026-12-02：镜像口径先于一切启动动作收敛（详见 normalize_omniroute_image 注释）。
   normalize_omniroute_image
   docker rm -f omniroute 2>/dev/null || true
@@ -937,6 +963,21 @@ start_omniroute() {
   fi
   patch_omniroute_estimator
   patch_omniroute_usage_evidence
+}
+
+start_omniroute() {
+  echo "🚀 Starting OmniRoute container..."
+  # 2026-12-07：先拿卷锁。ai-fetch 正在解包时在这里等它装完，避免在空卷上启动；
+  # 若 300s 内拿不到锁，宁可让本次启动失败走降级链，也不启动一个空库实例。
+  (
+    flock -x -w 300 9 || exit 75
+    _start_omniroute_body
+  ) 9>"$_OMNIROUTE_VOLUME_LOCK"
+  local _rc=$?
+  if [ "$_rc" = 75 ]; then
+    echo "❌ 等待 ai-fetch 卷装载锁超时（300s）；为避免在空卷上启动，放弃本次 OmniRoute 启动"
+  fi
+  return "$_rc"
 }
 
 # 2026-11-06（主人拍板）：prestart 后台脚本已完成「归档恢复 + 起容器」时
