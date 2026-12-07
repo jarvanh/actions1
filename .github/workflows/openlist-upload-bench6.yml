@@ -77,16 +77,12 @@ jobs:
           open('/tmp/tok175.json','w').write(json.dumps({'access': a['access_token'], 'refresh': a.get('refresh_token') or ''}))
           print('token len', len(a['access_token']))
           PY
-          docker cp ipan-bench:/app/data/ipan.db /tmp/ipan.db >/dev/null 2>&1
-          python3 - <<'PY'
-          import json, sqlite3
-          t = json.load(open('/tmp/tok175.json'))
-          c = sqlite3.connect('/tmp/ipan.db')
-          c.execute('INSERT OR REPLACE INTO wopan_tokens (id,access_token,refresh_token,updated_at) VALUES (1,?,?,0)', (t['access'], t.get('refresh') or ''))
-          c.commit(); print('injected rows', c.execute('select count(*) from wopan_tokens').fetchone()[0])
-          PY
+          # IPan 的库在 WAL 模式：直接 cp 出的 ipan.db 是空壳（表还在 -wal 里）。
+          # 正确做法: 停容器 -> 容器内 python 打开库(自动重放 wal) -> 写 token -> 删 wal -> 起容器。
           docker stop ipan-bench >/dev/null 2>&1
-          docker cp /tmp/ipan.db ipan-bench:/app/data/ipan.db
+          sleep 3
+          docker cp /tmp/tok175.json ipan-bench:/tmp/tok175.json
+          docker exec ipan-bench python3 -c "import json,sqlite3;t=json.load(open('/tmp/tok175.json'));c=sqlite3.connect('/app/data/ipan.db');c.execute('INSERT OR REPLACE INTO wopan_tokens (id,access_token,refresh_token,updated_at) VALUES (1,?,?,0)',(t['access'],t.get('refresh') or ''));c.commit();print('injected',c.execute('select count(*) from wopan_tokens').fetchone()[0])" 2>&1 | tail -3
           docker exec ipan-bench sh -c 'rm -f /app/data/ipan.db-wal /app/data/ipan.db-shm' 2>/dev/null || true
           docker start ipan-bench >/dev/null
           sleep 20
