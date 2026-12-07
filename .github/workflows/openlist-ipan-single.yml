@@ -98,9 +98,14 @@ jobs:
             sleep 10
           done
           if [ "$code" != "207" ]; then echo 'WEBDAV_NOT_READY'; docker logs ipan-solo 2>&1 | tail -30; exit 1; fi
+          # 内联 remote 会把 url 里的 // 当协议分隔符解析失败，必须用配置文件
+          export RCLONE_CONFIG=/tmp/ipan.conf
+          { echo '[ipan]'; echo 'type = webdav'; echo 'url = http://127.0.0.1:18082/dav/'; echo 'vendor = other'; echo 'user = bench'; echo 'pass = X-ZeD0R2geoYgpJ6Uo6lyEZU8beLlHc7Qx_uyg'; } > /tmp/ipan.conf
+          rclone lsf ipan: --max-depth 1 >/dev/null && echo 'ipan remote OK'
+
           echo '=== 开始上传 ==='
           S=$(date +%s)
-          timeout $RUN_SECONDS rclone copy /tmp/src/aeon ':webdav,url=http://127.0.0.1:18082/dav/,vendor=other,user=bench,pass=X-ZeD0R2geoYgpJ6Uo6lyEZU8beLlHc7Qx_uyg:_bench/ipan' \
+          timeout $RUN_SECONDS rclone copy /tmp/src/aeon 'ipan:_bench/ipan' \
             --transfers 4 --checkers 6 --stats 30s --stats-one-line 2>&1 | tail -12
           RC=$?
           E=$(date +%s)
@@ -110,12 +115,13 @@ jobs:
       - name: 落盘核对
         if: always()
         run: |
-          W=':webdav,url=http://127.0.0.1:18082/dav/,vendor=other,user=bench,pass=X-ZeD0R2geoYgpJ6Uo6lyEZU8beLlHc7Qx_uyg'
+          export RCLONE_CONFIG=/tmp/ipan.conf
+          { echo '[ipan]'; echo 'type = webdav'; echo 'url = http://127.0.0.1:18082/dav/'; echo 'vendor = other'; echo 'user = bench'; echo 'pass = X-ZeD0R2geoYgpJ6Uo6lyEZU8beLlHc7Qx_uyg'; } > /tmp/ipan.conf
           echo '=== IPan 侧 _bench/ipan 大小 ==='
-          rclone size "${W}:_bench/ipan" --json 2>&1 | head -c 300; echo
+          rclone size "ipan:_bench/ipan" --json 2>&1 | head -c 300; echo
           echo '=== 逐文件核对（本地源 vs IPan 目标）==='
           find /tmp/src/aeon -type f -printf '%f\n' | sort > /tmp/src.names
-          rclone lsf "${W}:_bench/ipan" --files-only --recursive 2>/dev/null | sed "s#.*/##" | sort > /tmp/dst.names
+          rclone lsf "ipan:_bench/ipan" --files-only --recursive 2>/dev/null | sed "s#.*/##" | sort > /tmp/dst.names
           echo "源文件数: $(wc -l < /tmp/src.names)"
           echo "目标文件数: $(wc -l < /tmp/dst.names)"
           echo "缺失（前 10）:"
