@@ -212,6 +212,41 @@ if [ "$boot_age_min" -ge 40 ]; then
   fi
 fi
 
+# 6b) zcode2api SQLite 完整性（2026-12-08 防损坏第 5 道防线 · 运行健康检查）
+# 端口在听不代表数据库健康：12-08 事故里坏库的特征是「文件头声明页数 × 页大小
+# ≠ 实际文件大小」，且 PRAGMA 报 malformed。这里只读检查，命中即告警，
+# 并阻止把可疑库继续当正常快照传播（由归档侧 fail-closed 兜底）。
+if [ "$boot_age_min" -ge 5 ]; then
+  Z2A_DB="/tmp/local_zcode2api/data/accounts.db"
+  if [ -f "$Z2A_DB" ] && command -v sqlite3 >/dev/null 2>&1; then
+    z2a_size_ok=$(python3 - "$Z2A_DB" 2>/dev/null <<'PY' && echo ok || echo bad
+import os, struct, sys
+p = sys.argv[1]
+try:
+    with open(p, 'rb') as f:
+        h = f.read(100)
+    if len(h) < 100 or h[:16] != b'SQLite format 3\x00':
+        raise SystemExit(1)
+    pf = struct.unpack('>H', h[16:18])[0]
+    ps = 65536 if pf == 1 else pf
+    declared = struct.unpack('>I', h[28:32])[0]
+    if ps <= 0 or declared <= 0 or os.path.getsize(p) != declared * ps:
+        raise SystemExit(1)
+except Exception:
+    raise SystemExit(1)
+PY
+)
+    z2a_qc=$(sqlite3 -readonly "$Z2A_DB" 'PRAGMA quick_check;' 2>/dev/null | head -n 1)
+    if [ "$z2a_size_ok" != "ok" ] || [ "$z2a_qc" != "ok" ]; then
+      fails+=("❌ zcode2api accounts.db 完整性异常（size=$z2a_size_ok quick=$z2a_qc）；禁止归档该库")
+    else
+      ok_notes+=("z2a_db=ok")
+    fi
+  elif [ ! -f "$Z2A_DB" ]; then
+    ok_notes+=("z2a_db=skip(未部署)")
+  fi
+fi
+
 # 测试口：只用于核对版式（HEALTH_SIMULATE_FAIL="a|b"），生产不设置
 if [ -n "${HEALTH_SIMULATE_FAIL:-}" ]; then
   IFS='|' read -ra _sim <<< "$HEALTH_SIMULATE_FAIL"

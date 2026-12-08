@@ -86,6 +86,97 @@
       fi
     }
 
+    # ===== 2026-12-08 zcode2api 防损坏：staging 原子恢复 + 校验门禁 =====
+    # 事故根因：旧逻辑直接 `tar -xzf` 到运行目录，与 setup-env 的提前启动并发，
+    # 服务在 accounts.db 半写入时开库，把库截断成「头 18 页 / 实际 7 页」。
+    # 新逻辑：先在 staging 解压并做 SQLite 完整性校验，通过后才停服务、原子换入，
+    # 最后创建 .restore-complete 放行 systemd 启动门禁。全程持统一部署锁，
+    # 与周期/最终归档互斥（归档侧见 workflow 的 zcode2api-deploy.lock）。
+    Z2A_DEPLOY_LOCK="/tmp/zcode2api-deploy.lock"
+    z2a_db_header_ok() {
+      # 校验 SQLite 文件头声明页数 × 页大小 == 实际文件大小，防截断/半写入。
+      # 页大小字段为 1 时表示 65536（SQLite 规范）。
+      local db="$1" ps_field ps declared actual
+      [ -s "$db" ] || return 1
+      python3 - "$db" <<'PY' || return 1
+import os, struct, sys
+p = sys.argv[1]
+try:
+    with open(p, 'rb') as f:
+        h = f.read(100)
+    if len(h) < 100 or h[:16] != b'SQLite format 3\x00':
+        raise SystemExit(1)
+    ps_field = struct.unpack('>H', h[16:18])[0]
+    ps = 65536 if ps_field == 1 else ps_field
+    declared = struct.unpack('>I', h[28:32])[0]
+    actual = os.path.getsize(p)
+    if ps <= 0 or declared <= 0 or actual != declared * ps:
+        raise SystemExit(1)
+except Exception:
+    raise SystemExit(1)
+PY
+    }
+    z2a_db_verify() {
+      local db="$1" qc
+      z2a_db_header_ok "$db" || { echo "header/size mismatch: $db" >&2; return 1; }
+      command -v sqlite3 >/dev/null 2>&1 || { echo "sqlite3 missing" >&2; return 1; }
+      qc="$(sqlite3 -readonly "$db" 'PRAGMA quick_check;' 2>&1 | head -n 1)"
+      [ "$qc" = "ok" ] || { echo "quick_check: $qc" >&2; return 1; }
+      qc="$(sqlite3 -readonly "$db" 'PRAGMA integrity_check;' 2>&1 | head -n 1)"
+      [ "$qc" = "ok" ] || { echo "integrity_check: $qc" >&2; return 1; }
+      return 0
+    }
+    z2a_restore_snapshot() {
+      # 在 $Z2A_DEPLOY_LOCK 保护下调用。返回 0=成功并已创建 restore-complete，
+      # 非 0=保持运行目录原样（不覆盖好数据）。
+      local archive="/tmp/zcode2api-data.tar.gz"
+      local stage="" stage_data="" backup_data=""
+      echo "[zcode2api] restoring snapshot with staging (lock=$Z2A_DEPLOY_LOCK)..."
+      if ! { rclone copyto "$Z2A_DATA_ARCHIVE" "$archive.part" 2>/dev/null \
+             && [ -s "$archive.part" ] \
+             && mv -f "$archive.part" "$archive"; }; then
+        rm -f "$archive.part" 2>/dev/null || true
+        echo "[zcode2api] 数据快照下载失败" >&2; return 1
+      fi
+      if ! tar -tzf "$archive" >/dev/null 2>&1; then
+        echo "[zcode2api] 数据快照 tar 校验失败" >&2; return 1
+      fi
+      stage="$(mktemp -d /tmp/z2a-restore-stage.XXXXXX)" || return 1
+      if ! tar -xzf "$archive" -C "$stage"; then
+        rm -rf "$stage" 2>/dev/null || true
+        echo "[zcode2api] 数据快照解压失败" >&2; return 1
+      fi
+      if [ ! -s "$stage/.env" ] || [ ! -s "$stage/data/accounts.db" ]; then
+        rm -rf "$stage" 2>/dev/null || true
+        echo "[zcode2api] 快照缺 .env 或 data/accounts.db" >&2; return 1
+      fi
+      if ! z2a_db_verify "$stage/data/accounts.db"; then
+        rm -rf "$stage" 2>/dev/null || true
+        echo "[zcode2api] 快照 SQLite 校验失败，拒绝换入（旧库保持不动）" >&2; return 1
+      fi
+      # 校验通过：停服务 → 备份旧 data → 原子换入 → 失败回滚。
+      systemctl --user stop zcode2api.service >/dev/null 2>&1 || true
+      rm -f "$Z2A_RUN_DIR/.restore-complete" 2>/dev/null || true
+      backup_data="${Z2A_RUN_DIR}/data.prev.$$"
+      if [ -d "$Z2A_RUN_DIR/data" ]; then
+        mv -f "$Z2A_RUN_DIR/data" "$backup_data" 2>/dev/null || backup_data=""
+      fi
+      if mv -f "$stage/data" "$Z2A_RUN_DIR/data" 2>/dev/null \
+         && cp -f "$stage/.env" "$Z2A_RUN_DIR/.env" 2>/dev/null; then
+        rm -rf "$stage" 2>/dev/null || true
+        [ -n "$backup_data" ] && rm -rf "$backup_data" 2>/dev/null || true
+        : > "$Z2A_RUN_DIR/.restore-complete"
+        echo "[zcode2api] staging 原子换入完成 + .restore-complete 已创建"
+        return 0
+      fi
+      # 换入失败：回滚旧 data
+      rm -rf "$Z2A_RUN_DIR/data" 2>/dev/null || true
+      [ -n "$backup_data" ] && mv -f "$backup_data" "$Z2A_RUN_DIR/data" 2>/dev/null || true
+      rm -rf "$stage" 2>/dev/null || true
+      echo "[zcode2api] 原子换入失败，已回滚旧 data（需人工介入）" >&2
+      return 1
+    }
+
     # 端到端自检：无论进程是新起的还是复用的残留实例，都要真发消息验证。
     # 判据是「上游返回了助手内容块」——healthz/模型列表通不代表上游链路可用
     # （旧反代实测漏过「进程活着但上游 429」）。注意 GLM 是思考模型，
@@ -396,10 +487,20 @@
       fi
       if [ "$Z2A_CLONE_FAILED" != "1" ]; then
         mkdir -p "$Z2A_RUN_DIR/logs"
-        if ! { rclone copyto "$Z2A_DATA_ARCHIVE" /tmp/zcode2api-data.tar.gz 2>/dev/null \
-             && [ -s /tmp/zcode2api-data.tar.gz ] \
-             && tar -xzf /tmp/zcode2api-data.tar.gz -C "$Z2A_RUN_DIR"; }; then
-          Z2A_REASON="数据快照缺失或损坏：$Z2A_DATA_ARCHIVE（先在本机重新打包上传）"
+        # 2026-12-08：staging 原子恢复（持统一部署锁，先校验再换入）。
+        # 旧逻辑直接解压到运行目录，会与提前启动的服务并发写坏 accounts.db。
+        Z2A_RESTORE_OK=0
+        (
+          exec 8>"$Z2A_DEPLOY_LOCK"
+          if flock -x -w 300 8; then
+            z2a_restore_snapshot
+          else
+            echo "[zcode2api] 部署锁被占用 300s，放弃恢复" >&2
+            exit 1
+          fi
+        ) >>"$Z2A_LOG" 2>&1 && Z2A_RESTORE_OK=1
+        if [ "$Z2A_RESTORE_OK" != "1" ]; then
+          Z2A_REASON="数据快照恢复/校验失败（staging 门禁拒绝换入，旧库未动）：$Z2A_DATA_ARCHIVE"
         elif ! { [ "$Z2A_PREPPED" = "1" ] || { python3 -m venv "$Z2A_RUN_DIR/.venv" \
              && "$Z2A_RUN_DIR/.venv/bin/pip" install --quiet --disable-pip-version-check \
                   -r "$Z2A_RUN_DIR/requirements.txt" 2>"$Z2A_RUN_DIR/logs/pip.log" \

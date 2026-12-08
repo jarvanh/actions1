@@ -319,6 +319,12 @@ Wants=network-online.target zcode2api-proxy.service
 # 超出进 failed 终态，哨兵/人更容易发现真问题。
 StartLimitIntervalSec=300
 StartLimitBurst=3
+# 2026-12-08 zcode2api 防损坏第 3 道防线（启动门禁）：
+# 只有 run-zcode2api.sh 完成 staging 解压 + SQLite quick_check/integrity_check
+# 并原子换入 data/ 之后才创建此标记。缺失时 systemd 直接跳过启动，
+# 避免 setup-env / 手动 restart 在数据恢复中途打开半写入的 accounts.db。
+# 必须放 [Unit] 段（[Service] 段不认 ConditionPathExists，会被忽略）。
+ConditionPathExists=/tmp/local_zcode2api/.restore-complete
 
 [Service]
 Type=simple

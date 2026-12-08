@@ -4273,18 +4273,23 @@ jobs:
           fi
           fi
 
-          # SQLite 一致性快照：accounts.db 是账号池，服务在跑处于 WAL（同目录常驻
-          # -wal / -shm）。直接搬主文件会漏掉尚未 checkpoint 的账号增删改与额度变化。
-          # .backup 从活库导出自包含单文件，再丢掉 -wal/-shm。
+          # SQLite 一致性快照（2026-12-08 防损坏第 4 道防线 · fail-closed）：
+          # 旧逻辑 .backup 失败时回退保留 rsync 普通副本并继续上传 —— 实测把
+          # 损坏库（头 18 页 / 实际 7 页）连续 6 轮覆盖 Dropbox 好快照。
+          # 新逻辑：.backup 失败或 quick/integrity_check 非 ok 一律 exit 4，
+          # 本轮不上传、保留远端最后一份好快照。绝不用 rsync 副本顶替数据库。
           if command -v sqlite3 >/dev/null 2>&1 && [ -f "$SRC_ROOT/data/accounts.db" ]; then
           if nice -n 19 ionice -c3 sqlite3 "$SRC_ROOT/data/accounts.db" ".backup '$STAGE_DIR/data/accounts.db.tmp'" 2>/dev/null \
-          && [ -s "$STAGE_DIR/data/accounts.db.tmp" ]; then
+          && [ -s "$STAGE_DIR/data/accounts.db.tmp" ] \
+          && [ "$(sqlite3 -readonly "$STAGE_DIR/data/accounts.db.tmp" 'PRAGMA quick_check;' 2>/dev/null | head -n 1)" = "ok" ] \
+          && [ "$(sqlite3 -readonly "$STAGE_DIR/data/accounts.db.tmp" 'PRAGMA integrity_check;' 2>/dev/null | head -n 1)" = "ok" ]; then
           mv -f "$STAGE_DIR/data/accounts.db.tmp" "$STAGE_DIR/data/accounts.db"
           rm -f "$STAGE_DIR/data/accounts.db-wal" "$STAGE_DIR/data/accounts.db-shm" 2>/dev/null || true
-          echo "sqlite_snapshot ok data/accounts.db"
+          echo "sqlite_snapshot ok data/accounts.db (quick+integrity ok)"
           else
           rm -f "$STAGE_DIR/data/accounts.db.tmp" 2>/dev/null || true
-          echo "sqlite_snapshot_fallback data/accounts.db (kept rsync copy)"
+          echo "sqlite_snapshot_failed data/accounts.db: backup/check 非 ok，拒绝归档（保留云端好包）" >&2
+          exit 4
           fi
           fi
 
@@ -4751,7 +4756,10 @@ jobs:
           # 同上：原先单点收尾，实测云端落后本地约 5 小时（accounts.db md5 已分叉，
           # 本地 captchalog 当天日志云端包里没有）。承载账号池、用量与请求流水。
           z2a_archive_output=""
-          if z2a_archive_output=$(flock -E 200 -n "$LOCK_Z2A" timeout 20m bash /tmp/create-zcode2api-data-archive.sh "$TMP_Z2A_DATA_TAR" 2>&1); then
+          # 2026-12-08 防线5：归档与部署共用 zcode2api-deploy.lock，
+          # 防止归档读到部署换目录过程中的半写入 accounts.db。
+          # 对象锁 LOCK_Z2A 仍保留（防双归档），外加部署锁互斥（非阻塞抢，抢不到跳过本轮）。
+          if z2a_archive_output=$(flock -E 200 -n "$LOCK_Z2A" flock -E 200 -n /tmp/zcode2api-deploy.lock timeout 20m bash /tmp/create-zcode2api-data-archive.sh "$TMP_Z2A_DATA_TAR" 2>&1); then
             echo "[$(date '+%F %T')] zcode2api-data archive ok, uploading... ${z2a_archive_output}"
             z2a_upload_output=""
             if z2a_upload_output=$(nice -n 19 ionice -c3 timeout 20m rclone copyto "$TMP_Z2A_DATA_TAR" "dropbox:self-hosted/zcode2api-data.tar.gz" 2>&1); then
@@ -6103,14 +6111,31 @@ jobs:
           if [ -f "$Z2A_RUN_DIR/.env" ] && [ -f "$Z2A_RUN_DIR/data/accounts.db" ]; then
             TMP_Z2A_FINAL_TAR="/tmp/zcode2api-data-final.tar.gz"
             rm -f "$TMP_Z2A_FINAL_TAR"
-            if z2a_final_output=$(tar -czf "$TMP_Z2A_FINAL_TAR" -C "$Z2A_RUN_DIR" .env data 2>&1) \
-              && [ -s "$TMP_Z2A_FINAL_TAR" ]; then
+            # 2026-12-08 防线4+5：最终归档同样持部署锁，且先用 .backup 导出
+            # 自包含库并做 quick/integrity_check；任一步失败即放弃归档（保留云端好包）。
+            Z2A_FINAL_STAGE="$(mktemp -d /tmp/z2a-final-stage.XXXXXX)"
+            if z2a_final_output=$(
+              exec 8>/tmp/zcode2api-deploy.lock
+              flock -x -w 300 8 || { echo "deploy lock busy"; exit 4; }
+              mkdir -p "$Z2A_FINAL_STAGE/data"
+              # 用 SQLite 在线备份导出干净自包含库（无 WAL/SHM），再双重校验。
+              sqlite3 "$Z2A_RUN_DIR/data/accounts.db" ".backup '$Z2A_FINAL_STAGE/data/accounts.db'" 2>/dev/null || exit 4
+              [ "$(sqlite3 -readonly "$Z2A_FINAL_STAGE/data/accounts.db" 'PRAGMA quick_check;' 2>/dev/null | head -n1)" = ok ] || exit 4
+              [ "$(sqlite3 -readonly "$Z2A_FINAL_STAGE/data/accounts.db" 'PRAGMA integrity_check;' 2>/dev/null | head -n1)" = ok ] || exit 4
+              # 其余 data/ 文件（jsonl 日志等）用 rsync 复制到 staging，不混入 WAL/SHM。
+              rsync -a --exclude='accounts.db' --exclude='accounts.db-wal' --exclude='accounts.db-shm' \
+                "$Z2A_RUN_DIR/data/" "$Z2A_FINAL_STAGE/data/" || exit 4
+              cp -f "$Z2A_RUN_DIR/.env" "$Z2A_FINAL_STAGE/.env" || exit 4
+              tar -C "$Z2A_FINAL_STAGE" -czf "$TMP_Z2A_FINAL_TAR" .env data 2>&1
+            ) && [ -s "$TMP_Z2A_FINAL_TAR" ]; then
               upload_final_archive "zcode2api-data.tar.gz" "$TMP_Z2A_FINAL_TAR" "dropbox:self-hosted/zcode2api-data.tar.gz" || true
+              rm -rf "$Z2A_FINAL_STAGE" 2>/dev/null || true
             else
               rc=$?
+              rm -rf "$Z2A_FINAL_STAGE" 2>/dev/null || true
               echo "⚠️ final zcode2api-data.tar.gz archive failed (rc=$rc): ${z2a_final_output}"
-              record_archive_result "zcode2api-data.tar.gz" fail 0 "打包失败 · 退出码 $rc"
-              send_archive_alert "zcode2api-data.tar.gz" "归档失败 · 退出码 $rc" "打包失败" "${z2a_final_output:-无输出}"
+              record_archive_result "zcode2api-data.tar.gz" fail 0 "SQLite 校验或打包失败 · 退出码 $rc"
+              send_archive_alert "zcode2api-data.tar.gz" "归档失败 · 退出码 $rc" "SQLite quick/integrity_check 未通过或打包失败，保留云端好包" "${z2a_final_output:-无输出}"
             fi
           else
             echo "ℹ️ $Z2A_RUN_DIR 缺 .env 或 data/accounts.db（本轮 zcode2api 未部署），跳过其数据归档"
