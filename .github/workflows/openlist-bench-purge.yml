@@ -3,12 +3,15 @@
 # 为什么单独一个 workflow:
 #   · 用户要求「测试验证不要改生产端」——清理是运维动作，不放进 openlist.yml；
 #   · 与同步争 OpenList 单例槽位，必须独立 concurrency；
-#   · 目录前缀可配，默认只碰 _bench 系列（IPan 三次 0/20 失败留下的 0 字节空壳）。
+#   · 目录前缀可配，默认只碰 _bench 系列。
 #
 # 安全边界:
 #   · 只删 openlist:* 目标端，且只删名字以 PREFIX 开头的顶层目录；
-#   · scan 模式只读，必须先跑 scan 确认清单再 delete；
+#   · scan 模式只读，必须先 scan 确认清单再 delete；
 #   · 源端完全不碰。
+#
+# 注意: IPan 的 /api/list 不解析 path 参数，上传失败留下的 0 字节占位会落在**根目录**，
+#       不在 _bench* 子目录里，所以这里单独清点根级零字节文件。
 name: openlist-bench-purge
 on:
   workflow_dispatch:
@@ -81,18 +84,19 @@ jobs:
           for be in "${BES[@]}"; do
             be=$(echo "$be" | xargs); [ -n "$be" ] || continue
             echo "########## openlist:$be ##########"
-            mapfile -t dirs < <(rclone --config /tmp/olt.conf lsf "olt:/$be" --dirs-only 2>/dev/null | sed 's:/$::' | grep -E "^${PREFIX}" || true)
-            if [ "${#dirs[@]}" -eq 0 ]; then echo "无匹配目录（前缀 ${PREFIX}）"; continue; fi
-            for d in "${dirs[@]}"; do
-              stats=$(rclone --config /tmp/olt.conf lsjson "olt:/$be/$d" --recursive --files-only 2>/dev/null \
-                | python3 -c 'import json,sys;d=json.load(sys.stdin);print(len(d), sum(x["Size"] for x in d))' 2>/dev/null || echo 'ERR')
-              echo "$be/$d -> files+bytes = $stats"
-            done
+            echo '--- 匹配前缀的顶层目录 ---'
+            rclone --config /tmp/olt.conf lsf "olt:/$be" --dirs-only 2>/dev/null | sed 's:/$::' | grep -E "^${PREFIX}" || echo '无匹配目录'
+            echo '--- 根级文件 / 0 字节占位 ---'
+            rclone --config /tmp/olt.conf ls "olt:/$be" --files-only 2>/dev/null > /tmp/root_$be.txt || true
+            awk '{n++; if ($1==0) {z++; print "  ZERO " substr($0, index($0,$2))}} END {printf "root_files=%d zero_bytes=%d\n", n, z+0}' "/tmp/root_$be.txt" | tail -20
             if [ "$MODE" = "delete" ]; then
-              for d in "${dirs[@]}"; do
-                echo "删除 openlist:$be/$d ..."
-                rclone --config /tmp/olt.conf purge "olt:/$be/$d" --rmdirs 2>&1 | tail -2 || echo "  失败: $d"
-              done
+              while IFS= read -r d; do
+                d=$(echo "$d" | sed 's:/$::')
+                [ -n "$d" ] || continue
+                case "$d" in "${PREFIX}"*) ;; *) continue ;; esac
+                echo "purge openlist:$be/$d ..."
+                rclone --config /tmp/olt.conf purge "olt:/$be/$d" 2>&1 | tail -1 || echo "  失败 $d"
+              done < <(rclone --config /tmp/olt.conf lsf "olt:/$be" --dirs-only 2>/dev/null)
               echo '--- 删除后复查 ---'
               rclone --config /tmp/olt.conf lsf "olt:/$be" --dirs-only 2>/dev/null | sed 's:/$::' | grep -E "^${PREFIX}" || echo '已无匹配目录'
             fi
