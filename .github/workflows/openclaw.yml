@@ -3683,13 +3683,19 @@ jobs:
               staged="$STAGE_DIR/.zcode/$rel"
               # 只处理 rsync 真的收进包里的库，避免为被排除目录（如 plugins/cache）白做工
               [ -f "$staged" ] || continue
-              if nice -n 19 ionice -c3 sqlite3 "$live_db" ".backup '$staged.tmp'" 2>/dev/null && [ -s "$staged.tmp" ]; then
+              # 2026-12-08 fail-closed（与 zcode2api 同口径）：.backup 失败或
+              # quick/integrity_check 非 ok 一律 exit 4，绝不回退 rsync 坏副本。
+              if nice -n 19 ionice -c3 sqlite3 "$live_db" ".backup '$staged.tmp'" 2>/dev/null \
+                 && [ -s "$staged.tmp" ] \
+                 && [ "$(sqlite3 -readonly "$staged.tmp" 'PRAGMA quick_check;' 2>/dev/null | head -n 1)" = "ok" ] \
+                 && [ "$(sqlite3 -readonly "$staged.tmp" 'PRAGMA integrity_check;' 2>/dev/null | head -n 1)" = "ok" ]; then
                 mv -f "$staged.tmp" "$staged"
                 rm -f "$staged-wal" "$staged-shm" 2>/dev/null || true
-                echo "sqlite_snapshot ok $rel" >&2
+                echo "sqlite_snapshot ok $rel (quick+integrity ok)" >&2
               else
                 rm -f "$staged.tmp" 2>/dev/null || true
-                echo "sqlite_snapshot_fallback $rel (kept rsync copy)" >&2
+                echo "sqlite_snapshot_failed $rel: backup/check 非 ok，拒绝归档（保留云端好包）" >&2
+                exit 4
               fi
             done < <(find "$SRC_ROOT/cli" "$SRC_ROOT/v2" "$SRC_ROOT/server" -name '*.sqlite' -type f 2>/dev/null)
           else
@@ -4159,13 +4165,19 @@ jobs:
           rel="${live_db#"$SRC_ROOT"/}"
           staged="$STAGE_DIR/$rel"
           [ -f "$staged" ] || continue
-          if sudo nice -n 19 ionice -c3 sqlite3 "$live_db" ".backup '$staged.tmp'" 2>/dev/null && [ -s "$staged.tmp" ]; then
+          # 2026-12-08 fail-closed（与 zcode2api 同口径）：.backup 失败或
+          # quick/integrity_check 非 ok 一律 exit 4，绝不回退 rsync 坏副本。
+          if sudo nice -n 19 ionice -c3 sqlite3 "$live_db" ".backup '$staged.tmp'" 2>/dev/null \
+          && [ -s "$staged.tmp" ] \
+          && [ "$(sudo sqlite3 -readonly "$staged.tmp" 'PRAGMA quick_check;' 2>/dev/null | head -n 1)" = "ok" ] \
+          && [ "$(sudo sqlite3 -readonly "$staged.tmp" 'PRAGMA integrity_check;' 2>/dev/null | head -n 1)" = "ok" ]; then
           sudo mv -f "$staged.tmp" "$staged"
           sudo rm -f "$staged-wal" "$staged-shm" 2>/dev/null || true
-          echo "sqlite_snapshot ok $rel"
+          echo "sqlite_snapshot ok $rel (quick+integrity ok)"
           else
           sudo rm -f "$staged.tmp" 2>/dev/null || true
-          echo "sqlite_snapshot_fallback $rel (kept rsync copy)"
+          echo "sqlite_snapshot_failed $rel: backup/check 非 ok，拒绝归档（保留云端好包）" >&2
+          exit 4
           fi
           done < <(sudo find "$SRC_ROOT" -name '*.sqlite3' -type f 2>/dev/null)
           else
