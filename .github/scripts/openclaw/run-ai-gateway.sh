@@ -486,6 +486,7 @@ if [ -z "$CLIRELAY_DIR" ]; then
   fi
 fi
 CLIRELAY_TAR=/tmp/CliRelay.tar.gz
+CLIPROXYAPI_TAR=/tmp/CLIProxyAPI.tar.gz
 if rclone lsf dropbox:self-hosted/ai-gateway/clirelay.tar.gz >/dev/null 2>&1; then
   CLIRELAY_ARCHIVE="dropbox:self-hosted/ai-gateway/clirelay.tar.gz"
 else
@@ -523,7 +524,18 @@ restore_cliproxyapi_data() {
   require_free_kb /tmp $((2 * 1024 * 1024)) "CLIProxyAPI restore preflight"
   rm -rf /tmp/local_CLIPProxyAPI
   mkdir -p /tmp/local_CLIPProxyAPI
-  if rclone ls dropbox:self-hosted/CLIProxyAPI.tar.gz > /dev/null 2>&1; then
+  local restored=0
+  if fetch_via_prefetch CLIProxyAPI "$CLIPROXYAPI_TAR"; then
+    echo "⚡ CLIProxyAPI.tar.gz 来自 rsync 直传，跳过 Dropbox"
+    actual_size=$(stat -c%s "$CLIPROXYAPI_TAR" 2>/dev/null || echo 0)
+    if [ "$actual_size" -ge $((5 * 1024)) ] && tar -tzf "$CLIPROXYAPI_TAR" >/dev/null 2>&1; then
+      tar -xzf "$CLIPROXYAPI_TAR" -C /tmp/local_CLIPProxyAPI
+      restored=1
+    else
+      echo "⚠️ rsync CLIProxyAPI 快照校验失败，回落 Dropbox"
+    fi
+  fi
+  if [ "$restored" != 1 ] && rclone ls dropbox:self-hosted/CLIProxyAPI.tar.gz > /dev/null 2>&1; then
     echo "📦 Found CLIProxyAPI.tar.gz! Downloading and extracting..."
     rclone copyto dropbox:self-hosted/CLIProxyAPI.tar.gz /tmp/CLIProxyAPI.tar.gz
     archive_kb=$(du -sk /tmp/CLIProxyAPI.tar.gz | awk '{print $1}')
@@ -538,11 +550,12 @@ restore_cliproxyapi_data() {
     actual_size=$(stat -c%s /tmp/CLIProxyAPI.tar.gz 2>/dev/null || echo 0)
     if [ "$actual_size" -ge "$min_size" ] && tar -tzf /tmp/CLIProxyAPI.tar.gz >/dev/null 2>&1; then
       tar -xzf /tmp/CLIProxyAPI.tar.gz -C /tmp/local_CLIPProxyAPI
+      restored=1
     else
       echo "⚠️ CLIProxyAPI.tar.gz validation failed, skipping archive restore."
     fi
     cleanup_archive_workdir
-  else
+  elif [ "$restored" != 1 ]; then
     echo "⚠️ No CLIProxyAPI archive found. Falling back to sync from raw directory..."
     rclone copy dropbox:self-hosted/CLIProxyAPI /tmp/local_CLIPProxyAPI \
       --retries 10 \
@@ -551,6 +564,7 @@ restore_cliproxyapi_data() {
       --contimeout 15s \
       -P || true
   fi
+  rm -f "$CLIPROXYAPI_TAR"
   mkdir -p /tmp/local_CLIPProxyAPI/auth-dir /tmp/local_CLIPProxyAPI/logs
   touch /tmp/local_CLIPProxyAPI/config.yaml
   touch /tmp/local_CLIPProxyAPI/stats.json
@@ -601,7 +615,24 @@ bootstrap_clirelay_from_cliproxyapi() {
 restore_clirelay_data() {
   rm -rf "$CLIRELAY_DIR"
   local restored=0
-  if rclone ls "$CLIRELAY_ARCHIVE" > /dev/null 2>&1; then
+  # 交接继任轮优先消费 rsync 直传的当前生效后端快照。
+  if fetch_via_prefetch CliRelay "$CLIRELAY_TAR"; then
+    echo "⚡ CliRelay.tar.gz 来自 rsync 直传，跳过 Dropbox"
+    if [ -s "$CLIRELAY_TAR" ] && tar -tzf "$CLIRELAY_TAR" >/dev/null 2>&1; then
+      rm -rf /tmp/clirelay-restore
+      mkdir -p /tmp/clirelay-restore
+      tar -xzf "$CLIRELAY_TAR" -C /tmp/clirelay-restore
+      if [ -f /tmp/clirelay-restore/docker-compose.yml ] && [ -f /tmp/clirelay-restore/.env ]; then
+        mkdir -p "$CLIRELAY_DIR"
+        cp -a /tmp/clirelay-restore/. "$CLIRELAY_DIR/"
+        mkdir -p "$CLIRELAY_DIR"/auths "$CLIRELAY_DIR"/sql "$CLIRELAY_DIR"/postgres-data "$CLIRELAY_DIR"/redis-data "$CLIRELAY_DIR"/logs "$CLIRELAY_DIR"/data
+        echo "✅ Restored CliRelay deployment from rsync fast path"
+        restored=1
+      fi
+    fi
+    [ "$restored" = 1 ] || echo "⚠️ rsync CliRelay 快照校验失败，回落 Dropbox"
+  fi
+  if [ "$restored" != 1 ] && rclone ls "$CLIRELAY_ARCHIVE" > /dev/null 2>&1; then
     echo "📦 Found CliRelay.tar.gz! Downloading and validating..."
     require_free_kb /tmp $((2 * 1024 * 1024)) "clirelay restore preflight"
     if rclone copyto "$CLIRELAY_ARCHIVE" "$CLIRELAY_TAR"; then
@@ -625,8 +656,9 @@ restore_clirelay_data() {
       echo "⚠️ CliRelay.tar.gz 下载失败，转 bootstrap 迁移。"
     fi
   else
-    echo "ℹ️ 未找到 CliRelay 归档，从 CLIProxyAPI 数据 bootstrap 迁移。"
+    [ "$restored" = 1 ] || echo "ℹ️ 未找到 CliRelay 归档，从 CLIProxyAPI 数据 bootstrap 迁移。"
   fi
+  rm -f "$CLIRELAY_TAR"
   cleanup_archive_workdir
   if [ "$restored" != 1 ]; then
     restore_cliproxyapi_data

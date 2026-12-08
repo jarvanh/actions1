@@ -22,6 +22,9 @@ cat > "$EXCLUDES" <<'EOF_EXCL'
 /logs/**
 /cache/**
 /backups/**
+ai-gateway/clirelay/postgres-data/***
+ai-gateway/clirelay/redis-data/***
+ai-gateway/*/logs/***
 browser/*/Crashpad/**
 browser/*/GPUCache/**
 browser/*/Code Cache/**
@@ -173,7 +176,7 @@ esac
 # 放在关键路径上会直接拖长聊天路径的下线时长（本末倒置）。
 # 后台取到就播种 prefetch（AI 栈跳过 Dropbox 下载），取不到 gate 自动回退。
 if [ -f "$here/ai-payload-fetch.sh" ]; then
-  setsid nohup bash "$here/ai-payload-fetch.sh" "${OLD_TS_IP}" \
+  setsid nohup bash "$here/ai-payload-fetch.sh" "${OLD_TS_IP}" "${AI_BACKEND_PREFERRED:-}" \
     >/dev/null 2>&1 < /dev/null &
   disown 2>/dev/null || true
   echo "🚀 [takeover] AI 整包后台直取已启动（不阻塞上线）"

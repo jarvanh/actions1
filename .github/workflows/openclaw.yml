@@ -1649,6 +1649,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TG_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          AI_BACKEND_PREFERRED: ${{ inputs.preferred_backend || '' }}
         run: |
           bash "$GITHUB_WORKSPACE/.github/scripts/handoff/takeover.sh"
 
@@ -3319,9 +3320,9 @@ jobs:
             --exclude '*.pid' \
             --exclude '*.jsonl.lock' \
             --exclude 'health-watchdog.env' \
-            --exclude 'ai-gateway/clirelay/postgres-data/**' \
-            --exclude 'ai-gateway/clirelay/redis-data/**' \
-            --exclude 'ai-gateway/*/logs/**' \
+            --exclude 'ai-gateway/clirelay/postgres-data/***' \
+            --exclude 'ai-gateway/clirelay/redis-data/***' \
+            --exclude 'ai-gateway/*/logs/***' \
             "$SRC_DIR"/ "$STAGE_DIR/.openclaw"/
             rsync_rc=$?
             if [ "$rsync_rc" -eq 0 ] || [ "$rsync_rc" -eq 24 ]; then

@@ -118,6 +118,8 @@ handoff_old_archives_done() { # <old_run 期望值>
 # 不能只看 fast.ok，否则 ai-fetch 还在 600s 预算内传输时也会被误报成「回退」。
 handoff_ai_source_label() { # [final|pending]
   local reason stage="${1:-final}"
+  # 普通冷启动没有旧轮和 rsync 源，不能把残留 old.json 描述成直传失败。
+  handoff_is_successor || { printf '普通启动（Dropbox 归档）'; return 0; }
   if [ -f /tmp/handoff-ai-fast.ok ]; then
     printf 'rsync 直装'
     return 0

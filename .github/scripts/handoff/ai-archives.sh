@@ -59,6 +59,9 @@ fi
 # ── 2. 停 AI 栈（顺序：宿主进程 → 容器；与生产收尾批 2 同源）──
 for s in workbuddy zcode2api qingyan autoclaw; do stop_svc "$s"; done
 docker stop omniroute >/dev/null 2>&1 || true
+# CliRelay/CLIProxyAPI 的应用容器要先停，保留 postgres 容器给
+# create-clirelay-archive.sh 执行一致的 pg_dump；否则交出后仍可能有新写入。
+docker stop cli-proxy-api clirelay clirelay-updater clirelay-clirelay-updater-1 >/dev/null 2>&1 || true
 docker stop rss-to-telegram >/dev/null 2>&1 || true
 echo "✅ AI 栈已停（workbuddy/zcode2api/qingyan/autoclaw/omniroute/rsstt）"
 
@@ -69,13 +72,33 @@ echo "✅ AI 栈已停（workbuddy/zcode2api/qingyan/autoclaw/omniroute/rsstt）
 # 一致性：容器已停 → 卷是静树，裸 dump 与 VACUUM 快照等价（零丢失不变）。
 PAYLOAD=/tmp/handoff-ai-payload
 mkdir -p "$PAYLOAD"
+rm -f "$PAYLOAD/omnivol.tar" "$PAYLOAD/omnideploy.tar" "$PAYLOAD/dump.rc" \
+  "$PAYLOAD/backend.name" "$PAYLOAD/backend.package.rc" "$PAYLOAD/backend.rc" \
+  "$PAYLOAD/clirelay.tar.gz" "$PAYLOAD/clirelay.tar.gz.part" \
+  "$PAYLOAD/cliproxyapi.tar.gz" "$PAYLOAD/cliproxyapi.tar.gz.part"
+# 先确定交出瞬间真正生效的后端。继任者应优先接收这个后端的快照；
+# 当前生效的是 CliRelay/CLIProxyAPI 时，不再无条件制作无用的 OmniRoute 裸卷。
+ACTIVE_BACKEND="omniroute"
+if [ -f /tmp/active-ai-backend.env ]; then
+  ACTIVE_BACKEND="$(grep '^ACTIVE_BACKEND=' /tmp/active-ai-backend.env 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+fi
+case "$ACTIVE_BACKEND" in
+  omniroute|clirelay|cliproxyapi) ;;
+  *) ACTIVE_BACKEND=omniroute ;;
+esac
+printf '%s\n' "$ACTIVE_BACKEND" > "$PAYLOAD/backend.name.part"
+mv -f "$PAYLOAD/backend.name.part" "$PAYLOAD/backend.name"
+echo "🎯 [ai-archives] 交接快路径后端=${ACTIVE_BACKEND}"
 _omni_vol="${OMNIROUTE_VOLUME:-omniroute_omniroute-data}"
 _omni_img="${OMNIROUTE_IMAGE:-diegosouzapw/omniroute:latest}"
-rm -f "$PAYLOAD/omnivol.tar" "$PAYLOAD/omnideploy.tar" "$PAYLOAD/dump.rc"
 # 排除 storage-backup.sqlite：那是归档脚本 VACUUM INTO 的中间产物（~2GB），
 # 活库 storage.sqlite 才是真数据（容器已停 → 它是静树且已 checkpoint）。
 # 不排除的话每轮要多搬 2GB（实测卷 4.19GB，其中 1.98GB 是它）。
-if docker run --rm --user root -v "${_omni_vol}:/data:ro" "$_omni_img" \
+if [ "$ACTIVE_BACKEND" != "omniroute" ]; then
+  # 这里不是失败：后端快路径会使用下方对应的 CliRelay/CLIProxyAPI 包。
+  echo 2 > "$PAYLOAD/dump.rc"
+  echo "⏭️ [ai-archives] 当前后端=${ACTIVE_BACKEND}，跳过 OmniRoute 裸卷 dump"
+elif docker run --rm --user root -v "${_omni_vol}:/data:ro" "$_omni_img" \
      sh -c 'nice -n 19 ionice -c3 tar cf - -C /data --exclude=./storage-backup.sqlite .' > "$PAYLOAD/omnivol.tar" 2>/tmp/omnivol-dump.err \
    && [ -s "$PAYLOAD/omnivol.tar" ]; then
   echo "⚡ [ai-archives] OmniRoute 卷裸 dump 完成（$(du -h "$PAYLOAD/omnivol.tar" | awk '{print $1}')，$(date '+%T')）"
@@ -84,7 +107,9 @@ else
   echo "⚠️ [ai-archives] 卷裸 dump 失败：$(tail -n 2 /tmp/omnivol-dump.err 2>/dev/null | tr '\n' ' ')"
   echo 1 > "$PAYLOAD/dump.rc"
 fi
-if [ -d "$HOME/omniroute" ] && tar cf "$PAYLOAD/omnideploy.tar" -C "$HOME/omniroute" . 2>/dev/null; then
+if [ "$ACTIVE_BACKEND" != "omniroute" ]; then
+  echo 2 > "$PAYLOAD/dump.rc"
+elif [ -d "$HOME/omniroute" ] && tar cf "$PAYLOAD/omnideploy.tar" -C "$HOME/omniroute" . 2>/dev/null; then
   echo "⚡ [ai-archives] OmniRoute 部署目录已投递（compose+.env）"
 else
   rm -f "$PAYLOAD/omnideploy.tar"
@@ -97,51 +122,94 @@ fi
 # `|| sudo rm` 兜底，这里补齐（否则每轮交接都刷一条假错误）。
 rm_out() { rm -f "$1" 2>/dev/null || sudo -n rm -f "$1" 2>/dev/null || true; }
 
-archive_upload() { # <脚本> <本地包> <远端对象> <标签> [payload名]
-  local script="$1" out="$2" remote="$3" label="$4" payload="${5:-}"
+archive_upload() { # <脚本> <本地包> <远端对象> <标签> [payload名] [状态文件]
+  local script="$1" out="$2" remote="$3" label="$4" payload="${5:-}" status="${6:-}"
+  local payload_ok=0
+  local remote_ok=0
+  archive_last_remote_ok=0
   rm_out "$out"
-  if [ ! -f "$script" ]; then echo "⚠️ ${label}: 归档脚本缺失 $script"; fail_flag=1; return 1; fi
+  if [ ! -f "$script" ]; then
+    echo "⚠️ ${label}: 归档脚本缺失 $script"
+    fail_flag=1
+    archive_last_remote_ok=0
+    [ -n "$status" ] && printf '1\n' > "$PAYLOAD/${status}.part" && mv -f "$PAYLOAD/${status}.part" "$PAYLOAD/$status"
+    return 1
+  fi
   if ! timeout 300 bash "$script" "$out" >/dev/null 2>&1 || [ ! -s "$out" ]; then
-    echo "⚠️ ${label}: 打包失败"; fail_flag=1; rm_out "$out"; return 1
+    echo "⚠️ ${label}: 打包失败"
+    fail_flag=1
+    archive_last_remote_ok=0
+    rm_out "$out"
+    [ -n "$status" ] && printf '1\n' > "$PAYLOAD/${status}.part" && mv -f "$PAYLOAD/${status}.part" "$PAYLOAD/$status"
+    return 1
   fi
   # Phase 2：先投到 rsync payload 目录（继任者可直取），再传 Dropbox（保底）。
   # 顺序刻意如此：rsync 直取更快，越早可见越好；Dropbox 是失败回退路径。
   if [ -n "$payload" ]; then
     mkdir -p /tmp/handoff-ai-payload
-    if cp -f "$out" "/tmp/handoff-ai-payload/${payload}" 2>/dev/null \
-      && tar -tzf "/tmp/handoff-ai-payload/${payload}" >/dev/null 2>&1; then
+    rm -f "/tmp/handoff-ai-payload/${payload}" "/tmp/handoff-ai-payload/${payload}.part"
+    if cp -f "$out" "/tmp/handoff-ai-payload/${payload}.part" 2>/dev/null \
+      && tar -tzf "/tmp/handoff-ai-payload/${payload}.part" >/dev/null 2>&1 \
+      && mv -f "/tmp/handoff-ai-payload/${payload}.part" "/tmp/handoff-ai-payload/${payload}"; then
       echo "✅ ${label} 已投递 rsync payload（${payload}，$(du -h "$out" | awk '{print $1}')）"
+      payload_ok=1
     else
-      rm -f "/tmp/handoff-ai-payload/${payload}"
+      rm -f "/tmp/handoff-ai-payload/${payload}" "/tmp/handoff-ai-payload/${payload}.part"
       echo "⚠️ ${label}: payload 投递失败（继任者将走 Dropbox 回退）"
     fi
   fi
+  if [ -n "$status" ]; then
+    # 状态文件采用 rc 语义：0=直传包已就绪，1=直传包不可用。
+    [ "$payload_ok" = "1" ] && payload_rc=0 || payload_rc=1
+    printf '%s\n' "$payload_rc" > "$PAYLOAD/${status}.part"
+    mv -f "$PAYLOAD/${status}.part" "$PAYLOAD/$status"
+  fi
   if rclone copyto "$out" "$remote" --dropbox-chunk-size 128M >/dev/null 2>&1; then
     echo "✅ ${label} 上传完成 ($(du -h "$out" | awk '{print $1}'))"
+    remote_ok=1
   else
     echo "⚠️ ${label}: 上传失败"; fail_flag=1
   fi
+  archive_last_remote_ok="$remote_ok"
   rm_out "$out"
+  [ "$remote_ok" = "1" ]
 }
 
-archive_upload /tmp/create-rsstt-archive.sh          /tmp/rsstt-early.tar.gz      ${_pfx}/rsstt.tar.gz         rsstt
-archive_upload /tmp/create-zcode2api-data-archive.sh /tmp/z2a-early.tar.gz        ${_pfx}/zcode2api-data.tar.gz zcode2api-data
+# 当前生效后端先投递直传包；状态文件原子落地后，继任者即可开始下载。
+case "${ACTIVE_BACKEND:-omniroute}" in
+  clirelay)
+    archive_upload /tmp/create-clirelay-archive.sh /tmp/CliRelay-early.tar.gz \
+      ${_pfx}/CliRelay.tar.gz CliRelay clirelay.tar.gz backend.package.rc
+    ;;
+  cliproxyapi)
+    archive_upload /tmp/create-cliproxyapi-archive.sh /tmp/CLIProxyAPI-early.tar.gz \
+      ${_pfx}/CLIProxyAPI.tar.gz CLIProxyAPI cliproxyapi.tar.gz backend.package.rc
+    ;;
+esac
+
+archive_upload /tmp/create-rsstt-archive.sh          /tmp/rsstt-early.tar.gz      ${_pfx}/rsstt.tar.gz         rsstt || true
+printf '%s\n' "${archive_last_remote_ok:-0}" > "$PAYLOAD/rsstt.rc.part"
+mv -f "$PAYLOAD/rsstt.rc.part" "$PAYLOAD/rsstt.rc"
+archive_upload /tmp/create-zcode2api-data-archive.sh /tmp/z2a-early.tar.gz        ${_pfx}/zcode2api-data.tar.gz zcode2api-data || true
+printf '%s\n' "${archive_last_remote_ok:-0}" > "$PAYLOAD/z2a.rc.part"
+mv -f "$PAYLOAD/z2a.rc.part" "$PAYLOAD/z2a.rc"
 
 # 到这里 AI 数据面已齐（OmniRoute 裸 dump + rsstt + z2a 均已就绪）→ 才对外发就绪信号。
 # 顺序是正确性要求：dump.rc 一旦出现，继任者会立即装载并起上游，
 # 若 rsstt/z2a 还没上传，它们就会拿到陈旧数据（零丢失破口）。
-if [ -s "$PAYLOAD/omnivol.tar" ] && [ -s "$PAYLOAD/omnideploy.tar" ]; then
+if [ "$ACTIVE_BACKEND" = "omniroute" ] && [ -s "$PAYLOAD/omnivol.tar" ] && [ -s "$PAYLOAD/omnideploy.tar" ]; then
   echo 0 > "$PAYLOAD/dump.rc"
   echo "✅ [ai-archives] 快路径就绪信号已发（dump.rc=0，$(date '+%T')）"
+else
+  # 明确写失败标记，避免继任者把「部署目录缺失」误认为仍在传输而白等
+  # 600s；Dropbox 归档仍由后续路径兜底。
+  [ "$ACTIVE_BACKEND" = "omniroute" ] && echo 1 > "$PAYLOAD/dump.rc"
+  echo "⚠️ [ai-archives] 快路径未就绪（dump.rc=1，Dropbox 兜底）"
 fi
 
 # ── 3b. 慢路径（Dropbox 整包，回退/冷启动用）：放在快路径信号之后，
 #       不影响模型通道的恢复时间，旧轮 VM 有 ~20min 预算慢慢做完。
 # AI 后端三选一（与生产收尾同口径：只刷当前生效后端的包）
-ACTIVE_BACKEND="omniroute"
-if [ -f /tmp/active-ai-backend.env ]; then
-  ACTIVE_BACKEND="$(grep '^ACTIVE_BACKEND=' /tmp/active-ai-backend.env 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
-fi
 #
 # 2026-11-18 修（run 44205288565 实锤）：交接场景容器已停 →
 # create-omniroute-archive.sh 走 volume-snapshot 分支，而它要 tar 的
@@ -152,13 +220,28 @@ fi
 # VACUUM 打包覆盖上传；快路径 omnivol.tar 也已交付继任者 →
 # 这里直接跳过 OmniRoute 打包（不计失败），并标记需重新拉起容器供 stage A。
 case "${ACTIVE_BACKEND:-omniroute}" in
-  clirelay)     archive_upload /tmp/create-clirelay-archive.sh    /tmp/CliRelay-early.tar.gz    ${_pfx}/CliRelay.tar.gz   CliRelay ;;
-  cliproxyapi)  archive_upload /tmp/create-cliproxyapi-archive.sh /tmp/CLIProxyAPI-early.tar.gz ${_pfx}/CLIProxyAPI.tar.gz CLIProxyAPI ;;
-  *)
+  omniroute)
     echo "⏭️ OmniRoute 慢路径打包跳过（容器已停 → VACUUM 打包器必失败；stage A 会重新归档覆盖）"
     _omni_restart=1
     ;;
 esac
+
+case "${ACTIVE_BACKEND:-omniroute}" in
+  omniroute)
+    _backend_rc="$(cat "$PAYLOAD/dump.rc" 2>/dev/null || echo 1)"
+    ;;
+  clirelay)
+    _backend_rc="$(cat "$PAYLOAD/backend.package.rc" 2>/dev/null || echo 1)"
+    ;;
+  cliproxyapi)
+    _backend_rc="$(cat "$PAYLOAD/backend.package.rc" 2>/dev/null || echo 1)"
+    ;;
+esac
+[ "$(cat "$PAYLOAD/rsstt.rc" 2>/dev/null || echo 1)" = "0" ] || _backend_rc=1
+[ "$(cat "$PAYLOAD/z2a.rc" 2>/dev/null || echo 1)" = "0" ] || _backend_rc=1
+printf '%s\n' "${_backend_rc:-1}" > "$PAYLOAD/backend.rc.part"
+mv -f "$PAYLOAD/backend.rc.part" "$PAYLOAD/backend.rc"
+echo "ℹ️ [ai-archives] 当前生效后端=${ACTIVE_BACKEND}，直传 backend.rc=${_backend_rc:-1}"
 
 
 # ── 4. omniroute 归档失败的兜底：重新拉起容器，保证旧轮 stage A 的在线备份

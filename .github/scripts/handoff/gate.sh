@@ -68,20 +68,41 @@ for _i in $(seq 1 $(( wait_sec / 5 ))); do
       if [ -s /tmp/openclaw-prefetch/OmniRoute.tar.gz ]; then
         : > "$PASS_FILE"; exit 0
       fi
+      if [ -s /tmp/handoff-ai-fail.reason ]; then
+        echo "⚡ [gate:$need] 快路径明确失败（$(head -c 120 /tmp/handoff-ai-fail.reason)）→ 立即放行，走 Dropbox 归档兜底"
+        : > "$PASS_FILE"; exit 0
+      fi
+      # 继任者的 ai-fetch 已经启动时，优先等它完成直传。旧轮的
+      # archives_done 只代表 Dropbox 归档完成；若在这里提前放行，网关
+      # 会先用 Dropbox 启动并让后台直传主动退出，导致「直传优先」失效。
+      _fetch_state="$(cat /tmp/handoff-ai-fetch-state 2>/dev/null || true)"
+      case "$_fetch_state" in
+        pending)
+          _fetch_pid="$(cat /tmp/handoff-ai-fetch.pid 2>/dev/null | tr -dc '0-9')"
+          if [ -z "$_fetch_pid" ] || ! kill -0 "$_fetch_pid" 2>/dev/null; then
+            echo "ai_fetch_process_dead" > /tmp/handoff-ai-fail.reason
+            echo "⚠️ [gate:$need] 直传接收进程已退出 → 放行 Dropbox 兜底"
+            : > "$PASS_FILE"; exit 0
+          fi
+          _pending_old="$(handoff_old_state "${HANDOFF_OF}")"
+          case "$_pending_old" in handoff_aborted) : > "$PASS_FILE"; exit 0 ;; esac
+          if [ $((_i % 6)) -eq 0 ]; then
+            case "$(handoff_run_status "${HANDOFF_OF}")" in
+              completed|failure|cancelled)
+                echo "⚡ [gate:$need] 直传进程仍等待时旧轮 run=${HANDOFF_OF} 已结束 → 放行 Dropbox 兜底"
+                : > "$PASS_FILE"; exit 0 ;;
+            esac
+          fi
+          continue
+          ;;
+      esac
       # 2026-11-11 生产实测追加的兜底：ai.json 可能因身份闸拒跑/写入失败而缺失，
       # 但 old.json 的 archives_done 同样证明 AI 数据已上 Dropbox（归档结果 tsv 实证）。
-      # 2026-11-26 审查：原此处重复粘贴了上一段的 OmniRoute.tar.gz 判断，兜底从未生效。
       case "$(handoff_old_archives_done "${HANDOFF_OF}")" in
         true) : > "$PASS_FILE"; exit 0 ;;
       esac
       # 2026-11-15：旧轮明确说快路径没戏（dump.rc≠0 / 包坏 / 半包残骸），
       # 继续等 ai.json 只会白耗 → 立即放行。
-      # ai-fetch 会在 Dropbox 回退路径照常拿 OmniRoute.tar.gz（阶段A已上传），
-      # 零丢失口径不变（ai-fetch 日志可追：/tmp/handoff-ai-fail.reason）。
-      if [ -s /tmp/handoff-ai-fail.reason ]; then
-        echo "⚡ [gate:$need] 快路径明确失败（$(head -c 120 /tmp/handoff-ai-fail.reason)）→ 立即放行，走 Dropbox 归档兜底"
-        : > "$PASS_FILE"; exit 0
-      fi
       _ai="$(handoff_ai_state "${HANDOFF_OF}")"
       case "$_ai" in done) : > "$PASS_FILE"; exit 0 ;; esac
       _old="$(handoff_old_state "${HANDOFF_OF}")"

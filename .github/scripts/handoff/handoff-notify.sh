@@ -79,6 +79,17 @@ case "$stage" in
     [ -n "${KV[ai]:-}" ] && tg_add_kv msg "AI 数据" "${KV[ai]}"
     tg_add_note msg "AI 网关（当前主网关与上游）与看板随后就绪；全部服务可用时会再发一条并报整体下线时长。"
     ;;
+  normal)
+    tg_add_title msg "✅ OpenClaw 启动完成"
+    tg_add_kv msg "结果" "全部服务可用（含 AI 网关）"
+    [ -n "${KV[elapsed]:-}" ] && tg_add_kv msg "本轮启动" "$(tg_format_duration "${KV[elapsed]}")"
+    [ -n "${KV[ai]:-}" ] && tg_add_kv msg "AI 数据" "${KV[ai]}"
+    if [ -n "${KV[run]:-}" ]; then
+      _run_text="run ${KV[run]##*/}"
+      case "${KV[run]}" in *"://"*) ;; *) _run_text="run ${KV[run]}" ;; esac
+      tg_add_link msg "运行" "${KV[run]}" "$_run_text"
+    fi
+    ;;
   full)
     tg_add_title msg "🏁 OpenClaw 交接完成"
     tg_add_kv msg "结果" "全部服务可用（含 AI 网关）"
