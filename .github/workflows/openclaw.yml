@@ -5864,6 +5864,9 @@ jobs:
           else
           echo "6. Stopping AI stack (A1b: OmniRoute 先停 → 上游网关并行停)..."
           docker stop omniroute 2>/dev/null || echo "omniroute already stopped or missing."
+          # 各停服分支写独立结果文件；汇总只在下方 wait 全部结束后读取，避免后台孙进程丢写。
+          source "$GITHUB_WORKSPACE/.github/scripts/openclaw/stop-summary.sh"
+          stop_summary_init
           _stop_pids=""
 
           # ── A2 并行分支：3b. workbuddy-gateway ──
@@ -5934,17 +5937,12 @@ jobs:
           }
           # 2026-11-18 合并降噪（主人拍板）：四套宿主服务的「正常停止」不再各发一条，
           # 汇总为一条普通档「服务已停止」；进程残留仍单独 alert（需人处理），不进汇总。
-          : > /tmp/openclaw-stop-ok.list
-          # 2026-10-22 下线提速：停止通知后台发送（send_tg 内置 429 重试，慢发
-          # 不该占收尾关键路径）；子 shell 内解除 set -e，失败只留日志不掀桌
-          (
-            set +e
-            if [ "$WB_STILL_RUNNING" = "1" ]; then
-              wb_stop_notify "⚠️ workbuddy-gateway 已停止 · 进程残留" "强制结束后仍有进程残留"
-            else
-              printf '<code>%s</code> · %s\n' "workbuddy-gateway" "数据目录保持原状" >> /tmp/openclaw-stop-ok.list
-            fi
-          ) &
+          # 正常结果同步写入本服务独立文件；告警发送继续后台执行，不阻塞收尾。
+          if [ "$WB_STILL_RUNNING" = "1" ]; then
+            wb_stop_notify "⚠️ workbuddy-gateway 已停止 · 进程残留" "强制结束后仍有进程残留" &
+          else
+            stop_summary_record_ok workbuddy "workbuddy-gateway" "数据目录保持原状"
+          fi
 
           ) & _stop_pids="$_stop_pids $!"
 
@@ -5980,21 +5978,17 @@ jobs:
           fi
 
           # 停服通知（2026-10-19 补：此前只有 autoclaw 只 echo 不发通知）。
-          # 2026-11-18 合并降噪：正常停止只记名单，由汇合点统一发一条普通档汇总；
-          # 进程残留仍单独 alert（需人处理）。
-          (
-            set +e
-            if [ "$AC_STILL_RUNNING" = "1" ]; then
-              _m=""
-              tg_add_title _m "⚠️ autoclaw-proxy 已停止 · 进程残留"
-              tg_add_kv _m "结论" "强制结束后仍有进程残留"
-              tg_add_path _m "端口" "8322"
-              tg_add_footer _m
-              send_tg "$_m" alert || true
-            else
-              printf '<code>%s</code> · %s\n' "autoclaw-proxy" "数据目录保持原状" >> /tmp/openclaw-stop-ok.list
-            fi
-          ) &
+          # 正常结果同步写独立文件；残留告警后台发送，避免占用收尾关键路径。
+          if [ "$AC_STILL_RUNNING" = "1" ]; then
+            _m=""
+            tg_add_title _m "⚠️ autoclaw-proxy 已停止 · 进程残留"
+            tg_add_kv _m "结论" "强制结束后仍有进程残留"
+            tg_add_path _m "端口" "8322"
+            tg_add_footer _m
+            (send_tg "$_m" alert || true) &
+          else
+            stop_summary_record_ok autoclaw "autoclaw-proxy" "数据目录保持原状"
+          fi
 
           ) & _stop_pids="$_stop_pids $!"
 
@@ -6025,21 +6019,17 @@ jobs:
           fi
 
           # 停止通知（口径对齐 workbuddy 的 3b 停止通知）。
-          # 2026-11-18 合并降噪：正常停止只记名单，由汇合点统一发一条普通档汇总；
-          # 进程残留仍单独 alert（需人处理）。
-          (
-            set +e
-            if [ "$Z2A_STILL_RUNNING" = "1" ]; then
-              _m=""
-              tg_add_title _m "⚠️ zcode2api 已停止 · 进程残留"
-              tg_add_kv _m "结论" "强制结束后仍有进程残留"
-              tg_add_path _m "端口" "8319"
-              tg_add_footer _m
-              send_tg "$_m" alert || true
-            else
-              printf '<code>%s</code> · %s\n' "zcode2api" "数据目录保持原状" >> /tmp/openclaw-stop-ok.list
-            fi
-          ) &
+          # 正常结果同步写独立文件；残留告警后台发送，避免占用收尾关键路径。
+          if [ "$Z2A_STILL_RUNNING" = "1" ]; then
+            _m=""
+            tg_add_title _m "⚠️ zcode2api 已停止 · 进程残留"
+            tg_add_kv _m "结论" "强制结束后仍有进程残留"
+            tg_add_path _m "端口" "8319"
+            tg_add_footer _m
+            (send_tg "$_m" alert || true) &
+          else
+            stop_summary_record_ok zcode2api "zcode2api" "数据目录保持原状"
+          fi
 
           ) & _stop_pids="$_stop_pids $!"
 
@@ -6069,21 +6059,18 @@ jobs:
           else
             echo "✅ qingyan-proxy 已停止"
           fi
-          # 2026-11-18 合并降噪：正常停止只记名单，由汇合点统一发一条普通档汇总；
-          # 进程残留仍单独 alert（需人处理）。
-          (
-            set +e
-            if [ "$GL_STILL_RUNNING" = "1" ]; then
-              _m=""
-              tg_add_title _m "⚠️ qingyan-proxy 已停止 · 进程残留"
-              tg_add_kv _m "结论" "强制结束后仍有进程残留"
-              tg_add_path _m "端口" "8320"
-              tg_add_footer _m
-              send_tg "$_m" alert || true
-            else
-              printf '<code>%s</code> · %s\n' "qingyan-proxy" "运行目录保持原状" >> /tmp/openclaw-stop-ok.list
-            fi
-          ) &
+          # 2026-11-18 合并降噪：正常结果同步写独立文件，由汇合点统一发普通档汇总；
+          # 进程残留仍单独 alert（需人处理），后台发送不占收尾关键路径。
+          if [ "$GL_STILL_RUNNING" = "1" ]; then
+            _m=""
+            tg_add_title _m "⚠️ qingyan-proxy 已停止 · 进程残留"
+            tg_add_kv _m "结论" "强制结束后仍有进程残留"
+            tg_add_path _m "端口" "8320"
+            tg_add_footer _m
+            (send_tg "$_m" alert || true) &
+          else
+            stop_summary_record_ok qingyan "qingyan-proxy" "运行目录保持原状"
+          fi
 
           ) & _stop_pids="$_stop_pids $!"
 
@@ -6094,14 +6081,17 @@ jobs:
 
           # 2026-11-18 合并降噪（主人拍板）：四套宿主服务的「正常停止」合并为一条普通档
           # 汇总（规范 · 档位判定：正常停止属常态运行信号）。有停成功的才发；全残留时
-          # 无正常停止可汇总，残留告警已各自发出。run 块是 set -euo，名单空即整段跳过。
-          if [ -s /tmp/openclaw-stop-ok.list ]; then
-            _stop_n="$(grep -c . /tmp/openclaw-stop-ok.list)"
+          # 无正常停止可汇总，残留告警已各自发出。
+          # 此处在 wait 所有分支之后按固定顺序收集独立结果文件，不会漏掉尚未完成的后台写入。
+          _stop_list="$STOP_OK_DIR/summary.list"
+          stop_summary_collect_into "$_stop_list"
+          if [ -s "$_stop_list" ]; then
+            _stop_n="$(grep -c . "$_stop_list")"
             _stop_msg=""
             tg_add_title _stop_msg "🛑 OpenClaw 服务已停止 · ${_stop_n}"
             tg_add_kv _stop_msg "结论" "本轮收尾已完成，上述服务已正常退出；下一轮接力会重新拉起"
             tg_add_section _stop_msg "📦 已停止 · ${_stop_n}"
-            tg_add_block _stop_msg "$(tree_lines "$(cat /tmp/openclaw-stop-ok.list)")"
+            tg_add_block _stop_msg "$(tree_lines "$(cat "$_stop_list")")"
             tg_add_footer _stop_msg
             send_tg "$_stop_msg" || echo "::warning::停止汇总通知发送失败（不影响任务）"
           fi

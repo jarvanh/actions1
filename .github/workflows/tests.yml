@@ -300,6 +300,8 @@ jobs:
         # 覆盖 2026-11-26 审查修掉的三个静默故障：escape_html 吞 -n/-e/-E、
         # 429 带空格 JSON 不重试、python3 缺失时分片静默丢弃；另含 400 不重发与收尾区降级。
         run: bash .github/scripts/telegram/tests/test_send_layer.sh
+      - name: 停服汇总并发竞态回归
+        run: bash .github/scripts/openclaw/tests/test_stop_summary.sh
       - name: 渲染预览（版式构件自检）
         # 转义/空行/条目粘连/子行对齐都在这里验；失败即版式构件被改坏
         run: bash skills/telegram-notify-audit/scripts/render_preview.sh
