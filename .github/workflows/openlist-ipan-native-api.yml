@@ -88,30 +88,15 @@ jobs:
           echo '=== 根目录 id ==='
           curl -s -m 30 -H "Authorization: $IPW" 'http://127.0.0.1:18082/api/list?path=/&pageSize=100' > /tmp/root.json
           python3 -c "import json;d=json.load(open('/tmp/root.json'));fs=d.get('files') or [];print('root entries',len(fs));[print(' ',f.get('name'),f.get('id')[:12]) for f in fs[:5]]"
-      - name: 建测试目录并取 id
-        run: |
-          set -uo pipefail
-          IPW=$(cat /tmp/ipan-pw)
-          ROOTID=$(python3 -c "import json;d=json.load(open('/tmp/root.json'));fs=d.get('files') or [];print(next((f['id'] for f in fs if f.get('name')=='_bench2'), ''))" 2>/dev/null)
-          if [ -z "$ROOTID" ]; then
-            echo '创建 _bench2 ...'
-            curl -s -m 30 -X POST "http://127.0.0.1:18082/api/mkdir?parentId=0&name=_bench2" -H "Authorization: $IPW" | head -c 200; echo
-            sleep 2
-            curl -s -m 30 -H "Authorization: $IPW" 'http://127.0.0.1:18082/api/list?path=/&pageSize=100' > /tmp/root.json
-            ROOTID=$(python3 -c "import json;d=json.load(open('/tmp/root.json'));fs=d.get('files') or [];print(next((f['id'] for f in fs if f.get('name')=='_bench2'), ''))" 2>/dev/null)
-          fi
-          echo "_bench2 id=$ROOTID"
-          [ -n "$ROOTID" ] || { echo NO_DIR_ID; exit 1; }
-          echo "$ROOTID" > /tmp/dirid
       - name: 通道 A 流式 + 通道 B 分片（并行，各 1 路）
         run: |
           set -uo pipefail
-          IPW=$(cat /tmp/ipan-pw); DIRID=$(cat /tmp/dirid)
+          IPW=$(cat /tmp/ipan-pw); DPATH=/_bench2
           OUT=/tmp/nat; mkdir -p $OUT; : > $OUT/summary.txt
           SCRIPT="$GITHUB_WORKSPACE/.github/scripts/openlist/ipan_native_upload.py"
           # A 与 B 各串行 1 路：先判定哪条原生通道本身可用，再谈并发。
-          ( s=$(date +%s); timeout $RUN_SECONDS python3 "$SCRIPT" stream http://127.0.0.1:18082 "$IPW" "$DIRID" /tmp/src/pick > $OUT/a.log 2>&1; rc=$?; e=$(date +%s); echo "A_stream rc=$rc dur=$((e-s))s" >> $OUT/summary.txt ) &
-          ( s=$(date +%s); timeout $RUN_SECONDS python3 "$SCRIPT" chunk http://127.0.0.1:18082 "$IPW" "$DIRID" /tmp/src/pick > $OUT/b.log 2>&1; rc=$?; e=$(date +%s); echo "B_chunk rc=$rc dur=$((e-s))s" >> $OUT/summary.txt ) &
+          ( s=$(date +%s); timeout $RUN_SECONDS python3 "$SCRIPT" stream http://127.0.0.1:18082 "$IPW" "$DPATH" /tmp/src/pick > $OUT/a.log 2>&1; rc=$?; e=$(date +%s); echo "A_stream rc=$rc dur=$((e-s))s" >> $OUT/summary.txt ) &
+          ( s=$(date +%s); timeout $RUN_SECONDS python3 "$SCRIPT" chunk http://127.0.0.1:18082 "$IPW" "$DPATH" /tmp/src/pick > $OUT/b.log 2>&1; rc=$?; e=$(date +%s); echo "B_chunk rc=$rc dur=$((e-s))s" >> $OUT/summary.txt ) &
           wait
           echo '===== 汇总 ====='; cat $OUT/summary.txt
           echo '===== A 结果行 ====='; grep -E '^RESULT|^FAIL' $OUT/a.log 2>/dev/null | tail -8
