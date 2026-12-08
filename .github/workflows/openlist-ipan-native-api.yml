@@ -69,11 +69,21 @@ jobs:
           IPW=$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 18)
           echo "$IPW" > /tmp/ipan-pw
           curl -s -m 20 -X POST http://127.0.0.1:18082/api/setup -H 'Content-Type: application/json' -d "{\"password\":\"$IPW\",\"signParam\":\"\"}" | head -c 100; echo
+          # 在**已停止**容器上 docker exec 会失败（container is not running）；
+          # 运行中直接 cp 又只能拿到不带 WAL 的空壳库（no such table）。
+          # 改为：停容器 -> 从宿主机卷路径取完整库 -> 改 -> 写回 -> 起容器。
           docker stop ipan-n >/dev/null 2>&1; sleep 3
-          docker cp /tmp/tok175.json ipan-n:/tmp/tok175.json
-          docker exec ipan-n python3 -c "import json,sqlite3;t=json.load(open('/tmp/tok175.json'));c=sqlite3.connect('/app/data/ipan.db');c.execute('INSERT OR REPLACE INTO wopan_tokens (id,access_token,refresh_token,updated_at) VALUES (1,?,?,0)',(t['access'],t.get('refresh') or ''));c.commit();print('injected',c.execute('select count(*) from wopan_tokens').fetchone()[0])" 2>&1 | tail -2
-          docker exec ipan-n sh -c 'rm -f /app/data/ipan.db-wal /app/data/ipan.db-shm' 2>/dev/null || true
-          docker start ipan-n >/dev/null; sleep 20
+          VOL=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Source}}{{end}}{{end}}' ipan-n)
+          echo "data volume: $VOL"
+          sudo cp "$VOL/ipan.db" /tmp/ipan.db
+          sudo chown $(id -u):$(id -g) /tmp/ipan.db
+          python3 -c "import json,sqlite3;t=json.load(open('/tmp/tok175.json'));c=sqlite3.connect('/tmp/ipan.db');c.execute('INSERT OR REPLACE INTO wopan_tokens (id,access_token,refresh_token,updated_at) VALUES (1,?,?,0)',(t['access'],t.get('refresh') or ''));c.commit();print('injected',c.execute('select count(*) from wopan_tokens').fetchone()[0])"
+          OWN=$(sudo stat -c '%u:%g' "$VOL/ipan.db")   # cp 回卷会变 root，必须还原属主否则 IPan 写不了库
+          sudo cp /tmp/ipan.db "$VOL/ipan.db"
+          sudo chown "$OWN" "$VOL/ipan.db"
+          sudo rm -f "$VOL/ipan.db-wal" "$VOL/ipan.db-shm" 2>/dev/null || true
+          docker start ipan-n >/dev/null
+          sleep 20
           docker ps --filter name=ipan-n --filter status=running -q | grep -q . || { echo DIED; docker logs ipan-n 2>&1|tail -30; exit 1; }
           echo '=== 根目录 id ==='
           curl -s -m 30 -H "Authorization: $IPW" 'http://127.0.0.1:18082/api/list?path=/&pageSize=100' > /tmp/root.json

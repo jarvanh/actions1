@@ -72,13 +72,21 @@ jobs:
           curl -s -m 20 -X POST http://127.0.0.1:18082/api/setup -H 'Content-Type: application/json' -d "{\"password\":\"$IPW\",\"signParam\":\"\"}" | head -c 150; echo
           # 干净停止: SQLite 正常关闭时会把 -wal 合并进主库，之后 cp 出来才是完整库
           echo '干净停止容器（合并 WAL）...'
-          docker stop ipan-solo >/dev/null 2>&1
-          sleep 3
-          docker cp ipan-solo:/app/data/ipan.db /tmp/ipan.db
-          ls -l /tmp/ipan.db
-          python3 -c "import json,sqlite3;t=json.load(open('/tmp/tok175.json'));c=sqlite3.connect('/tmp/ipan.db');c.execute('INSERT OR REPLACE INTO wopan_tokens (id,access_token,refresh_token,updated_at) VALUES (1,?,?,0)',(t['access'],t.get('refresh') or ''));c.commit();print('injected rows:',c.execute('select count(*) from wopan_tokens').fetchone()[0])"
-          docker cp /tmp/ipan.db ipan-solo:/app/data/ipan.db
+          # 在**已停止**容器上 docker exec 会失败（container is not running）；
+          # 运行中直接 cp 又只能拿到不带 WAL 的空壳库（no such table）。
+          # 改为：停容器 -> 从宿主机卷路径取完整库 -> 改 -> 写回 -> 起容器。
+          docker stop ipan-solo >/dev/null 2>&1; sleep 3
+          VOL=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Source}}{{end}}{{end}}' ipan-solo)
+          echo "data volume: $VOL"
+          sudo cp "$VOL/ipan.db" /tmp/ipan.db
+          sudo chown $(id -u):$(id -g) /tmp/ipan.db
+          python3 -c "import json,sqlite3;t=json.load(open('/tmp/tok175.json'));c=sqlite3.connect('/tmp/ipan.db');c.execute('INSERT OR REPLACE INTO wopan_tokens (id,access_token,refresh_token,updated_at) VALUES (1,?,?,0)',(t['access'],t.get('refresh') or ''));c.commit();print('injected',c.execute('select count(*) from wopan_tokens').fetchone()[0])"
+          OWN=$(sudo stat -c '%u:%g' "$VOL/ipan.db")   # cp 回卷会变 root，必须还原属主否则 IPan 写不了库
+          sudo cp /tmp/ipan.db "$VOL/ipan.db"
+          sudo chown "$OWN" "$VOL/ipan.db"
+          sudo rm -f "$VOL/ipan.db-wal" "$VOL/ipan.db-shm" 2>/dev/null || true
           docker start ipan-solo >/dev/null
+          sleep 20
           sleep 20
           if ! docker ps --filter name=ipan-solo --filter status=running -q | grep -q .; then
             echo 'IPAN_DIED_AFTER_INJECT'; docker logs ipan-solo 2>&1 | tail -30; exit 1
