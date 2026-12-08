@@ -91,7 +91,7 @@ jobs:
       - name: 通道 A 流式 + 通道 B 分片（并行，各 1 路）
         run: |
           set -uo pipefail
-          IPW=$(cat /tmp/ipan-pw); DPATH=/_bench2
+          IPW=$(cat /tmp/ipan-pw); DPATH="/_bench_$(date +%m%d%H%M)"
           OUT=/tmp/nat; mkdir -p $OUT; : > $OUT/summary.txt
           SCRIPT="$GITHUB_WORKSPACE/.github/scripts/openlist/ipan_native_upload.py"
           # A 与 B 各串行 1 路：先判定哪条原生通道本身可用，再谈并发。
