@@ -26,24 +26,41 @@ def req(url, method='GET', data=None, headers=None, timeout=600):
 def auth_headers(pw):
     return {'Authorization': pw}
 
-def list_dir(base, pw, path):
-    q = urllib.parse.urlencode({'path': path, 'pageSize': 200})
-    st, body = req(f'{base}/api/list?{q}', headers=auth_headers(pw), timeout=120)
-    if st != 200:
-        raise SystemExit(f'list failed {st}: {body[:200]}')
-    return json.loads(body).get('files') or []
+def list_dir(base, pw, parent_id='0', page_size=500):
+    # IPan 的 /api/list 只认 parentId，不解析 path；传 path 会被忽略并回落到根目录。
+    files, page = [], 0
+    while True:
+        q = urllib.parse.urlencode({'parentId': parent_id, 'page': page, 'pageSize': page_size})
+        st, body = req(f'{base}/api/list?{q}', headers=auth_headers(pw), timeout=120)
+        if st != 200:
+            raise SystemExit(f'list failed {st}: {body[:200]}')
+        d = json.loads(body)
+        batch = d.get('files') or []
+        files.extend(batch)
+        if not d.get('hasMore') or not batch:
+            break
+        page += 1
+    return files
 
-def ensure_dir(base, pw, name):
-    for f in list_dir(base, pw, '/'):
+def _find(files, name):
+    for f in files:
         if f.get('name') == name:
-            return f['id']
-    q = urllib.parse.urlencode({'parentId': '0', 'name': name})
-    st, body = req(f'{base}/api/mkdir?{q}', method='POST', headers=auth_headers(pw), timeout=120)
-    time.sleep(2)
-    for f in list_dir(base, pw, '/'):
-        if f.get('name') == name:
-            return f['id']
-    raise SystemExit(f'mkdir failed {st}: {body[:200]}')
+            return f.get('id')
+    return None
+
+def resolve_dir(base, pw, path):
+    cur = '0'
+    for part in [x for x in path.split('/') if x]:
+        did = _find(list_dir(base, pw, cur), part)
+        if not did:
+            q = urllib.parse.urlencode({'parentId': cur, 'name': part})
+            st, body = req(f'{base}/api/mkdir?{q}', method='POST', headers=auth_headers(pw), timeout=120)
+            time.sleep(3)
+            did = _find(list_dir(base, pw, cur), part)
+            if not did:
+                raise SystemExit(f'mkdir {part} failed {st}: {body[:160]}')
+        cur = did
+    return cur
 
 def stream_one(base, pw, dirid, path, name):
     size = os.path.getsize(path)
