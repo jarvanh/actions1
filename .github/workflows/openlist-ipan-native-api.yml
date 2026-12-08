@@ -30,6 +30,7 @@ jobs:
     timeout-minutes: 180
     env:
       MAX_FILES: ${{ inputs.max_files }}
+      IPAN_CHANNEL: wohome
       RUN_SECONDS: ${{ inputs.run_seconds }}
     steps:
       - name: Checkout repository
