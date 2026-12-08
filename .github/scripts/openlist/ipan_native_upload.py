@@ -101,6 +101,11 @@ def chunk_one(base, pw, dirid, path, name):
             if not blob:
                 break
             f2 = dict(fields)
+            # IPan 默认 channel=wocloud；OpenList 的 wopan SDK 走 wohome 且在本账号可用。
+            # 用环境变量暴露这个差异，判定 130004 是否与 channel 有关。
+            ch = os.environ.get('IPAN_CHANNEL')
+            if ch:
+                f2['channel'] = ch
             f2['partSize'] = str(len(blob))
             f2['partIndex'] = str(idx)
             data, ct = multipart(f2, 'file', name, blob)
