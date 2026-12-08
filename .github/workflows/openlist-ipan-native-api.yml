@@ -1,0 +1,117 @@
+# IPan 原生上传 API 重测（绕开 WebDAV 适配层）
+#
+# 背景: IPan 的 WebDAV PUT 走的是 DAV 适配层（临时条目 + 回滚），上一轮 26/56、
+#       主要错误 `object not found`。IPan 自己还有两条**原生**上传路径，不经过 DAV:
+#         A) 流式: PUT /api/upload?directoryId=&name=   （服务端直传 UploadStream）
+#         B) 分片: POST /api/upload/init + /api/upload/part（浏览器 8MB 分片）
+# 本 workflow 用同一份源集分别测 A、B，和 WebDAV 的 26/56 对比。
+#
+# 容器保活沿用已验证顺序: 起容器 → setup → 干净 stop 合并 WAL → 改主库 → start。
+name: openlist-ipan-native-api
+on:
+  workflow_dispatch:
+    inputs:
+      max_files:
+        description: "参与测试的文件数上限（默认 20，控制时长）"
+        required: false
+        type: string
+        default: "20"
+      run_seconds:
+        description: "每条通道硬超时（秒）"
+        required: false
+        type: string
+        default: "2400"
+concurrency: openlist-ipan-native-api
+permissions:
+  contents: read
+jobs:
+  ipan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      MAX_FILES: ${{ inputs.max_files }}
+      RUN_SECONDS: ${{ inputs.run_seconds }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: rclone-install
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" install
+      - name: rclone-config
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE }}
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" config
+      - name: 拉取源集（取最小的 N 个文件，控制时长）
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/src
+          rclone copy "onedrive:5/1024j-视频-pornhub-channel/aeon-marks" /tmp/src/all --transfers 6 --checkers 8 --stats 30s --stats-one-line
+          mkdir -p /tmp/src/pick
+          # 按本地实际大小挑最小的 N 个：文件名含空格，不能用 rclone lsl 的空格切分
+          find /tmp/src/all -type f -printf '%s\t%p\n' | sort -n | head -n "$MAX_FILES" | cut -f2- | while IFS= read -r f; do
+            cp "$f" "/tmp/src/pick/$(basename "$f")" 2>/dev/null || true
+          done
+          echo "测试集: $(find /tmp/src/pick -type f | wc -l) 文件, $(du -sh /tmp/src/pick | cut -f1)"
+      - name: 取 wopan175 令牌
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/oldb
+          rclone copy dropbox:self-hosted/openlist/data /tmp/oldb --include 'data.db'
+          python3 -c "import json,sqlite3;c=sqlite3.connect('/tmp/oldb/data.db');c.row_factory=sqlite3.Row;r=c.execute(\"select addition from x_storages where mount_path='/wopan175'\").fetchone();a=json.loads(r['addition']);open('/tmp/tok175.json','w').write(json.dumps({'access':a['access_token'],'refresh':a.get('refresh_token') or ''}));print('token len',len(a['access_token']))"
+      - name: 起 IPan 并注入令牌
+        run: |
+          set -uo pipefail
+          docker rm -f ipan-n >/dev/null 2>&1 || true
+          docker volume rm ipan-n-data >/dev/null 2>&1 || true
+          docker run -d --name ipan-n --restart=unless-stopped -p 18082:8080 -e TZ=Asia/Shanghai -v ipan-n-data:/app/data ghcr.io/flik6/ipan:latest >/dev/null
+          READY=0
+          for i in $(seq 1 40); do curl -fsS -m 3 http://127.0.0.1:18082/api/setup/status >/dev/null 2>&1 && { READY=1; break; }; sleep 3; done
+          [ "$READY" = 1 ] || { echo NEVER_READY; docker logs ipan-n 2>&1|tail -30; exit 1; }
+          IPW=$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 18)
+          echo "$IPW" > /tmp/ipan-pw
+          curl -s -m 20 -X POST http://127.0.0.1:18082/api/setup -H 'Content-Type: application/json' -d "{\"password\":\"$IPW\",\"signParam\":\"\"}" | head -c 100; echo
+          docker stop ipan-n >/dev/null 2>&1; sleep 3
+          docker cp /tmp/tok175.json ipan-n:/tmp/tok175.json
+          docker exec ipan-n python3 -c "import json,sqlite3;t=json.load(open('/tmp/tok175.json'));c=sqlite3.connect('/app/data/ipan.db');c.execute('INSERT OR REPLACE INTO wopan_tokens (id,access_token,refresh_token,updated_at) VALUES (1,?,?,0)',(t['access'],t.get('refresh') or ''));c.commit();print('injected',c.execute('select count(*) from wopan_tokens').fetchone()[0])" 2>&1 | tail -2
+          docker exec ipan-n sh -c 'rm -f /app/data/ipan.db-wal /app/data/ipan.db-shm' 2>/dev/null || true
+          docker start ipan-n >/dev/null; sleep 20
+          docker ps --filter name=ipan-n --filter status=running -q | grep -q . || { echo DIED; docker logs ipan-n 2>&1|tail -30; exit 1; }
+          echo '=== 根目录 id ==='
+          curl -s -m 30 -H "Authorization: $IPW" 'http://127.0.0.1:18082/api/list?path=/&pageSize=100' > /tmp/root.json
+          python3 -c "import json;d=json.load(open('/tmp/root.json'));fs=d.get('files') or [];print('root entries',len(fs));[print(' ',f.get('name'),f.get('id')[:12]) for f in fs[:5]]"
+      - name: 建测试目录并取 id
+        run: |
+          set -uo pipefail
+          IPW=$(cat /tmp/ipan-pw)
+          ROOTID=$(python3 -c "import json;d=json.load(open('/tmp/root.json'));fs=d.get('files') or [];print(next((f['id'] for f in fs if f.get('name')=='_bench2'), ''))" 2>/dev/null)
+          if [ -z "$ROOTID" ]; then
+            echo '创建 _bench2 ...'
+            curl -s -m 30 -X POST "http://127.0.0.1:18082/api/mkdir?parentId=0&name=_bench2" -H "Authorization: $IPW" | head -c 200; echo
+            sleep 2
+            curl -s -m 30 -H "Authorization: $IPW" 'http://127.0.0.1:18082/api/list?path=/&pageSize=100' > /tmp/root.json
+            ROOTID=$(python3 -c "import json;d=json.load(open('/tmp/root.json'));fs=d.get('files') or [];print(next((f['id'] for f in fs if f.get('name')=='_bench2'), ''))" 2>/dev/null)
+          fi
+          echo "_bench2 id=$ROOTID"
+          [ -n "$ROOTID" ] || { echo NO_DIR_ID; exit 1; }
+          echo "$ROOTID" > /tmp/dirid
+      - name: 通道 A 流式 + 通道 B 分片（并行，各 1 路）
+        run: |
+          set -uo pipefail
+          IPW=$(cat /tmp/ipan-pw); DIRID=$(cat /tmp/dirid)
+          OUT=/tmp/nat; mkdir -p $OUT; : > $OUT/summary.txt
+          SCRIPT="$GITHUB_WORKSPACE/.github/scripts/openlist/ipan_native_upload.py"
+          # A 与 B 各串行 1 路：先判定哪条原生通道本身可用，再谈并发。
+          ( s=$(date +%s); timeout $RUN_SECONDS python3 "$SCRIPT" stream http://127.0.0.1:18082 "$IPW" "$DIRID" /tmp/src/pick > $OUT/a.log 2>&1; rc=$?; e=$(date +%s); echo "A_stream rc=$rc dur=$((e-s))s" >> $OUT/summary.txt ) &
+          ( s=$(date +%s); timeout $RUN_SECONDS python3 "$SCRIPT" chunk http://127.0.0.1:18082 "$IPW" "$DIRID" /tmp/src/pick > $OUT/b.log 2>&1; rc=$?; e=$(date +%s); echo "B_chunk rc=$rc dur=$((e-s))s" >> $OUT/summary.txt ) &
+          wait
+          echo '===== 汇总 ====='; cat $OUT/summary.txt
+          echo '===== A 结果行 ====='; grep -E '^RESULT|^FAIL' $OUT/a.log 2>/dev/null | tail -8
+          echo '===== B 结果行 ====='; grep -E '^RESULT|^FAIL' $OUT/b.log 2>/dev/null | tail -8
+          echo "测试集文件数: $(find /tmp/src/pick -type f | wc -l)"
+      - name: 落盘核对
+        if: always()
+        run: |
+          IPW=$(cat /tmp/ipan-pw 2>/dev/null || echo '')
+          echo '=== _bench2 目录内容 ==='
+          curl -s -m 40 -H "Authorization: $IPW" 'http://127.0.0.1:18082/api/list?path=/_bench2&pageSize=200' 2>/dev/null | python3 -c "import json,sys;d=json.load(sys.stdin);fs=d.get('files') or [];print('count',len(fs));print('bytes',sum(int(f.get('size') or 0) for f in fs))" 2>/dev/null || echo n/a
+          cat /tmp/nat/summary.txt 2>/dev/null
+          docker rm -f ipan-n 2>/dev/null || true
