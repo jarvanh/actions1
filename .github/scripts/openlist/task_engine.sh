@@ -342,6 +342,17 @@ _run_registry_pairs_parallel() {
       _e="${SYNC_TASK_REGISTRY[$idx]}"
       IFS='|' read -r _ _ _dst _ _ <<< "$_e"
       _be=$(_task_backend_root_of "$_dst")
+      # 后端过滤（2026-12-09）: 只跳过，不改注册表；与熔断跳过同形记 skipped
+      if ! _sync_backend_filtered "$_dst"; then
+        _started[$idx]=1
+        _done_n=$((_done_n + 1))
+        {
+          printf 'status=skipped\n'
+          printf 'transferred=0\n'
+          printf 'backend=%s\n' "$_be"
+        } > "${_pp_dir}/${idx}.done" 2>/dev/null || true
+        continue
+      fi
       # 配额标记按远端身份查（gd:* 共用 gd；openlist:* 保留 upstream 名），
       #   不能用 _be（它是同后端并发互斥键，gd:0/gd:1 必须可并行，粒度不同）。
       _quota_be=""
@@ -1224,18 +1235,11 @@ _sync_backend_filtered() {
 run_all_tasks() {
   local n=${#SYNC_TASK_REGISTRY[@]}
   [ "$n" -eq 0 ] && return 0
-  # 后端过滤（容量故障隔离）: 只保留指定后端的同步对
+  # 后端过滤（2026-12-09 改）: 只在**遍历时跳过**不匹配的对，
+  # 绝不重写 SYNC_TASK_REGISTRY —— 重写等于把 16 对裁成子集，
+  # 那就是改动目标清单本身（首要目标要求 4 个后端全在册）。
   if [ -n "${OPENLIST_BACKEND_FILTER:-}" ]; then
-    local -a _filtered=()
-    local _fe _fd
-    for _fe in "${SYNC_TASK_REGISTRY[@]}"; do
-      IFS="|" read -r _ _ _fd _ _ <<< "$_fe"
-      _sync_backend_filtered "$_fd" && _filtered+=("$_fe")
-    done
-    [ "${#_filtered[@]}" -eq 0 ] && { echo "⛔ OPENLIST_BACKEND_FILTER 未匹配任何同步对"; return 1; }
-    echo "🎯 后端过滤生效: ${#_filtered[@]}/${n} 对"
-    SYNC_TASK_REGISTRY=("${_filtered[@]}")
-    n=${#SYNC_TASK_REGISTRY[@]}
+    echo "🎯 后端过滤已启用（只跳过，不改注册表）: ${OPENLIST_BACKEND_FILTER}"
   fi
 
   local rotation_enabled=1
@@ -1302,6 +1306,14 @@ run_all_tasks() {
   for ((i = 0; i < n; i++)); do
     idx=$(( (start + i) % n ))
     _e="${SYNC_TASK_REGISTRY[$idx]}"
+    # 后端过滤（2026-12-09）: 只跳过本对，注册表保持 16 对不变
+    if [ -n "${OPENLIST_BACKEND_FILTER:-}" ]; then
+      _fb_dst="${_e#*|}"; _fb_dst="${_fb_dst#*|}"; _fb_dst="${_fb_dst%%|*}"
+      if ! _sync_backend_filtered "$_fb_dst"; then
+        echo "⏭ 后端过滤: 第 $((idx + 1))/${n} 个同步对目标 ${_fb_dst%%/*} 不在过滤名单内，本轮跳过（注册表未改动）"
+        continue
+      fi
+    fi
     # P2 优雅到站: 剩余预算不足一个最小工作片时不再开新同步对。
     # 游标停在上一个已完成同步对（本轮已推进），剩余任务由下轮接力
     if [ "$real_pass" -eq 1 ] && sync_budget_stop; then

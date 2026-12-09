@@ -245,6 +245,11 @@ jobs:
     # schedule / workflow_dispatch 等其余触发方式不受影响
     if: github.event_name != 'watch' || github.actor == 'jarvanh'
     env:
+      # 红线（2026-12-09）: 切分路径在分片上传成功后会 rclone deletefile 删除**源端原件**
+      # （file_split.sh _delete_original_file，默认 0 = 允许删）。这里把「保留源件」
+      # 固化为生产默认：即使有人把 split_on_sync_failure 打开，源端也不会被写。
+      # 只有显式覆盖成 0 才恢复删除语义，且必须走代码评审。
+      OPENLIST_SPLIT_KEEP_SOURCE: "1"
       OPENLIST_SPLIT_ON_SYNC_FAILURE: ${{ inputs.split_on_sync_failure || 'false' }}
       FORCE_SYNC: ${{ inputs.force_sync || 'false' }}
       # 单任务粒度强制同步（任务键，逗号分隔；留空=不按任务强制）

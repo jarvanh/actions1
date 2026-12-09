@@ -16,6 +16,8 @@ __pycache__/
 
 # 二进制安装包不入库（cloudflared .deb 等，统一走下载+SHA256 校验）
 *.deb
+/_sync_*.log
+/_sync_*.log.last
 tests/_sync_*.log
 tests/_sync_*.log.last
 .github/scripts/openlist/tests/_sync_*.log

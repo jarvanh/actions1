@@ -224,7 +224,11 @@ _delete_original_file() {
   #   rclone deletefile 删掉**源端原件**（见本函数原实现）。对「绝对不能修改
   #   源端」的场景（红线），切分本身是有用的（绕开后端单文件上限/大文件 500），
   #   但删源端不可接受。开启后: 分片照常上传，源端原件保留，返回 2（调用方据此
-  #   走「保留」分支，不算失败）。默认 0/未设 = 历史行为（删源件）。
+  #   走「保留」分支，不算失败）。
+  # ⚠️ 默认值 0（删源件）只在**本地/单测**语境成立：生产 openlist.yml 已把
+  #   OPENLIST_SPLIT_KEEP_SOURCE 硬编码为 "1"（2026-12-09 收口，红线要求）。
+  #   也就是说生产环境走不到下面的 rclone deletefile —— 除非有人同时把
+  #   workflow 里那一行改成 0，那属于红线变更，必须走代码评审。
   case "${OPENLIST_SPLIT_KEEP_SOURCE:-0}" in
     1|true|TRUE|yes|YES|on|ON)
       log_fix "$log_file" "保留源端原件（OPENLIST_SPLIT_KEEP_SOURCE=${OPENLIST_SPLIT_KEEP_SOURCE}），跳过删除 ${log_label}: $remote_full"
