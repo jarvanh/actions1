@@ -162,13 +162,18 @@ PY
     _bd=$(rclone cat "onedrive:/logs/sync_state/backend_dead.json" 2>/dev/null || true)
     _bw=$(rclone cat "onedrive:/logs/sync_state/backend_dead_weak.json" 2>/dev/null || true)
     if [ -n "$_bd" ] && [ "$_bd" != "{}" ]; then
-      printf '%s' "$_bd" | python3 -c 'import json,sys,time
+      # TTL 口径必须与 task_engine 一致（dead_at + OPENLIST_BACKEND_DEAD_TTL >= now
+      # 才真的跳过该后端）。否则会出现「熔断中 剩余 0 分钟」这种误导 —— 记录在文件里
+      # 但本轮根本不生效，读的人会以为该后端被跳过了。
+      printf '%s' "$_bd" | TTL="${OPENLIST_BACKEND_DEAD_TTL:-1800}" python3 -c 'import json,sys,time,os
 try: d=json.load(sys.stdin)
 except Exception: d={}
-now=int(time.time())
+now=int(time.time()); ttl=int(os.environ.get("TTL") or 1800)
 for k,v in d.items():
     da=int(v.get("dead_at",0) or 0)
-    print(f"  {k}: 熔断中 剩余 {max(0,(da+1800-now))//60} 分钟")' 2>/dev/null || echo "  (熔断文件解析失败)"
+    left=da+ttl-now
+    if left>0: print(f"  {k}: 熔断中 剩余 {left//60} 分钟")
+    else: print(f"  {k}: 记录已过期（TTL 已过，本轮不跳过；下轮成功后自动清理）")' 2>/dev/null || echo "  (熔断文件解析失败)"
     else
       echo "  无后端处于熔断"
     fi
