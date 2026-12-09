@@ -81,6 +81,33 @@ $ for t in .github/scripts/openlist/tests/test_*.sh; do bash "$t"; done
 此前的问题是我**口头汇报**时改用 marker mtime 代替它 —— 这是汇报口径的错，
 不是实现的错。现在 5 项报告把预览缺口显式列出，marker 只作为 ① 的辅助信息。
 
+## 7. 主指标为何长期没有数据（2026-12-09 发现）
+
+`trend.jsonl` 最近 5 轮 `remaining_bytes` **全为 null**：
+
+```
+47997280021  schedule   transferred=64.9GB  remaining=null
+48050295336  dispatch   transferred=0.2GB   remaining=null
+48116392603  schedule   transferred=87.8GB  remaining=null
+48175768264  dispatch   transferred=8.4GB   remaining=null  pairs_synced=1/16
+```
+
+根因不是采集逻辑，而是**数据源被默认关掉了**：`skip_preview` 默认 `true`
+（2026-09-14 为省 ~11% 预算而设），预览不跑 ⇒ `PREVIEW_PENDING_MAP` 为空 ⇒
+`trend_capture_remaining` 按设计写 `unknown` ⇒ 主指标恒为 null。
+
+连带后果：
+
+| 用户定义 | 实际状态 |
+|---|---|
+| 主指标 = 预览「合计未同步字节」逐轮单调下降 | **无数据**（5 轮 null） |
+| 完成判据② = 预览实测缺失字节 = 0 | **无法判定** |
+| 完成判据① = marker `last_success` 非空且无 `last_refusal` | 可判定，但 `pairs_synced` 长期 0/16 |
+
+收口：`skip_preview` 默认改回 `false`，并改写原注释（原注释写「用户决定跳过」，
+与现在的目标矛盾，必须当场改写而不是留着）。代价 ~36 分钟/轮，换来
+**进度可量化 + 完成可判定**。
+
 ## 回归
 
 ```
