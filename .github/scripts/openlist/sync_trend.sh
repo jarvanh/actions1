@@ -263,6 +263,8 @@ PYEOF
       tg_add_note msg "剩余未传未知（近期 run 未启用预览，无法估算清零时间）；文件口径见上方「缺失 / 修复成功」"
     fi
   fi
+  # 每轮必报 5 项（2026-12-09）: 数据由 round_report_collect 落盘
+  round_report_add_to_msg msg
   tg_add_footer msg
   send_telegram_message "$msg"
 }

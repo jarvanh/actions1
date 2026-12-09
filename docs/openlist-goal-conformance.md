@@ -52,9 +52,40 @@ $ for t in .github/scripts/openlist/tests/test_*.sh; do bash "$t"; done
 全部 PASS（含 test_backend_filter.sh 7/7、test_split_keep_source.sh 7/7）
 ```
 
-## 仍未收口
+## 5. 每轮必报 5 项（2026-12-09 补）
 
-| 项 | 说明 |
-|---|---|
-| 主指标 | 仍用 marker mtime；应改为预览 workflow 的「合计未同步字节」逐轮单调下降 |
-| 每轮 5 项报告 | ①marker 写入 ②缺口对比 ③熔断 TTL ④错误类型分布 ⑤目标端增量 —— 尚未结构化产出 |
+新增 `.github/scripts/openlist/sync_round_report.sh`，两段式：
+
+| 函数 | 调用位置 | 作用 |
+|---|---|---|
+| `round_report_capture` | 同步 step，`trend_capture_remaining` 之后 | `PREVIEW_PENDING_MAP` / `PREVIEW_DEST_TOTAL_MAP` 只在该 shell 可见，必须此刻按后端根落盘 |
+| `round_report_classify_errors` | 收尾 step，趋势通知之前 | 归类 `_sync_*.log` 的错误类型 |
+| `round_report_collect` | 收尾 step | 读落盘 + marker + 熔断文件，输出 5 段 |
+| `round_report_add_to_msg` | `sync_trend.sh` | 压成「📋 必报 5 项」分节（`tg_add_section` / `tg_add_entry`） |
+
+5 项与数据源的对应：
+
+| # | 报告项 | 数据源 |
+|---|---|---|
+| ① | 各后端 marker 写入（数量 / 带 `last_success` / 带 `last_refusal` / 最新 mtime） | `onedrive:/logs/sync_state`（只读 copy） |
+| ② | 缺口（预览实测） | `PREVIEW_PENDING_MAP` → `ROUND_GAP_FILE` |
+| ③ | 熔断后端 + 剩余 TTL + 弱证据 streak | `backend_dead.json` / `backend_dead_weak.json`（只读 cat） |
+| ④ | 错误类型分布（500 unchunked / 409 / 403 / 1001 / 5xx / 其他） | 当轮 `_sync_*.log` |
+| ⑤ | 目标端现有量 | `PREVIEW_DEST_TOTAL_MAP` → `ROUND_GAP_FILE` |
+
+## 6. 主指标口径澄清
+
+代码里主指标**本来就是预览口径**：`trend_capture_remaining` 从 `PREVIEW_PENDING_MAP`
+汇总写入 `TREND_REMAINING_FILE`，趋势通知报「剩余未传」。
+
+此前的问题是我**口头汇报**时改用 marker mtime 代替它 —— 这是汇报口径的错，
+不是实现的错。现在 5 项报告把预览缺口显式列出，marker 只作为 ① 的辅助信息。
+
+## 回归
+
+```
+$ for t in .github/scripts/openlist/tests/test_*.sh; do bash "$t"; done
+全部 PASS（新增 test_round_report.sh 5/5）
+$ bash skills/telegram-notify-audit/scripts/render_preview.sh
+自动校验 16 项全部通过
+```

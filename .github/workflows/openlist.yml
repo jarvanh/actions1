@@ -938,6 +938,8 @@ jobs:
           # P0 趋势: 预览完成后把全量"未传量"落文件（收尾趋势通知的剩余口径；
           # skip_preview=true 时无预览数据，本轮剩余记为未知）
           trend_capture_remaining
+          # 每轮必报 5 项: 预览 map 只在本 shell 可见，必须此刻落盘
+          round_report_capture
           # 注册完成后立即刷新，让"总任务"在同步开始前就是全量
           progress_reload
 
@@ -1184,6 +1186,9 @@ jobs:
           # 发送 "📈 同步趋势" 通知（近 5 轮速率 + 剩余 + 预计清零时间）。
           # 放在 always() 收尾里: 被 6h 上限取消的 run 也计入趋势，不丢样本
           # 同样加界: 趋势要读远端 trend.jsonl + 发 Telegram，任一卡住都会拖死收尾
+          # 每轮必报 5 项: 先归类当轮错误，再汇总五段（只读，不写源端）
+          round_report_classify_errors _sync_*.log 2>/dev/null || true
+          round_report_collect 2>/dev/null || true
           _run_bounded 600 "趋势记录与通知" trend_record_and_notify "${{ github.run_id }}" "${{ github.event_name }}" \
             || echo "⚠️ 趋势记录/通知超时或失败（不阻断收尾）"
 
