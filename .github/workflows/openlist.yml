@@ -44,18 +44,19 @@ on:
         type: boolean
         default: false
       skip_preview:
-        # 默认 false（2026-12-09 改回）: 2026-09-14 曾默认 true 以省 ~11% 预算，
-        # 当时理由是「预览只产出通知信息，对同步没贡献」。但 2026-12-09 用户把
-        # **预览的「合计未同步字节」定为主进度指标**，并把「预览实测缺失字节=0」
-        # 列为完成判据② —— 预览一关，这两件事同时失效：
-        #   · trend.jsonl 的 remaining_bytes 连续多轮为 null（实测 12-08 起 5 轮皆 null）
-        #   · 完成判据②永远无法判定，只剩 marker 口径（pairs_synced 长期 0/16）
-        # 因此改回默认跑预览：36min/轮 ≈ 11% 预算，换「进度可量化 + 完成可判定」。
-        # 只有在纯冲量、明确不需要判定完成时才手动传 skip_preview=true。
-        description: "同步模式: 跳过任务预览（默认 false。预览实测 ~36min/轮 ≈ 11% 预算，但主指标与完成判据②依赖它；跳过则 remaining 记为未知）"
+        # 默认 true（2026-12-09 定稿）: 预览是**串行**跑在本 step 里的
+        # （TASK_PREVIEW_ONLY=1 run_all_tasks 在 run_all_tasks 之前），16 对实测
+        # ~36min/轮 ≈ 6h 预算的 11% —— 它确实阻塞同步。
+        # 但这不代表要放弃主指标: 预览已由**独立 workflow** `openlist-preview.yml`
+        # 承担（独立 concurrency 组、只读列举、checkers=2，不与主轮抢带宽），
+        # 结果落 dropbox 的 preview_remaining.json，本 workflow 的
+        # trend_capture_remaining 在无本地预览数据时回退读它。
+        # 所以: 主同步不花一分钱预算，主指标照样有数。
+        # 需要当场看逐对明细时才手动传 skip_preview=false。
+        description: "同步模式: 跳过任务预览（默认 true —— 预览 ~36min/轮会阻塞同步；主指标改由独立 openlist-preview 定期产出）"
         required: false
         type: boolean
-        default: false
+        default: true
         # 默认 6 → **2**、subdir 2 → **1**、pair 2 → **4**（2026-12-05，证据驱动）:
         #   · 探针 run 47370867811: 同一 3 GiB 文件走 WebDAV 整包 PUT **成功**
         #     （742s / 826s，后端落盘字节 3221225472 精确一致）⇒ 单文件大小不是墙。
@@ -856,7 +857,7 @@ jobs:
           # 取值必须走 github.event.inputs（字符串上下文）: 用 inputs.skip_preview 时
           # boolean false 会被 `||` 当成假值 → 永远落到兜底值，手动传 false 也会被跳过
           # （与 session_hold 同一个坑，见其注释）。schedule 触发时为 null → 取兜底。
-          SKIP_PREVIEW: ${{ github.event.inputs.skip_preview || 'false' }}
+          SKIP_PREVIEW: ${{ github.event.inputs.skip_preview || 'true' }}
           # 预算（分钟）: 调短即可"快速取日志/结论"（完整一轮 5.5h → 如 60min），
           # 生产跑量仍用默认 320。见下方 clamp 与 _budget_scaled 的说明。
           SYNC_BUDGET_MIN: ${{ github.event.inputs.sync_budget_min || '320' }}

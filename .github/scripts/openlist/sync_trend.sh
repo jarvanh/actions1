@@ -68,7 +68,23 @@ trend_capture_remaining() {
     done
   fi
   if [ "$_n" -eq 0 ]; then
-    echo "⚠️ 无预览数据（skip_preview 仅注册模式或预览未产出），本轮剩余量记为未知"
+    # 回退（2026-12-09）: 主同步默认 skip_preview=true（预览 ~36min/轮会阻塞同步），
+    # 主指标改由独立 workflow `openlist-preview` 定期产出并写 dropbox。这里读到就用，
+    # 读不到才记 unknown —— 不能因为本地没跑预览就让主指标整轮缺失。
+    local _fb_json _fb_sum
+    if _fb_json=$(rclone cat dropbox:self-hosted/openlist/preview_remaining.json 2>/dev/null) \
+       && [ -n "$_fb_json" ]; then
+      _fb_sum=$(printf '%s' "$_fb_json" | python3 -c 'import json,sys
+try: d=json.load(sys.stdin)
+except Exception: d={}
+print(sum(int(p.get("pending_bytes",0) or 0) for p in (d.get("pairs") or [])))' 2>/dev/null)
+      if [[ "$_fb_sum" =~ ^[0-9]+$ ]]; then
+        echo "$_fb_sum" > "$TREND_REMAINING_FILE" 2>/dev/null || true
+        echo "主指标: 本地未跑预览，回退独立 preview 结果 remaining=${_fb_sum} 字节"
+        return 0
+      fi
+    fi
+    echo "⚠️ 无预览数据（skip_preview 且独立 preview 未产出），本轮剩余量记为未知"
     echo "unknown" > "$TREND_REMAINING_FILE" 2>/dev/null || true
     return 0
   fi

@@ -108,6 +108,33 @@ $ for t in .github/scripts/openlist/tests/test_*.sh; do bash "$t"; done
 与现在的目标矛盾，必须当场改写而不是留着）。代价 ~36 分钟/轮，换来
 **进度可量化 + 完成可判定**。
 
+## 8. 预览阻塞同步 —— 解法（2026-12-09）
+
+**问题**: 预览是**串行**跑在主同步 step 里的（`TASK_PREVIEW_ONLY=1 run_all_tasks` 在
+`run_all_tasks` 之前），16 对实测 ~36 分钟/轮 ≈ 6h 预算的 **11%**。开着预览就少传 11%
+的时间；关掉预览则 `remaining_bytes` 恒为 null（12-08 起 5 轮皆 null），主指标与完成判据②
+同时失效。
+
+**解法：把预览搬到独立 workflow，同步零成本，指标照样有数。**
+
+| 层 | 做法 |
+|---|---|
+| 主同步 | `skip_preview` 默认 **true** —— 不花一分钱预算，不阻塞 |
+| 独立预览 | `openlist-preview.yml` 加 `schedule: 0 */3 * * *`（独立 concurrency 组、只读列举、`checkers=2`，不与主轮抢带宽） |
+| 结果持久化 | 预览把逐后端缺口写成 `dropbox:self-hosted/openlist/preview_remaining.json`（**不写 onedrive** —— 红线只允许对源端只读） |
+| 主指标 | `trend_capture_remaining` 本地无预览时回退读该文件；读不到才记 `unknown` |
+| 5 项报告 | `round_report_collect` 的 ②⑤ 同口径回退，保证通知与趋势一致 |
+
+三条边界（都有回归测试锁住）:
+
+1. 回退取 `pairs[].pending_bytes` 合计；
+2. 拿不到 → `unknown`，**绝不写 0**（0 会伪装成「剩余清零」）；
+3. 结果损坏 → 同样 `unknown`。
+
+代价权衡: 独立预览每 3h 一次，主轮 6h ⇒ 每轮至少拿到一次新鲜数据；
+预览本身仍消耗一次 runner（180min 上限），但它跑在 `openlist-preview` 组，
+不占 `openlist-singleton` 的唯一槽位，**不影响同步轮次推进**。
+
 ## 回归
 
 ```

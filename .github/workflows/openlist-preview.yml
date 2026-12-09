@@ -23,6 +23,11 @@
 name: openlist-preview
 
 on:
+  # 定时（2026-12-09 加）: 主同步默认 skip_preview=true（预览 ~36min/轮会阻塞同步），
+  # 主指标「合计未同步字节」必须由本 workflow 定期产出，否则 remaining 恒为 null。
+  # 每 3 小时一次: 主轮 6h，保证每轮至少拿到一次新鲜数据；独立 concurrency 组不占主预算。
+  schedule:
+    - cron: '0 */3 * * *'
   workflow_dispatch:
     inputs:
       preview_task:
@@ -194,6 +199,31 @@ jobs:
           echo "  ⚠️ 2026-11-17 补充: 仅凭 pending 下降与否会误判 —— 若 pending 两轮"
           echo "  逐字节相同但「目标端现有」在涨，说明数据确实在落地（pending 不降"
           echo "  另有原因，如替代名产物未记入 fixed_files 而被重复计为缺失）。"
+
+          # 结果持久化（2026-12-09 加）: 主同步默认 skip_preview=true（预览 ~36min/轮
+          # 会阻塞同步），主指标改由本 workflow 定期产出。
+          # 写 dropbox 而**不写 onedrive** —— 红线只允许对源端只读；主指标是旁路测
+          # 出来的数据，不该往源端目录加文件。
+          # 用纯 bash 拼 JSON: 多行 python 在 YAML 块里缩进会破坏文档（已踩过一次）。
+          round_report_capture >/dev/null 2>&1 || true
+          if [ -s /tmp/ol_round_gap.tsv ]; then
+            {
+              printf '{"ts":"%s","pairs":[' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+              _first=1
+              while IFS=$'\t' read -r _b _pb _pc _db _dc; do
+                [ "$_first" = 1 ] || printf ','
+                _first=0
+                printf '{"backend":"%s","pending_bytes":%s,"pending_files":%s,"dest_bytes":%s,"dest_files":%s}' \
+                  "$_b" "$_pb" "$_pc" "$_db" "$_dc"
+              done < /tmp/ol_round_gap.tsv
+              printf ']}'
+            } > /tmp/preview_remaining.json 2>/dev/null || true
+            if [ -s /tmp/preview_remaining.json ]; then
+              rclone copyto /tmp/preview_remaining.json dropbox:self-hosted/openlist/preview_remaining.json 2>&1 | tail -1 || true
+              echo "已写主指标: dropbox:self-hosted/openlist/preview_remaining.json"
+              head -c 300 /tmp/preview_remaining.json; echo
+            fi
+          fi
 
       - name: 收尾清理
         if: ${{ always() }}

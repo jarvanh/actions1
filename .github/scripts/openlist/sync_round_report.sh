@@ -153,7 +153,21 @@ PY
     if [ -s "$ROUND_GAP_FILE" ]; then
       awk -F'\t' '{printf "  %s: 待传=%d B / %d 文件 · 目标端现有=%d B / %d 文件\n", $1,$2,$3,$4,$5}' "$ROUND_GAP_FILE"
     else
-      echo "  (无预览数据: skip_preview 或预览未产出)"
+      # 回退: 主同步 skip_preview=true 时本地无预览，读独立 openlist-preview 的产出。
+      # 与 trend_capture_remaining 同一口径（那边已先行回退），保证通知与趋势一致。
+      _rr_fb=$(rclone cat dropbox:self-hosted/openlist/preview_remaining.json 2>/dev/null || true)
+      if [ -n "$_rr_fb" ]; then
+        printf '%s' "$_rr_fb" | python3 -c 'import json,sys
+try: d=json.load(sys.stdin)
+except Exception: d={}
+ps=d.get("pairs") or []
+if not ps: print("  (独立 preview 结果为空)")
+for p in ps:
+    print(f"  {p.get(\"backend\",\"?\")}: 待传={p.get(\"pending_bytes\",0)} B / {p.get(\"pending_files\",0)} 文件 · 目标端现有={p.get(\"dest_bytes\",0)} B / {p.get(\"dest_files\",0)} 文件")
+print(f"  (来源: 独立 preview · {d.get(\"ts\",\"未知\")})")' 2>/dev/null || echo "  (独立 preview 结果解析失败)"
+      else
+        echo "  (无预览数据: 本地未跑预览且独立 preview 未产出)"
+      fi
     fi
 
     # ③ 熔断
