@@ -3185,6 +3185,18 @@ jobs:
             esac
           }
 
+          # 2026-12-10 空间闸门：主包单轮峰值 ≈ staging 16.7G + 压缩包 8.1G ≈ 25G。
+          # 开局可用不足时直接在 rsync 前跳过（exit 28 与 pigz ENOSPC 同一退出码，
+          # 但日志明确写出 skip，避免半程烧掉 1 小时后才失败）。流式模式输出走 stdout，
+          # 不落本地文件，不适用本闸门。
+          if [ "$OUTPUT_TAR" != "-" ]; then
+            _avail_kb=$(df -Pk /tmp | awk 'NR==2 {print $4+0}')
+            if [ "$_avail_kb" -lt $((25 * 1024 * 1024)) ]; then
+              echo "openclaw_archive_skip_low_disk avail_kb=$_avail_kb need_kb=$((25*1024*1024))" >&2
+              exit 28
+            fi
+          fi
+
           rm -f "$OUTPUT_TAR"
 
           if [ ! -d "$SRC_DIR" ]; then
@@ -3257,6 +3269,11 @@ jobs:
             find "$SRC_DIR" -name '*.bak' -type f -mtime +"$PRUNE_DAYS" \
               ! -name '*.pre-startup-migration-*.bak' -print0 2>/dev/null
             find "$SRC_DIR" -name '*.pre-startup-migration-*.bak' -type f -mmin +"$PRUNE_MIGRATION_BAK_MINS" -print0 2>/dev/null
+            # 2026-12-10：升级收敛副本 *.convergence（单个 agent 库 0.2–0.55GB）
+            # 每次 doctor/升级迁移都会生成一批新版，旧的永不自动清，实测积压 20 个 / 6.68GB，
+            # 占 agents/ 12G 的大头、主包 8.1G 的根因。与迁移 bak 同口径 24h 后剪：
+            # 活跃库健康 + 云端主包可回滚，保留 24h 足够应对本轮升级回滚。
+            find "$SRC_DIR/agents" -name '*.convergence' -type f -mmin +"$PRUNE_MIGRATION_BAK_MINS" -print0 2>/dev/null
           } > "$prune_victims" || true
           prune_bytes=0
           prune_count=0
