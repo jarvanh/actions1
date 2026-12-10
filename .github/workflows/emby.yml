@@ -1,0 +1,3123 @@
+name: emby
+
+# 架构：两种播放链路，⚠️ 命名反直觉，别按字面理解：
+#   - 302（默认）：cloudflared → ge2o:8095 → Emby:8096，ge2o 把 /onedrive/% 媒体路径换成
+#     OpenList 签出的 OneDrive 直链并返回 302/307，播放器最终直接向 OneDrive 拉流，
+#     视频流不经过 runner（本地挂载仅承载扫描/探测流量）。
+#     路径换算约束（2026-09-01 修过一次静默回源的坑）：rclone 挂载根 = OpenList 存储根 =
+#     网盘根，Emby 路径 /onedrive/3/... 与 OpenList /onedrive/3/... 原样一致，ge2o 靠
+#     emby2openlist 的 /onedrive:/onedrive 原样映射，绝不能给 ge2o 配 mount-path（会剥前缀
+#     导致映射永不命中，兜底重试又丢二级目录，只能回源中转）。启动探活/watchdog 里有
+#     "Emby 库目录同路径 fs/get"映射探针，换算断了会告警并回退 direct。
+#   - direct：cloudflared → Emby:8096，视频流经 runner 中转到网盘，行为与旧版一致。
+#     "direct" 指的是"直连 Emby"，不是"直连网盘"，流量反而全走服务器。
+# OpenList / OpenList 存储 / ge2o 任一环节不健康时，启动探活与运行中 watchdog 都会自动回退 direct。
+# 模式来源：手动触发看 playback_mode 开关；定时/watch 触发看仓库变量 EMBY_PLAYBACK_MODE（缺省 302）。
+
+# 自续触发（收尾用 gh workflow run 起下一轮）需要 actions:write，其余只读
+permissions:
+  contents: read
+  actions: write
+
+on:
+  schedule:
+    # 常态由收尾的「自续触发」接力：一轮结束立刻起下一轮，中间不留空档。
+    # cron 只做兜底——链条断裂（run 被杀/失败、接力 step 没跑到）时才由它接上。
+    # ⚠️ 不要改回高频（*/5）：GitHub 对高频 cron 限流严重，且单轮 5h 会导致
+    # 队列长期积压（实测排队 3h41m 才开跑）。
+    - cron: "0 2,8,14,20 * * *"
+  workflow_dispatch:
+    inputs:
+      run_minutes:
+        description: >-
+          本轮保留时长（分钟）。留空则用仓库变量 EMBY_RUN_MINUTES 或默认 300。
+          调小可快速跑完一轮用于调试（如 8），不影响其余步骤。
+        type: string
+        default: ""
+      self_retrigger:
+        description: "收尾是否自动起下一轮（流式接力）。关掉则本轮结束后完全静止。"
+        type: boolean
+        default: true
+      playback_mode:
+        description: >-
+          302 直链播放开关：
+          302 ，播放器直接向 OneDrive 拉流，链路不健康时自动回退 direct；
+          direct ，直连 Emby ，视频流经 runner 中转。
+          本开关只在手动触发时生效；定时/watch 触发读仓库变量 EMBY_PLAYBACK_MODE（默认 302）。
+        type: choice
+        default: "302"
+        options:
+          - "302"
+          - "direct"
+      clear_emby_cache:
+        description: >-
+          清空图片缓存（/mnt/emby-cache）。缓存随备份跨 run 持久化，清空后所有海报
+          首次浏览重新冷读、本轮收尾的备份也会同步变小。仅在手动触发时生效。
+        type: boolean
+        default: false
+      clear_warm_state:
+        description: >-
+          清空预热统计（warm-state.json）。档位从头统计：首屏/海报墙预热跳过，
+          等 wallwarmer 重新记录客户端档位。仅在手动触发时生效。
+        type: boolean
+        default: false
+  watch:
+    # types: started
+
+env:
+  # 手动触发：playback_mode 开关（有默认值，恒非空）；定时/watch 触发：仓库变量 EMBY_PLAYBACK_MODE，缺省 302
+  PLAYBACK_MODE_INPUT: ${{ github.event.inputs.playback_mode || vars.EMBY_PLAYBACK_MODE || '302' }}
+  # runner 默认 UTC，TG 通知与日志时间戳统一为北京时间，避免与本地观感差 8 小时
+  TZ: Asia/Shanghai
+  # 302 链路脚本目录。checkout 之后可用；各步骤 source 其下的 lib.sh 复用公共函数，
+  # 避免同一段逻辑在多个步骤里各写一份（历史上校验/预检代码重复过两套，容易改走样）
+  EMBY302_DIR: ${{ github.workspace }}/.github/scripts/emby302
+  # 期望存在的 Emby 用户名。仓库公开，用户名绝不写死在代码里；走 secret 还有个好处：
+  # GitHub 会自动把 secret 值从日志中打码，即使哪天误打印了也泄漏不出去。
+  EMBY_USER: ${{ secrets.EMBY_USER }}
+  # 预热规模（warmup.sh 用 ${VAR:-默认} 读取，调参改这里即可，不必改脚本）：
+  #   WU_ITEMS    —— 直链预热（零流量）与头尾预热（真实流量）的条目数
+  #   WU_EDGE_MB  —— 头尾单边预热大小（每条目 ×2），受 WU_BUDGET_MB 总预算约束
+  #   WU_PI_ITEMS —— 起播准备(PlaybackInfo)预热条目数：同一条目连打两次，测 Emby 冷/热准备耗时
+  # 302 直连为主时头尾预热只需兜住 ffprobe：30 条 × 32MB × 2 ≈ 1.9GB，仍在 2048MB 预算内。
+  # 起播慢的定位口径：播放通知「⏳ 起播等待」树里，"服务器向 OneDrive 取直链" = ge2o+odlink 段，
+  # "Emby 读文件头、抽内封字幕" = Emby 的 PlaybackInfo 段（ffprobe / 内封字幕提取）。
+  # Emby 的公网域名（隧道 e 的对外地址）——自测隧道往返用。
+  # 域名前缀走 VD secret：公开仓库不写死域名，日志里也会被自动打码。
+  # 需要换域名时用仓库 Variables EMBY_PUBLIC_HOST 覆盖即可。
+  EMBY_PUBLIC_HOST: ${{ vars.EMBY_PUBLIC_HOST || format('e.{0}.eu.org', secrets.VD) }}
+  WU_ITEMS: "30"
+  WU_EDGE_MB: "32"
+  WU_PI_ITEMS: "6"
+  # 本轮保留时长（分钟）。⚠️ GitHub job 硬上限 6h（含 5 分钟宽限），实测两轮都
+  # 精确死在 6h05m：`sleep 340m` + 启动 ~5min + 30GB 级打包上传必然超限，
+  # 于是备份 step 被 SIGTERM、收尾通知 skipped。现在备份改成运行期增量
+  # （收尾只剩一次差量同步）且快照瘦到 ~160 文件，启动恢复 3~14 分钟：
+  # 300 + 启动/收尾 ≈ 5h20m，仍在「保留 + 备份 < 5h30m」红线内、距 6h 上限 40 分钟。
+  # 想再长只能动红线——这是「尽可能长但收尾必定跑得完」的取值。
+  EMBY_RUN_MINUTES: ${{ github.event.inputs.run_minutes || vars.EMBY_RUN_MINUTES || '300' }}
+  # 运行期增量备份：间隔（分钟）与远端目录。只同步关键数据（data/config/plugins/
+  # metadata），排除图片缓存软链 cache（/mnt/emby-cache，体积大且可重建）。
+  EMBY_BACKUP_EVERY_MIN: ${{ vars.EMBY_BACKUP_EVERY_MIN || '25' }}
+  EMBY_BACKUP_DEST: ${{ vars.EMBY_BACKUP_DEST || 'onedrive:backup/emby/live' }}
+  # 启动时是否从全量包补齐图片缓存（/mnt/emby-cache）。增量备份不含它，
+  # 全量包是唯一载体；关掉能省下整包解压的几分钟，代价是首轮海报/背景图冷读。
+  EMBY_CACHE_RESTORE: ${{ vars.EMBY_CACHE_RESTORE || '1' }}
+  # ge2o 请求 Emby 图片的质量（1~100）。100 = 原图（历史行为）；海报墙/详情页背景图
+  # 都要经隧道传，上游建议 70~90。想省字节就设 85，想还原就设 100 或删掉这个变量。
+  EMBY_IMAGES_QUALITY: ${{ vars.EMBY_IMAGES_QUALITY || '100' }}
+  # 收尾是否再做一次全量打包（含图片缓存）：auto = 按剩余时间预算决定，
+  # 预算不够就跳过——宁可丢缓存，也不能让关键数据卡在 6h 上限里。
+  EMBY_FULL_BACKUP: ${{ vars.EMBY_FULL_BACKUP || 'auto' }}
+  # 全量打包预计耗时（秒），收尾据此判断剩余预算够不够。
+  # ⚠️ 实测整包流式上传 25~47min（16.6GB 包实测 42min），旧值 2400s(40min) 偏乐观，
+  # 导致"预算算下来还够"→ 开跑 → 整轮 5h39m，逼近 6h 硬上限。取实测上沿 45min。
+  EMBY_FULL_BACKUP_ETA: "2700"
+  # job 总预算（秒）：超过就不再启动任何耗时操作。它就是「红线 5h30m」本身。
+  # 300min 轮在收尾处的 elapsed ≈ 315~320min(18900~19200s)，于是：
+  #   图像最终归档（缓冲 EMBY_IMAGE_SYNC_BUDGET=600s）→ 有余量，照跑（实测 33s）
+  #   全量打包（ETA 2700s）→ 必然不足，常规轮一律跳过（只有短轮/调试轮会刷新）
+  # 若沿用旧值 19200s（5h20m），300min 轮的图像归档会被一起误跳过。
+  EMBY_JOB_BUDGET: "19800"
+  # 直链预热器：详情页预取（抓 ge2o.log 的 Items 请求）+ dir_cache 批量回填
+  EMBY_PREFETCH: ${{ vars.EMBY_PREFETCH || '1' }}
+  # 取直链冷/热标注的耗时分界（毫秒）：热命中 3~6ms、冷解析 0.4~1.3s，200ms 可分。
+  # 仅当 odlink 的真实缓存命中标记缺失/过期时才用这个兜底（见 docs/telegram-notify.md）
+  EMBY_LINK_HOT_MS: ${{ vars.EMBY_LINK_HOT_MS || '200' }}
+  # 回填上限 = 每轮后台 Graph 工作的**硬上限**（不是覆盖率目标）：回填对每个目录都要
+  # 重新 fs/list 一次，与播放时的取链共享 Graph 配额。回填按 DateCreated 倒序遍历，
+  # 所以只要上限 ≥ 目录总数就是全量覆盖；库变大时它退化成"覆盖最新 N 个目录"。
+  EMBY_PREFETCH_MAX_DIRS: ${{ vars.EMBY_PREFETCH_MAX_DIRS || '400' }}
+  # 回填并发：空闲时用它；检测到真实播放时降到 _PAR_BUSY，给取链让路
+  EMBY_PREFETCH_PAR: ${{ vars.EMBY_PREFETCH_PAR || '8' }}
+  EMBY_PREFETCH_PAR_BUSY: ${{ vars.EMBY_PREFETCH_PAR_BUSY || '2' }}
+  # 头尾预热条目数（真实 OneDrive 流量）。与 WU_ITEMS 分开：WU_ITEMS 管直链预热
+  # （零流量、覆盖率越高越好，保持 30），头尾预热对 302 直连基本无效、只当挂载
+  # 冷读探针用，3 条即可——原先跟着 WU_ITEMS=30 走，每轮白烧 1.9GB 流量。
+  WU_EDGE_ITEMS: ${{ vars.WU_EDGE_ITEMS || '3' }}
+  # 跨 run 海报档位保底数：历史档位按半衰期衰减（WW_DECAY=0.5）后若不足这个数，
+  # 从衰减前的 Top-N 补足。避免长时间没人访问就把已学到的尺寸全淘汰干净
+  # （每轮 ×0.5，几轮就 <1 淘汰），下次访问第一轮只能冷启动、要等第二轮才热。
+  # 衰减后的保底档数：有输入变量按输入的来，默认 5。补的只能是**历史实测过的尺寸**——
+  # 没有实际访问数据时一律不补，宁可保持实际访问值也不凭空造尺寸；
+  # 真实流量一来，高分档位自然会把保底档挤下去。
+  WW_KEEP_MIN: ${{ vars.WW_KEEP_MIN || '5' }}
+  # 访问尺寸上限：客户端用了几档就预热几档，超过则取得分最高的 Top-N。
+  # 有输入变量按输入的来，默认 10。保底档数受它约束（写回时只留 Top-N）。
+  WW_SIZES_MAX: ${{ vars.WW_SIZES_MAX || '10' }}
+
+jobs:
+  build:
+    # 安全守卫（2026-09-08）：公开仓库任何人 star 都会触发 watch 事件——仅放行仓库本人，
+    # schedule / workflow_dispatch 等其余触发方式不受影响
+    if: github.event_name != 'watch' || github.actor == 'jarvanh'
+    concurrency: emby-singleton
+    # 2026-11-09 17:31Z 起 ubuntu-latest 漂移到 ubuntu-26.04：该镜像的 fusermount3
+    # AppArmor 白名单只放行 HOME/mnt/run-user/media/tmp，/onedrive 被 EPERM 拒绝，
+    # rclone mount 2 秒退 1，后续 20+ 步全 skipped。
+    # 挂载层已由 .github/scripts/lib/fuse_apparmor.sh 统一适配，并在真实 26.04
+    # runner 上验证 4/4 挂载点通过（2026-11-10 run 42730947602），故用回 ubuntu-latest。
+    runs-on: ubuntu-latest
+    steps:
+      - name: checkout repo
+        # 检出仓库，使 .github/scripts/emby302/ 下的脚本可用（与 openlist.yml 同做法）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: rclone-install
+        run: |
+          set -e
+          # 安装 rclone：GitHub Releases 直下 .deb，并用同 Release 的 SHA256SUMS 校验（取不到校验和即失败）
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" install
+      - name: rclone-config
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE }}
+        run: |
+          set -e
+          # 写配置 + 持久化：secret 起步 → 掩码 → Dropbox 恢复优先 → 有效性检查 → 同步回 Dropbox
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" config
+      - name: rclone-run
+        # 硬兜底：这一步只做「装 fuse3 + 挂载网盘」，常态 <1 分钟。
+        # 卡住就是 apt/挂载异常，与其拖到 6h 让整轮零产出，不如 15 分钟快速失败、
+        # 好让后续 step 的 if: always() 归档与收尾通知照常跑完。
+        timeout-minutes: 15
+        run: |
+          # ⚠️ 不要在这一步开头裸跑 apt：2026-10-07 run 37640174494 因
+          # azure.archive.ubuntu.com 不可达卡在 apt-get update 6 小时，撞 job 6h
+          # 硬上限被 cancel，后续 cloudflared/OpenList/odlink/Emby/ge2o/预热/备份
+          # 全部 skipped，整轮零产出。现在装包统一走 lib.sh（带超时 + 已装即跳过）。
+          source "$EMBY302_DIR/lib.sh"
+          ensure_fuse3   # rclone mount 的硬依赖：/dev/fuse + mount helper 缺一不可
+          # 只挂载媒体库所在的 onedrive（/dropbox /gd 挂载无引用，已移除）
+          # 参数取向：seek 优先（拖进度/快进快退），不是顺序播放吞吐——
+          # 顺序播放走 302 直链、根本不过挂载；挂载真正承载的是"转码"与"direct 回退"，
+          # 这两类流量以随机读为主，所以要小 chunk + 并发、小预读、大缓存。
+          sudo mkdir -p /onedrive /opt/logs
+          sudo chown -R runner:runner /opt/logs
+          # 挂载改用 runner 用户：conf 读写全程 runner 身份（root 挂载刷新 token 会把 conf 属主改成 root，是之前 EACCES 的根因）
+          grep -q '^user_allow_other' /etc/fuse.conf 2>/dev/null || echo user_allow_other | sudo tee -a /etc/fuse.conf >/dev/null
+          sudo mkdir -p /onedrive /mnt/vfs/onedrive
+          sudo chown runner:runner /onedrive /mnt/vfs/onedrive
+
+          # VFS 缓存上限按 /mnt 实时剩余空间动态分配：预留 MNT_RESERVE_KB 给 emby 图片缓存
+          # 的增长与安全垫，其余基本全给 VFS（缓存越大，来回拖进度越容易命中已下载区间）。
+          # 运行期由 --vfs-cache-min-free-space 兜底：真被 emby 缓存挤到时 VFS 主动逐出让位。
+          VFS_MAX_G=$(( $(alloc_vfs_cache_kb) / 1024 / 1024 ))
+          RESERVE_G=$(( MNT_RESERVE_KB / 1024 / 1024 ))
+          echo "VFS 预算: 上限 ${VFS_MAX_G}G / /mnt 剩余 $(( $(mnt_free_kb) / 1024 / 1024 ))G / 预留 ${RESERVE_G}G"
+
+          # Ubuntu 26.04 的 fusermount3 AppArmor 白名单不含 /onedrive：mount 会被 EPERM
+          # 拒绝、rclone 秒退 1。共享函数幂等补齐 user_allow_other / AppArmor 规则 /
+          # 未挂载却非空的残留清理（老镜像无 profile 时自动跳过 AppArmor 部分）。
+          source "$GITHUB_WORKSPACE/.github/scripts/lib/fuse_apparmor.sh"
+          ensure_fuse_mountpoint /onedrive
+
+          rclone mount onedrive: /onedrive \
+            --config /home/runner/.config/rclone/rclone.conf \
+            --cache-dir /mnt/vfs/onedrive \
+            --allow-other --umask 000 --attr-timeout 10m \
+            --dir-cache-time 72h --poll-interval 0 \
+            --vfs-cache-mode full \
+            --vfs-cache-max-size ${VFS_MAX_G}G --vfs-cache-max-age 24h \
+            --vfs-cache-min-free-space ${RESERVE_G}G \
+            --vfs-cache-poll-interval 15s \
+            --buffer-size 16M --vfs-read-ahead 64M --max-read-ahead 64M \
+            --vfs-read-chunk-size 32M --vfs-read-chunk-streams 4 \
+            --vfs-handle-caching 5m \
+            --daemon --daemon-wait 60s \
+            --log-file /opt/logs/rclone-mount.log --log-level INFO \
+          || {
+            # --daemon 模式下真因只进日志文件，控制台只剩 "exit code 1"：
+            # 2026-11-09 镜像漂移那次就是靠猜。失败时把日志尾巴吐到 step 输出里。
+            echo "::error::rclone mount 失败（镜像 $(lsb_release -ds 2>/dev/null || true)）"
+            tail -n 50 /opt/logs/rclone-mount.log 2>/dev/null || echo "(无 rclone-mount.log)"
+            exit 1
+          }
+      - name: install cloudflared
+        run: |
+          sudo mkdir -p ~/.cloudflared/
+          sudo chown -R runner:runner ~/.cloudflared
+          # rclone 以 runner 身份运行（与挂载步骤同）：root 运行会在 token 刷新时把
+          # rclone.conf 回写成 root:600，之后非 root 的 rclone 读取即 EACCES
+          rclone copy dropbox:self-hosted/.cloudflared ~/.cloudflared -vv
+          bash "$GITHUB_WORKSPACE/.github/scripts/cloudflared/install_cloudflared.sh"
+      - name: Check if the tunnel is running
+        env:
+          TUNNEL_NAME: "e"
+        run: |
+          OUTPUT=$(cloudflared tunnel list)
+          TUNNEL_LINE=$(echo "$OUTPUT" | grep -w "$TUNNEL_NAME")
+          if [ -z "$TUNNEL_LINE" ]; then
+            echo "The tunnel '$TUNNEL_NAME' does not exist. Proceeding."
+            exit 31
+          fi
+          CONNECTIONS=$(echo "$TUNNEL_LINE" | awk '{if (NF>=4) print $4; else print "-"}')
+          if [ "$CONNECTIONS" == "-" ]; then
+            echo "The tunnel '$TUNNEL_NAME' exists but has no active connections. Proceeding."
+          else
+            echo "The tunnel '$TUNNEL_NAME' is running with connections: $CONNECTIONS. Stopping actions."
+            exit 0
+          fi
+      - name: install openlist
+        if: env.PLAYBACK_MODE_INPUT != 'direct'
+        env:
+          # secret 必须经环境变量注入——直接文本注入 run: 脚本时，密码里含
+          # $xxx 片段会被 bash 当未定义变量展开成空（如 @$TM3@ 变 @$TM3@ 骨架）。
+          OPENLIST_ADMIN_PASSWORD: ${{ secrets.OPENLIST_ADMIN_PASSWORD }}
+          VD: ${{ secrets.VD }}
+          # 收尾区接线（规范 · 收尾区）：本 step 有 OpenList 凭据通知，需要运行日志链接
+          TG_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # 真源只在 step 顶层 source 一次（规范 · 通知函数的正确接法）——此前在 main() 函数体内 source
+          source "${GITHUB_WORKSPACE}/.github/scripts/telegram/tg_notify.sh"
+          main() {
+            sudo mkdir -p /opt/openlist
+            sudo chown -R runner:runner /opt/openlist /opt/logs
+
+            # 下载 OpenList（失败不致命，健康检查会回退 direct）；认证调用避免 runner 共享出口 IP 匿名配额耗尽
+            ASSET_URL=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" https://api.github.com/repos/OpenListTeam/OpenList/releases/latest \
+              | grep -o '"browser_download_url": *"[^"]*openlist-linux-amd64.tar.gz"' | head -1 | cut -d'"' -f4 || true)
+            if [ -n "$ASSET_URL" ] && curl -fsSL -o /tmp/openlist.tar.gz "$ASSET_URL"; then
+              mkdir -p /tmp/openlist-pkg && tar -xzf /tmp/openlist.tar.gz -C /tmp/openlist-pkg
+              find /tmp/openlist-pkg -type f -name openlist -exec sudo install -m 0755 {} /usr/local/bin/openlist \;
+            fi
+            if ! command -v openlist >/dev/null 2>&1; then
+              echo "::warning::OpenList binary unavailable, 302 链路将回退 direct"
+              return 0
+            fi
+
+            # 恢复：优先 openlist-emby 目录（config.json/data.db 任一存在即恢复，适配旧备份形态）；旧 tarball 仅作迁移兜底
+            RESTORED=false
+            if rclone lsf dropbox:self-hosted/openlist-emby/data/ 2>/dev/null | grep -qE '^(config\.json|data\.db)$'; then
+              rclone copy dropbox:self-hosted/openlist-emby/data/ /opt/openlist/ 2>/dev/null \
+                && RESTORED=true \
+                || echo "::warning::openlist-emby 恢复失败"
+            fi
+            if [ "$RESTORED" = "true" ]; then
+              echo "OpenList data restored from Dropbox"
+              # 归一化 config.json 的绝对路径（数据可能来自其他机器/系统）
+              OLCONF=/opt/openlist/config.json
+              if [ -f "$OLCONF" ]; then
+                jq '.database.db_file = "/opt/openlist/data.db" | .temp_dir = "/opt/openlist/temp" | .log.name = "/opt/openlist/log/log.log" | .bleve_dir = "/opt/openlist/bleve"' \
+                  "$OLCONF" > /tmp/ol-conf.new 2>/dev/null \
+                  && mv /tmp/ol-conf.new "$OLCONF" \
+                  && echo "OpenList config.json paths normalized"
+              fi
+            fi
+
+            nohup openlist server --data /opt/openlist > /opt/logs/openlist.log 2>&1 &
+            for i in $(seq 1 30); do
+              curl -fsS http://127.0.0.1:5244/ping >/dev/null 2>&1 && break
+              sleep 1
+            done
+            if ! curl -fsS http://127.0.0.1:5244/ping >/dev/null 2>&1; then
+              # 兼容不同版本的参数位置
+              pkill -f "openlist server" 2>/dev/null || true
+              sleep 1
+              nohup openlist --data /opt/openlist server > /opt/logs/openlist.log 2>&1 &
+              for i in $(seq 1 30); do
+                curl -fsS http://127.0.0.1:5244/ping >/dev/null 2>&1 && break
+                sleep 1
+              done
+            fi
+            if ! curl -fsS http://127.0.0.1:5244/ping >/dev/null 2>&1; then
+              echo "::warning::OpenList failed to start, 302 链路将回退 direct"
+              echo "--- openlist.log tail (secrets redacted) ---"
+              tail -30 /opt/logs/openlist.log 2>/dev/null | sed -E 's/(password|token|secret)("?:?)[ =:]*[^ ,}]*/\1 [redacted]/Ig' || true
+              return 0
+            fi
+            # OpenList 专有隧道（维护入口，密码 = OPENLIST_ADMIN_PASSWORD）
+            cloudflared tunnel create oe >/dev/null 2>&1 || true
+            # VD 不合法时只告警不中断（oe 是可选维护入口，不能拖垮主流程）
+            source "$GITHUB_WORKSPACE/.github/scripts/lib/require_vd.sh"
+            if require_vd emby --warn; then
+              cloudflared tunnel route dns oe oe.${VD}.eu.org >/dev/null 2>&1 || true
+            fi
+            OE_TOKEN=$(cloudflared tunnel token oe 2>/dev/null) || true
+            if [ -n "$OE_TOKEN" ]; then
+              nohup cloudflared tunnel run --url http://127.0.0.1:5244 --token "$OE_TOKEN" > /opt/logs/cloudflared-oe.log 2>&1 &
+              echo "OpenList 维护隧道已启动 (oe)"
+            fi
+
+            # 管理密码 = OPENLIST_ADMIN_PASSWORD（oe 维护入口与 ge2o 同一密码）。
+            # secret 经 step env 注入进程环境，这里只做变量拷贝，bash 不会二次
+            # 解析其内容（$、`、" 等字符原样保留）。剔除粘贴可能带入的首尾空白/换行。
+            OPENLIST_PW="$OPENLIST_ADMIN_PASSWORD"
+            PW_RAW_LEN=${#OPENLIST_PW}
+            OPENLIST_PW=$(printf '%s' "$OPENLIST_PW" | tr -d '\r\n' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+            rm -f /tmp/openlist-pw-note
+            # 密码来源（0=random 兜底 / 1=来自 secret）：reset 标记只对 secret 场景有意义。
+            # random 场景重置成功后必须保留 random 标记，否则凭据通知会谎称「已纠正回
+            # secret 值」而 secret 根本不存在（2026-11 审计）。
+            _pw_from_secret=1
+            if [ -z "$OPENLIST_PW" ]; then
+              # secret 为空 → 本轮随机密码：不通知用户就永远登不上 oe 后台。
+              # 密码写入 /tmp 标记文件，由收尾步骤经 TG 私信告知（不落公开日志）。
+              OPENLIST_PW=$(openssl rand -hex 16)
+              printf '%s' "random:$OPENLIST_PW" > /tmp/openlist-pw-note
+              _pw_from_secret=0
+              echo "OPENLIST_ADMIN_PASSWORD 未配置，本轮已随机生成管理员密码（TG 私信告知，不落公开日志）"
+            fi
+            [ "$PW_RAW_LEN" -ne "${#OPENLIST_PW}" ] && echo "OPENLIST_ADMIN_PASSWORD 含首尾空白（原长=$PW_RAW_LEN），已剔除——oe 人工登录失败多半是这个原因"
+
+            # 密码真相源 = OPENLIST_ADMIN_PASSWORD secret：先试 secret 登录——
+            # 成功 = 库内已对齐（绝不动密码）；失败 = 库内漂移（Dropbox 历史恢复 /
+            # oe 后台人工改动 / 临时轮换遗留），无条件纠正回 secret 并 TG 私信告知。
+            # 由此保证：用户随时用 admin + secret 登录 oe 必成，TG 里的临时密码仅本轮有效。
+            # 请求体用 jq 构造：密码含 " 或 \ 时手拼 JSON 会注入/破损。
+            LOGIN_BODY=$(jq -cn --arg pw "$OPENLIST_PW" '{"username":"admin","password":$pw}')
+            TOKEN=$(curl -s -X POST http://127.0.0.1:5244/api/auth/login \
+              -H 'Content-Type: application/json' \
+              -d "$LOGIN_BODY" | jq -r '.data.token // .data // empty' || true)
+            if [ -z "$TOKEN" ]; then
+              # 登录失败才重置：全新库（admin 随机密码）或库内密码与 secret 不一致时自愈
+              openlist admin set --data /opt/openlist "$OPENLIST_PW" >/dev/null 2>&1 \
+                || openlist admin set "$OPENLIST_PW" --data /opt/openlist >/dev/null 2>&1 \
+                || true
+              # 重置了就该让用户知道：否则 oe 后台手输旧密码必然 Invalid。
+              # 只有密码本来自 secret 才写 reset 标记；random 兜底场景重置成功后保留原
+              # random 标记，凭据通知口径不变（不是「纠正回 secret」）。
+              if [ "$_pw_from_secret" -eq 1 ]; then
+                printf '%s' "reset:$OPENLIST_PW" > /tmp/openlist-pw-note
+                echo "OpenList 库内密码与 secret 不一致，已重置为 secret 值（TG 私信告知，不落公开日志）"
+              else
+                echo "已重置为随机密码（secret 未配置），凭据标记保持 random"
+              fi
+              TOKEN=$(curl -s -X POST http://127.0.0.1:5244/api/auth/login \
+                -H 'Content-Type: application/json' \
+                -d "$LOGIN_BODY" | jq -r '.data.token // .data // empty' || true)
+            fi
+            if [ -z "$TOKEN" ]; then
+              # 重置后二次登录仍失败 = 登录态异常（admin set 可能未生效）：写 invalid 标记，
+              # 凭据通知如实报「重置未生效」，不再宣称已纠正；密码仍随私信告知本轮密码值。
+              printf '%s' "invalid:$OPENLIST_PW" > /tmp/openlist-pw-note
+              echo "::warning::OpenList login failed, 302 链路将回退 direct"
+              return 0
+            fi
+            printf '%s' "$TOKEN" > /tmp/openlist-token
+            chmod 600 /tmp/openlist-token
+            # 凭据语义（三套互不相干）：
+            #   1. Graph access_token（微软侧）：rclone.conf 的 refresh_token 自动换取，
+            #      odlink 直链解析用——与 OpenList 无关
+            #   2. OpenList 会话 token：上面机器自动登录所得（/tmp/openlist-token），
+            #      探活/直链转发用——无需人工登录
+            #   3. admin 密码：仅 oe 后台人工登录用（admin + OPENLIST_ADMIN_PASSWORD），
+            #      只有机器用 secret 登录失败时才自愈重置并 TG 私信告知
+            echo "机器已用 OPENLIST_ADMIN_PASSWORD secret 直接登录 OpenList 成功"
+            echo "  → oe 后台同凭据可登录：admin + 该 secret；若后续无'密码重置/轮换'TG 通知，本轮密码未变"
+            echo "  → OpenList 会话 token 已由机器自动获取（/tmp/openlist-token），与 oe 人工登录互不影响"
+
+            # OpenList 凭据通知：仅在【真正执行过改密动作】时发送（reset / random 兜底）。
+            # 直接用 OPENLIST_ADMIN_PASSWORD 登录成功 = 密码本就对齐，按约定静默不打扰。
+            # 密码明文只进 TG 私信，绝不写公开日志。
+            # 凭据消息与其他通知同构：tg_add_* 构建（密码走 tg_add_path 自动转义）+ send_tg
+            # （429 按 retry_after 等待重试；HTML 解析失败不重发、直接报错——与全库同一套语义）。
+            # 凭据变更通知已拆成独立 step（always()）——本步中途失败也不会丢凭据。
+            # 这里只交代结论，/tmp/openlist-pw-note 留给下一步消费。
+            if [ -s /tmp/openlist-pw-note ]; then
+              echo "检测到本轮改密，凭据通知交由下一步（Notify: OpenList 凭据）发送"
+            else
+              # 直接用 OPENLIST_ADMIN_PASSWORD 登录成功 = 库内密码本就对齐，
+              # 未发生任何改密动作 → 按约定不打扰，不发送通知。
+              echo "已用 OPENLIST_ADMIN_PASSWORD 直接登录成功，密码未变更，本轮不发送凭据通知"
+            fi
+
+            # 全新初始化：用 rclone 凭据注册 OneDrive 存储（非致命，失败则回退）
+            STORAGE_COUNT=$(curl -s http://127.0.0.1:5244/api/admin/storage/list \
+              -H "Authorization: $TOKEN" | jq -r '.data.content // [] | length' 2>/dev/null || echo 0)
+            if [ "${STORAGE_COUNT:-0}" = "0" ]; then
+              CONF="$HOME/.config/rclone/rclone.conf"
+              sudo ls -la "$(dirname "$CONF")" || true
+              SECTION=$(awk '/^\[onedrive\]/{f=1;next} /^\[/{f=0} f' "$CONF" 2>/dev/null || true)
+              if [ -z "$SECTION" ]; then
+                SECTION=$(sudo awk '/^\[onedrive\]/{f=1;next} /^\[/{f=0} f' "$CONF" 2>/dev/null || true)
+                sudo chown runner:runner "$CONF" 2>/dev/null || true
+              fi
+              RID=$(printf '%s\n' "$SECTION" | grep -o '^[[:space:]]*client_id[[:space:]]*=.*' | head -1 | sed 's/^[[:space:]]*client_id[[:space:]]*=[[:space:]]*//' || true)
+              RSEC=$(printf '%s\n' "$SECTION" | grep -o '^[[:space:]]*client_secret[[:space:]]*=.*' | head -1 | sed 's/^[[:space:]]*client_secret[[:space:]]*=[[:space:]]*//' || true)
+              RTOK=$(printf '%s\n' "$SECTION" | grep -o '^[[:space:]]*token[[:space:]]*=.*' | head -1 | sed 's/^[[:space:]]*token[[:space:]]*=[[:space:]]*//' | jq -r '.refresh_token // empty' 2>/dev/null || true)
+              # Onedrive storage 允许空 client_id/secret（旧版本兼容 + OpenList 默认客户端 fallback）
+              if [ -n "$RTOK" ]; then
+                ADDITION=$(jq -nc --arg rt "$RTOK" --arg cid "$RID" --arg csec "$RSEC" \
+                  '{region:"global",is_sharepoint:false,use_online_api:true,api_url_address:"https://api.oplist.org/onedrive/renewapi",client_id:$cid,client_secret:$csec,redirect_uri:"https://api.oplist.org/onedrive/callback",refresh_token:$rt,site_id:"",chunk_size:5}')
+                BODY=$(jq -nc --arg add "$ADDITION" \
+                  '{mount_path:"/onedrive",driver:"Onedrive",cache_expiration:30,status:"work",order:0,addition:$add}')
+                if curl -s -X POST http://127.0.0.1:5244/api/admin/storage/create \
+                     -H "Authorization: $TOKEN" -H 'Content-Type: application/json' -d "$BODY" >/dev/null \
+                   && curl -s -X POST http://127.0.0.1:5244/api/fs/list \
+                        -H "Authorization: $TOKEN" -H 'Content-Type: application/json' \
+                        -d '{"path":"/onedrive","page":1,"per_page":10}' | jq -e '.code == 200' >/dev/null; then
+                  echo "OpenList OneDrive storage provisioned"
+                  tar -I 'zstd -3 -T0' -cf /tmp/openlist-data.tar.zst -C /opt/openlist . \
+                    && rclone copyto /tmp/openlist-data.tar.zst dropbox:self-hosted/openlist-data.tar.zst -vv \
+                    && rm -f /tmp/openlist-data.tar.zst \
+                    || echo "::warning::provision persist failed"
+                else
+                  echo "::warning::OpenList storage provisioning failed, 302 链路将回退 direct"
+                fi
+              else
+                echo "::warning::rclone.conf 缺少 onedrive client_id/refresh_token，跳过自动初始化"
+              fi
+            fi
+          }
+          main || echo "::warning::install openlist failed, 302 链路将回退 direct"
+      - name: "Notify: OpenList 凭据（改密时）"
+        # 独立成步 + always()：install openlist 主体中途失败时改密动作可能已完成，
+        # 凭据不能因后续步骤中断而丢（规范 · 接线）。只有真写过 pw-note 才发。
+        if: ${{ always() && env.PLAYBACK_MODE_INPUT != 'direct' }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_BOT_TOKEN_ALERT: ${{ secrets.TELEGRAM_BOT_TOKEN_ALERT }}
+          TELEGRAM_CHAT_ID_ALERT: ${{ secrets.TELEGRAM_CHAT_ID_ALERT }}
+          TG_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          VD: ${{ secrets.VD }}
+        run: |
+          set -uo pipefail
+          [ -s /tmp/openlist-pw-note ] || { echo "本轮未改密，不发送凭据通知"; exit 0; }
+          # 真源只在 step 顶层 source 一次（规范 · 通知函数的正确接法）
+          source "${GITHUB_WORKSPACE}/.github/scripts/telegram/tg_notify.sh"
+          PW_KIND=$(cut -d: -f1 /tmp/openlist-pw-note)
+          PW_VAL=$(cut -d: -f2- /tmp/openlist-pw-note)
+          case "$PW_KIND" in
+            random)  PW_DESC="OPENLIST_ADMIN_PASSWORD 未配置 · 异常兜底 · 本轮已随机生成";;
+            reset)   PW_DESC="库内密码与 secret 不一致 · 已纠正回 secret 值";;
+            invalid) PW_DESC="OpenList 登录态异常 · 本轮已尝试重置但仍未生效，请查看运行日志";;
+            *)       PW_DESC="已变更";;
+          esac
+          # secret 是唯一长期真相源：本条密码仅本轮有效（oe 后台人工改密在 token
+          # 吊销后无法回传持久化，随 run 结束消失）
+          PW_MSG=""
+          tg_add_title PW_MSG "🔐 OpenList 凭据"
+          tg_add_kv PW_MSG "场景" "⚠️ $PW_DESC · 本条仅本轮有效"
+          tg_add_path PW_MSG "用户名" "admin"
+          tg_add_path PW_MSG "密码" "$PW_VAL"
+          # 入口是**链接** → tg_add_link（自动转义，<code> 不可点）
+          tg_add_link PW_MSG "入口" "https://oe.${VD}.eu.org" "OpenList 后台"
+          tg_add_note PW_MSG "长期有效密码 = OPENLIST_ADMIN_PASSWORD · 下轮自动恢复为它 · 本条不会出现在公开日志"
+          tg_add_footer PW_MSG
+          # 2026-11-18 档位收紧（规范 · 档位判定）：入口与凭据属常态信号 → 普通档
+          send_tg "$PW_MSG" \
+            && echo "已通过 TG 私信发送 OpenList 凭据（不落公开日志）" \
+            || echo "::warning::OpenList 凭据 TG 通知发送失败（不影响链路）"
+          shred -u /tmp/openlist-pw-note 2>/dev/null || rm -f /tmp/openlist-pw-note
+
+      - name: probe onedrive shortcuts
+        continue-on-error: true
+        run: |
+          # 只读探测：确认快捷方式(remoteItem)能否被 Graph 跟随、能否取到预授权直链
+          # 不改变任何链路行为，探测失败也不影响本次运行
+          bash "$GITHUB_WORKSPACE/.github/scripts/emby302/od_probe.sh" || echo "::warning::OneDrive 快捷方式探测失败（不影响播放）"
+      - name: start odlink
+        if: env.PLAYBACK_MODE_INPUT != 'direct'
+        run: |
+          main() {
+            # odlink：OpenList 协议兼容的 OneDrive 直链服务。
+            # 网盘根目录下 0-5/backup 全是快捷方式(remoteItem)，OpenList 官方驱动不跟随，
+            # /onedrive/3/... 必然 object not found → 302 直链从不生效、播放静默回源中转。
+            # odlink 对外伪装 OpenList 的 /api/fs/*，对内用 Graph 复刻 rclone 的快捷方式
+            # 跟随（逐段下钻，遇 remoteItem 切到 /drives/{driveId}/items/{itemId}），
+            # 把 @microsoft.graph.downloadUrl 作为 raw_url 交回 ge2o。
+            # 非快捷方式路径与解析失败一律原样转发本机 OpenList，保证零回归。
+            #
+            # 直链源契约写入 /tmp/link-host + /tmp/link-token，供 ge2o 与各处探活统一读取：
+            # odlink 就绪走 :5245，否则退回 OpenList :5244（行为与今天完全一致）。
+            OD_TOKEN=$(openssl rand -hex 16)
+            printf '%s' "$OD_TOKEN" > /tmp/odlink-token
+            chmod 600 /tmp/odlink-token
+            mkdir -p /opt/logs
+            ODLINK_TOKEN="$OD_TOKEN" \
+            ODLINK_PORT=5245 \
+            ODLINK_LOG=/opt/logs/odlink.log \
+            ODLINK_UPSTREAM=http://127.0.0.1:5244 \
+            ODLINK_UPSTREAM_TOKEN=/tmp/openlist-token \
+            ODLINK_ROOT=/onedrive \
+            nohup python3 "$GITHUB_WORKSPACE/.github/scripts/emby302/odlink.py" \
+              > /opt/logs/odlink.out 2>&1 &
+            sleep 3
+            if curl -fsS -m 5 http://127.0.0.1:5245/ping >/dev/null 2>&1; then
+              printf '%s' "http://127.0.0.1:5245" > /tmp/link-host
+              printf '%s' "$OD_TOKEN" > /tmp/link-token
+              echo "odlink 已在 :5245 就绪（快捷方式跟随生效，302 直链源=odlink）"
+            else
+              printf '%s' "http://127.0.0.1:5244" > /tmp/link-host
+              cp /tmp/openlist-token /tmp/link-token 2>/dev/null || printf '' > /tmp/link-token
+              echo "::warning::odlink 未响应，302 直链源退回 OpenList(:5244)"
+            fi
+            chmod 600 /tmp/link-token 2>/dev/null || true
+            tail -5 /opt/logs/odlink.log 2>/dev/null || true
+          }
+          main || {
+            printf '%s' "http://127.0.0.1:5244" > /tmp/link-host
+            cp /tmp/openlist-token /tmp/link-token 2>/dev/null || printf '' > /tmp/link-token
+            echo "::warning::start odlink failed, 302 直链源退回 OpenList"
+          }
+      - name: install emby
+        run: |
+          set -euo pipefail
+          # -E：ERR trap 也进函数（lib.sh 的 require_free_kb / validate_emby_data 失败时同样留原因）
+          set -E
+          # 任何 shell 级异常（最典型：set -u 下的 unbound variable）也要留下失败原因。
+          # 2026-11-13 RESTORED_FROM 崩溃时脚本一行原因都没写，通知只剩「失败位置」，
+          # 主人只能点日志自翻——正是 2026-10-11 明确要求过不要出现的情况。
+          # 脚本主动写的原因优先，trap 只在文件为空时补一行。ERR 带行号；unbound variable
+          # 这类直接终止 shell 的错误不会触发 ERR，所以再用 EXIT 兜底（无行号）。
+          trap 'rc=$?; if [ ! -s /tmp/wf-fail-reason ]; then printf "install emby 脚本异常退出（line %s, code %s）\n" "$LINENO" "$rc" > /tmp/wf-fail-reason; fi' ERR
+          trap 'rc=$?; if [ "$rc" -ne 0 ] && [ ! -s /tmp/wf-fail-reason ]; then printf "install emby 脚本异常退出（code %s）\n" "$rc" > /tmp/wf-fail-reason; fi' EXIT
+          # zstd 用于后续 30GB 级备份包的流式解压
+          # ⚠️ 与 rclone-run 同源的铁律：apt 必须带超时且先探测，绝不裸跑
+          source "$EMBY302_DIR/lib.sh"
+          # 软依赖：装不上不阻断本轮（备份会走兜底路径），只告警
+          ensure_apt_pkg zstd || echo "::warning::zstd 不可用，备份解压将走兜底路径"
+          # 公共函数（磁盘预检 / 归档清理 / Emby 数据校验 / 日志脱敏）统一在 lib.sh
+          # 30GB 级 tarball 解压前先确认空间：解压到一半失败会留下半恢复的残库，
+          # 而残库会被 Emby 当成空库重建，比本轮直接失败更糟
+          # 恢复全链路已改为流式（不落地 tarball），/tmp 只需容下 apt/dpkg 的产物
+          require_free_kb /tmp $((1024 * 1024)) "emby restore preflight"
+          # 认证调用 GitHub API：runner 共享出口 IP 的匿名配额（60 次/h）极易耗尽，
+          # 限流响应里没有 browser_download_url，替换结果为空 → curl 报 "no URL specified" 直接失败
+          EMBY_DEB_URL=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            https://api.github.com/repos/MediaBrowser/Emby.Releases/releases/latest \
+            | grep -oP '"browser_download_url": "\K(.*emby-server-deb.*amd64.deb)(?=")')
+          [ -n "$EMBY_DEB_URL" ] || { echo "::error::未获取到 Emby 最新版下载地址（GitHub API 异常/限流）"; exit 1; }
+          curl -fL --retry 3 -o emby-server.deb "$EMBY_DEB_URL"
+          sudo dpkg -i emby-server.deb
+          
+          # dpkg -i 会自动启动 emby-server，需要先把它停掉，否则 /var/lib/emby 会被锁定无法删除
+          sudo systemctl stop emby-server || true
+
+          # 尝试从备份恢复。恢复必须通过"指定用户 + 媒体库结构 + 真实媒体路径"校验，
+          # 否则直接失败，禁止启动空库。用户名来自 EMBY_USER secret，不写死在仓库里。
+          sudo rm -rf /var/lib/emby
+          sudo mkdir -p /var/lib/emby
+          sudo chown -R emby:emby /var/lib/emby
+          # 图片缓存软链到 /mnt（根分区 ~14GB 放不下 ~30GB 缓存；/mnt 独立分区 ~65GB）
+          sudo mkdir -p /mnt/emby-cache
+          sudo chown emby:emby /mnt/emby-cache
+          sudo ln -sfn /mnt/emby-cache /var/lib/emby/cache
+          BACKUP_NAME="emby-backup.tar.zst"
+
+          # 恢复来源：① 运行期增量目录（最新关键数据，收尾又补过一次）→
+          #           ② OneDrive 全量包 → ③ Dropbox 全量包 → ④ Dropbox 目录。
+          # ⚠️ ① 与 ② **不是"降级"关系而是互补**：全量包是唯一带图片缓存
+          #    （/mnt/emby-cache，tar 用 -h 解引用软链打包）的载体，但它的关键数据往往
+          #    比 live 旧（上一轮收尾之后就没再更新）。所以 ① 成功后 ② 只取 ./cache，
+          #    不碰 data/config/plugins/metadata——绝不拿旧包回滚新数据。
+          #    只有 ① 失败时 ② 才整包恢复。
+          # 关闭图片缓存补齐：仓库变量 EMBY_CACHE_RESTORE=0（省下整包解压那几分钟，
+          #    代价是海报/背景图首轮冷读，wallwarmer 会在运行期重新烤回来）。
+          # 恢复来源必须显式初始化：本步是 set -u，主增量目录读不出来时 RESTORED_FROM 从未被
+          # 赋值，后面任何 "$RESTORED_FROM" 都会让整步直接死在 unbound variable 上——实测
+          # 2026-11-13 OneDrive 大面积 401 时，备份/兜底全链路一步没跑就被这一行打断。
+          RESTORED_FROM=""
+          PRIMARY_LIVE_DEST="${EMBY_BACKUP_DEST:-onedrive:backup/emby/live}"
+          PRIMARY_LIVE_UNREADABLE=0
+          LIVE_DEST="$PRIMARY_LIVE_DEST"
+          LIVE_BYTES=$(rclone size "$LIVE_DEST" --json 2>/dev/null | jq -r '.bytes // 0' || echo 0)
+          if [ "${LIVE_BYTES:-0}" -gt 0 ]; then
+            echo "✅ 发现增量备份目录 $LIVE_DEST（$(( LIVE_BYTES / 1048576 ))MB），尝试恢复关键数据..."
+            require_free_kb /tmp $(( LIVE_BYTES / 1024 + 2 * 1024 * 1024 )) "emby live-restore preflight (/tmp)"
+            rm -rf /tmp/emby-live-restore && mkdir -p /tmp/emby-live-restore
+            # 并发刻意调高：OneDrive 对小文件的逐个请求延迟才是瓶颈，不是带宽——
+            # 实测 8 并发时有 8 个文件同时卡住数分钟（速率掉到 8.7 KiB/s、ETA 3h40m），
+            # 整轮 1044s 里 772s 花在 9 处 ≥20s 的停顿上。提到 16/32 让停顿互相重叠。
+            # （快照原为 2820 个文件 / 95% 是 metadata 小图；增量备份排除
+            #  metadata/library 后只剩 ~160 个文件，并发配置保持不变作余量。）
+            # --onedrive-no-versions 省掉每个文件的版本查询请求。
+            if ! rclone copy "$LIVE_DEST" /tmp/emby-live-restore --fast-list \
+                 --transfers 16 --checkers 32 --low-level-retries 20 \
+                 --onedrive-no-versions -v; then
+              echo "::warning::增量目录 $LIVE_DEST 读取失败（源不可用）"
+              PRIMARY_LIVE_UNREADABLE=1
+              rm -rf /tmp/emby-live-restore
+            else
+              sudo cp -a /tmp/emby-live-restore/. /var/lib/emby/
+              # cp 可能把软链目录替换成真实目录，重建缓存软链，否则缓存写进根分区
+              sudo rm -rf /var/lib/emby/cache
+              sudo ln -sfn /mnt/emby-cache /var/lib/emby/cache
+              sudo chown -R emby:emby /var/lib/emby
+              if validate_emby_data /var/lib/emby; then
+                echo "🎉 增量备份恢复并校验成功（源 $LIVE_DEST，不含图片缓存，冷启动后重新生成）"
+                RESTORED_FROM=live
+                rm -rf /tmp/emby-live-restore
+              else
+                echo "::warning::增量恢复校验不通过（源 $LIVE_DEST），继续尝试全量包..."
+                sudo rm -rf /var/lib/emby/* 2>/dev/null || true
+                sudo ln -sfn /mnt/emby-cache /var/lib/emby/cache
+                rm -rf /tmp/emby-live-restore
+              fi
+            fi
+          fi
+          # 主源「列得出目录、读不出文件」= 云端可读性事故（OneDrive tempauth 大面积 401 正是这种形态）。
+          # 此时不要往更老的兜底上退：onedrive 全量包同源、同样 401；Dropbox 全量包可能已是
+          # 几个月前的旧库，旧库跑一轮并回写主源 = 静默回滚。宁可本轮失败、下一轮重试。
+          if [ -z "$RESTORED_FROM" ] && [ "$PRIMARY_LIVE_UNREADABLE" = "1" ]; then
+            echo "::error::主增量目录 $PRIMARY_LIVE_DEST 存在但读不出来；已阻止旧全量包回滚主源"
+            echo "主增量目录不可读（疑似 OneDrive 下载 401），已阻止旧全量包回滚" > /tmp/wf-fail-reason
+            exit 1
+          fi
+
+          echo "🔍 正在检查 OneDrive 上的压缩备份（含图片缓存，流式解压不落本地盘）..."
+          cleanup_archive_workdir
+          # ⚠️ 这里**绝不能**再写 `RESTORED_FROM=`。此前那一行无条件清空，把上面 live 恢复
+          # 成功的结果抹掉，导致下面的 `if [ -z "$RESTORED_FROM" ]` 恒真 → 每轮都再做一次
+          # 整包流式恢复，**并用旧包把刚恢复的新增量数据覆盖掉**（4 轮日志全部复现）。
+          # 现在：① 与 ② 是互补关系，② 的分支据此判断"只补图缓存"还是"整包恢复"。
+          if rclone lsf onedrive:backup/emby/$BACKUP_NAME 2>/dev/null | grep -q "$BACKUP_NAME"; then
+              BK_BYTES=$(rclone lsl onedrive:backup/emby/$BACKUP_NAME 2>/dev/null | awk '{print $1}')
+              # 图片缓存实际多大只有解压后才知道，所以按"包体 + 预留"动态判定，不写死经验值；
+              # 根分区只承接元数据（缓存已软链到 /mnt），2GB 足够。
+              echo "/mnt 状态: 剩余 $(( $(mnt_free_kb) / 1048576 ))G / VFS 已用 $(( $(dir_used_kb /mnt/vfs/onedrive) / 1048576 ))G"
+              require_free_kb /mnt $(( BK_BYTES / 1024 + MNT_RESERVE_KB )) "emby cache extract preflight (/mnt)"
+              require_free_kb /var/lib/emby $((2 * 1024 * 1024)) "emby data extract preflight (root)"
+              if [ "$RESTORED_FROM" = "live" ]; then
+                  # live 已经把关键数据恢复到最新，全量包唯一的增量价值就是图片缓存
+                  # （/mnt/emby-cache，live 明确不含它）。tar 只取 ./cache 一个成员，
+                  # 不碰 data/config/plugins/metadata/顶层文件——否则等于把新数据回滚。
+                  # zstd 不支持随机访问，整条流仍要解压一遍，省不掉那几分钟，但至少不丢数据。
+                  if [ "${EMBY_CACHE_RESTORE:-1}" = "0" ]; then
+                      echo "⏭️ 关键数据已由增量恢复；图片缓存恢复已关闭（EMBY_CACHE_RESTORE=0）"
+                  else
+                      echo "✅ 关键数据已由增量恢复，全量包只补图片缓存..."
+                      # 解到 /mnt 下的临时目录再 mv 就位：tar 里的成员名是 ./cache，
+                      # 直接解到 /mnt/emby-cache 会多出一层；而解到 /var/lib/emby 又可能
+                      # 被 tar 把 cache 软链替换成真目录、把缓存写进根分区（≈14GB）。
+                      # mv 在同一文件系统内是 rename，不额外占空间。
+                      CACHE_TMP=/mnt/emby-cache-restore
+                      sudo rm -rf "$CACHE_TMP" && sudo mkdir -p "$CACHE_TMP"
+                      if rclone cat onedrive:backup/emby/$BACKUP_NAME | sudo tar -I zstd -xf - -C "$CACHE_TMP" ./cache \
+                         && [ -d "$CACHE_TMP/cache" ]; then
+                          sudo rm -rf /mnt/emby-cache
+                          sudo mv "$CACHE_TMP/cache" /mnt/emby-cache
+                          sudo chown -R emby:emby /mnt/emby-cache
+                          # 软链若被上一步的 cp/解压动过，这里再钉一次（幂等）
+                          sudo ln -sfn /mnt/emby-cache /var/lib/emby/cache
+                          echo "🎉 图片缓存已从全量包补齐（关键数据未被覆盖）"
+                      else
+                          echo "::warning::未取到图片缓存（包内无 ./cache 或解压失败）——关键数据已就位，缓存按需重建"
+                      fi
+                      sudo rm -rf "$CACHE_TMP"
+                  fi
+              elif rclone cat onedrive:backup/emby/$BACKUP_NAME | sudo tar -I zstd -xf - -C /var/lib/emby/ && sudo chown -R emby:emby /var/lib/emby && validate_emby_data /var/lib/emby; then
+                  echo "🎉 OneDrive 备份流式恢复并校验成功（增量不可用，整包恢复）"
+                  RESTORED_FROM=onedrive
+              else
+                  echo "::warning::OneDrive 流式恢复失败，尝试 Dropbox 兜底..."
+                  sudo rm -rf /var/lib/emby/* 2>/dev/null || true
+              fi
+          fi
+          # Dropbox 兜底同样走流式：30GB 级 tarball 一旦落到 /tmp（根分区 ≈14GB）必然撑爆，
+          # 所以与 OneDrive 一级保持同一形态——rclone cat 直接管道进 tar，全程不落本地盘。
+          if [ -z "$RESTORED_FROM" ] && rclone lsf dropbox:self-hosted/$BACKUP_NAME 2>/dev/null | grep -q "$BACKUP_NAME"; then
+              BK_BYTES=$(rclone lsl dropbox:self-hosted/$BACKUP_NAME 2>/dev/null | awk '{print $1}')
+              if [ -z "${BK_BYTES:-}" ] || [ "$BK_BYTES" -le 0 ]; then
+                  echo "❌ emby extract preflight: unable to calculate archive size" >&2
+                  exit 1
+              fi
+              echo "Dropbox 备份大小: $(( BK_BYTES / 1048576 ))MB"
+              echo "/mnt 状态: 剩余 $(( $(mnt_free_kb) / 1048576 ))G / VFS 已用 $(( $(dir_used_kb /mnt/vfs/onedrive) / 1048576 ))G"
+              require_free_kb /mnt $(( BK_BYTES / 1024 + MNT_RESERVE_KB )) "emby cache extract preflight (/mnt)"
+              require_free_kb /var/lib/emby $((2 * 1024 * 1024)) "emby data extract preflight (root)"
+              echo "✅ 发现 Dropbox 备份，流式解压..."
+              if rclone cat dropbox:self-hosted/$BACKUP_NAME | sudo tar -I zstd -xf - -C /var/lib/emby/ \
+                 && sudo chown -R emby:emby /var/lib/emby && validate_emby_data /var/lib/emby; then
+                  echo "🎉 Dropbox 压缩备份流式恢复并校验成功"
+                  RESTORED_FROM=dropbox
+              else
+                  echo "::warning::Dropbox 流式恢复失败，继续尝试目录级恢复..."
+                  sudo rm -rf /var/lib/emby/* 2>/dev/null || true
+              fi
+              cleanup_archive_workdir
+          fi
+          if [ -z "$RESTORED_FROM" ]; then
+              cleanup_archive_workdir
+              echo "⚠️ 未发现压缩备份，尝试从 Dropbox 目录备份恢复..."
+              # 目录级恢复无法流式（必须先落到本地目录），所以按远端体量预检 /tmp：
+              # 根分区 ≈14GB 容不下 30GB 级缓存，宁可明确失败，也不要等磁盘撑爆后再炸。
+              DIR_BYTES=$(rclone size dropbox:self-hosted/emby --json 2>/dev/null | jq -r '.bytes // 0' || echo 0)
+              if [ -z "${DIR_BYTES:-}" ] || [ "$DIR_BYTES" -le 0 ]; then
+                  echo "❌ emby dir-restore preflight: unable to calculate remote size" >&2
+                  exit 1
+              fi
+              require_free_kb /tmp $(( DIR_BYTES / 1024 + 1024 * 1024 )) "emby dir-restore preflight (/tmp)"
+              RESTORE_DIR=/tmp/emby-dir-restore
+              rm -rf "$RESTORE_DIR"
+              mkdir -p "$RESTORE_DIR"
+              rclone copy dropbox:self-hosted/emby "$RESTORE_DIR" -vv
+              sudo rm -rf /var/lib/emby/*
+              sudo cp -a "$RESTORE_DIR"/. /var/lib/emby/
+              # 上面的 rm -rf 会把 cache 软链本身也删掉；不重建，Emby 就会把缓存写进根分区
+              sudo rm -rf /var/lib/emby/cache
+              sudo ln -sfn /mnt/emby-cache /var/lib/emby/cache
+              sudo chown -R emby:emby /var/lib/emby
+              rm -rf "$RESTORE_DIR"
+              validate_emby_data /var/lib/emby
+              echo "🎉 Dropbox 目录备份恢复并校验成功"
+          fi
+          
+          echo "==========/var/lib/emby==========="
+          ls -la /var/lib/emby
+      - name: clear cache/state (可选)
+        # 手动触发的清理开关（clear_emby_cache / clear_warm_state），定时/watch 触发时
+        # inputs 为空、条件不成立、整步跳过。时机在 restore 之后、Emby 启动之前：
+        # restore 会把备份里的缓存与统计铺回来，所以必须在其后清，否则等于没清。
+        if: inputs.clear_emby_cache == true || inputs.clear_warm_state == true
+        run: |
+          if [ "${{ inputs.clear_emby_cache }}" = "true" ]; then
+            # 连目录一起删再重建，确保子目录一个不剩；属主保持 emby:emby
+            sudo rm -rf /mnt/emby-cache
+            sudo mkdir -p /mnt/emby-cache
+            sudo chown emby:emby /mnt/emby-cache
+            echo "🧹 /mnt/emby-cache 已清空（图片缓存从零开始，本轮收尾备份会同步变小）"
+          fi
+          if [ "${{ inputs.clear_warm_state }}" = "true" ]; then
+            sudo rm -f /var/lib/emby/warm-state.json
+            echo "🧹 预热统计 warm-state.json 已清空（档位从头统计；回看预热列表一并清空，本轮 wallwarmer 会重新记录档位）"
+          fi
+      - name: run emby
+        run: |
+          main() {
+            # API 密钥自愈：恢复出的库里若没有 secret 密钥对应的登录态（历史教训：
+            # Tokens_2 里的记录被登出/迁移后置 IsActive=0，playlog 反查/预热/优雅停机
+            # 会全程 401，播放通知片名显示"未知"），启动 Emby 前把它写回 Tokens_2 并
+            # 激活——以一台专属设备的登录态存在，幂等可重跑。失败不阻塞启动。
+            KEY="${{ secrets.EMBY_API_TOKEN }}"
+            DB=/var/lib/emby/data/authentication.db
+            if [ -n "$KEY" ] && [ -f "$DB" ]; then
+              # ⚠️ apt 必须带超时（同 rclone-run 铁律）：镜像源不可达会挂住并吃掉整轮预算
+              which sqlite3 >/dev/null 2>&1 || timeout 300 sudo apt-get install -y -qq sqlite3 >/dev/null 2>&1 || true
+              ESC=${KEY//\'/\'\'}
+              if sudo sqlite3 "$DB" "PRAGMA foreign_keys=ON; BEGIN;
+                INSERT INTO Devices2 (ReportedDeviceId, ReportedName, CustomName)
+                  SELECT 'emby302-workflow', 'emby302 workflow', 'workflow'
+                  WHERE NOT EXISTS (SELECT 1 FROM Devices2 WHERE ReportedDeviceId='emby302-workflow');
+                INSERT INTO Tokens_2 (AccessToken, DeviceId, AppName, AppVersion, UserId, IsActive, DateCreatedInt, DateLastActivityInt)
+                  SELECT '$ESC',
+                         (SELECT Id FROM Devices2 WHERE ReportedDeviceId='emby302-workflow'),
+                         'emby302 workflow', '1.0',
+                         COALESCE((SELECT UserId FROM Tokens_2 WHERE IsActive=1 AND UserId IS NOT NULL
+                                   ORDER BY DateLastActivityInt DESC LIMIT 1), 1),
+                         1, strftime('%s','now'), strftime('%s','now')
+                  WHERE NOT EXISTS (SELECT 1 FROM Tokens_2 WHERE AccessToken='$ESC');
+                UPDATE Tokens_2 SET IsActive=1 WHERE AccessToken='$ESC';
+                COMMIT;" 2>/dev/null; then
+                echo "🔑 Emby API 密钥已对齐（Tokens_2 专属登录态，幂等；密钥内容不打印）"
+              else
+                echo "::warning::Emby API 密钥自愈失败（schema 不符？），反查/预热/停机可能 401"
+              fi
+            fi
+
+            sudo nohup /opt/emby-server/bin/emby-server > /opt/logs/emby-console.log 2>&1 &
+            # ---- 海报原图后台补回（不阻塞开机，机制见 docs/emby.md §8）----
+            # 核心恢复刻意不含 metadata/library（~1GB / 2600+ 文件，会把开机拖慢 17 分钟）；
+            # 上一轮已把原图单独归档到 onedrive:backup/emby/images，这里在 Emby 起来之后
+            # 由后台补缺：先下到 /tmp 再 sudo cp -rn（只补缺、不覆盖本轮 Emby 新写的），
+            # 约 10~17 分钟；首次部署云端无归档时自动跳过。失败只告警：海报永远可以由
+            # Emby 重新生成，不影响播放。
+            cat > /opt/emby_img_restore.sh <<'IR_EOF'
+          #!/bin/bash
+          # 海报原图后台补回。任何失败都只告警：原图可由 Emby 重新生成，绝不影响播放。
+          set -u
+          RST=/tmp/emby-images-restore
+          DST=/var/lib/emby/metadata/library
+          rm -rf "$RST" && mkdir -p "$RST"
+          if ! rclone copy "onedrive:backup/emby/images" "$RST" --fast-list \
+               --transfers 16 --checkers 32 --low-level-retries 20 \
+               --onedrive-no-versions --ignore-existing -v; then
+            echo "::warning::海报原图下载失败（不影响播放，Emby 会按需重新生成）"
+            rm -rf "$RST"; exit 0
+          fi
+          if [ -z "$(ls -A "$RST" 2>/dev/null)" ]; then
+            echo "云端尚无图像归档（首次部署），跳过——海报由 Emby 按需重新生成"
+            rm -rf "$RST"; exit 0
+          fi
+          sudo mkdir -p "$DST"
+          # cp -rn = 递归 + 不覆盖已存在文件：本轮 Emby 新写的图（可能更新）优先保留
+          if sudo cp -rn -a "$RST/." "$DST/" 2>/dev/null || sudo cp -rn -r "$RST/." "$DST/"; then
+            sudo chown -R emby:emby "$DST" 2>/dev/null || true
+            N=$(sudo find "$DST" -type f 2>/dev/null | wc -l | tr -d ' ')
+            echo "✅ 海报原图补回完成：本地现有 $N 个文件 $(date '+%F %T')"
+          else
+            echo "::warning::海报原图补回失败（本地写入失败）——海报由 Emby 按需重新生成，不影响播放"
+          fi
+          rm -rf "$RST"
+          IR_EOF
+            chmod +x /opt/emby_img_restore.sh
+            nohup bash /opt/emby_img_restore.sh > /opt/logs/img-restore.log 2>&1 &
+            # 只有 install emby 阶段完成了数据完整性校验，才允许后续备份步骤执行。
+            touch /tmp/EMBY_READY_FOR_BACKUP
+          }
+          main
+      - name: install ge2o
+        if: env.PLAYBACK_MODE_INPUT != 'direct'
+        run: |
+          main() {
+            mkdir -p /opt/ge2o
+            ASSET_URL=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" https://api.github.com/repos/AmbitiousJun/go-emby2openlist/releases/latest \
+              | grep -o '"browser_download_url": *"[^"]*ge2o-linux_amd64"' | head -1 | cut -d'"' -f4 || true)
+            if [ -n "$ASSET_URL" ] && curl -fsSL -o /opt/ge2o/ge2o "$ASSET_URL"; then
+              chmod +x /opt/ge2o/ge2o
+            fi
+            if [ ! -x /opt/ge2o/ge2o ]; then
+              echo "::warning::ge2o binary unavailable, 302 链路将回退 direct"
+              return 0
+            fi
+
+            # 直链源统一读 start odlink 写入的契约：odlink(:5245) 优先，否则 OpenList(:5244)
+            OPENLIST_HOST=$(cat /tmp/link-host 2>/dev/null || echo "http://127.0.0.1:5244")
+            OPENLIST_TOKEN=$(cat /tmp/link-token 2>/dev/null || echo "")
+            echo "ge2o 直链源: $OPENLIST_HOST"
+            APISECRET=$(openssl rand -hex 16)
+          cat > /opt/ge2o/config.yml <<GE2O_EOF
+          emby:
+            host: http://127.0.0.1:8096
+            # ⚠️ 不要配 mount-path：它会先剥掉 Emby 路径的 /onedrive 前缀，
+            # 导致 emby2openlist 映射（/onedrive:/onedrive）永不命中——
+            # 首选路径变成 /3/...（storage not found），兜底重试又丢掉网盘里的
+            # 二级目录 /3，/onedrive/... 必然 object not found，只能回源中转。
+            # rclone 挂载根与 OpenList 存储根都指向网盘根，两侧路径原样一致，
+            # 保持 /onedrive 前缀不剥、靠映射原样替换才是正确换算。
+            episodes-unplay-prior: false
+            resort-random-items: false
+            proxy-error-strategy: origin
+            # 图片质量：100 = 请求原图（上游默认值，也是本仓库历史取值）。
+            # 海报墙/详情页背景图都要经隧道传，原图字节数明显更大；上游建议区间 70~90。
+            # 提为仓库变量 EMBY_IMAGES_QUALITY 便于试值，不改代码即可回退到 100。
+            images-quality: ${EMBY_IMAGES_QUALITY:-100}
+            download-strategy: 403
+          openlist:
+            host: $OPENLIST_HOST
+            token: $OPENLIST_TOKEN
+          video-preview:
+            enable: false
+          path:
+            emby2openlist:
+              - /onedrive:/onedrive
+          cache:
+            enable: true
+            expired: 1d
+          ssl:
+            enable: false
+          log:
+            disable-color: true
+          ge2o:
+            api-secret: $APISECRET
+            web:
+              disable: true
+          GE2O_EOF
+
+            cd /opt/ge2o
+            GIN_MODE=release nohup ./ge2o > /opt/logs/ge2o.log 2>&1 &
+            sleep 3
+            if curl -fsS -m 5 http://127.0.0.1:8095/emby/System/Info/Public >/dev/null 2>&1; then
+              echo "ge2o is up on :8095"
+            else
+              echo "::warning::ge2o not responding yet, 健康检查会决定最终模式"
+            fi
+          }
+          main || echo "::warning::install ge2o failed, 302 链路将回退 direct"
+      - name: run cloudflared
+        # ⚠️ 这个 run 块已接近 GitHub 的 21000 字符表达式上限：块内只要含 ${{ }}，
+        # 整块文本都会按"表达式模板"整体校验，超限直接判 workflow 非法。
+        # secrets 一律经 step 级 env 注入、块内只引用 $VAR，让 run 块保持纯字面量。
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # tg_notify.sh 发送层读 TELEGRAM_*（TG_* 为历史名，发送层有别名回退）；
+          # 2026-09-05 审计发现 watchdog/启动通知因只注入 TG_* 而静默丢失，故双名并注
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # 告警档凭据（tier=alert 直达告警 bot @SaberFuckBot，无回落）
+          TELEGRAM_BOT_TOKEN_ALERT: ${{ secrets.TELEGRAM_BOT_TOKEN_ALERT }}
+          TELEGRAM_CHAT_ID_ALERT: ${{ secrets.TELEGRAM_CHAT_ID_ALERT }}
+          EMBY_API_KEY: ${{ secrets.EMBY_API_TOKEN }}
+          TG_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          source "$EMBY302_DIR/lib.sh"
+          # 取值统一去空白转小写，仓库变量写成 "Direct" / "DIRECT" 也能识别
+          MODE=$(printf '%s' "${PLAYBACK_MODE_INPUT:-302}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+          case "$MODE" in
+            302|direct) ;;
+            *) echo "::warning::未知的播放模式 '$MODE'（EMBY_PLAYBACK_MODE），按 302 处理"; MODE="302";;
+          esac
+          # 探针诊断专用脱敏：比 lib.sh 的归档脱敏更严格，媒体路径也一并脱敏——
+          # 探针输出里会带真实的 /onedrive/... 库路径，不能进公开日志
+          redact_pub() {
+            sed -E 's/api_key=[^& "]*/api_key=[redacted]/g; s#https?://[^ ",}]*#<url>#g; s#/onedrive/[^,"}]*#<path>#g'
+          }
+          if [ "$MODE" = "302" ]; then
+            # 直链映射探针：取一个媒体库根目录（/onedrive/...），用同路径直查直链源 fs/get。
+            # ge2o 路径换算断了会静默回源（播放一直显示"中转"），这里在启动时就暴露。
+            # ⚠️ 必须重试：本步骤紧跟在 `run emby` 之后只有几秒，而 Emby 的 API 在它自己
+            #    启动完成前会返回空体/非 JSON。此前只采一次、无重试 → 取空时整段映射探针
+            #    被静默跳过，通知里却仍报"取链自检 ✅ 通过"（实测 run 34720938292）。
+            MEDIA_DIR=""
+            for i in 1 2 3 4 5 6; do
+              MEDIA_DIR=$(curl -s -m 8 "http://127.0.0.1:8096/emby/Library/VirtualFolders?api_key=$EMBY_API_KEY" \
+                | jq -r '[.[].Locations[]?] | map(select(startswith("/onedrive"))) | .[0] // empty' 2>/dev/null || true)
+              [ -n "$MEDIA_DIR" ] && break
+              echo "媒体库目录尚未就绪（第 ${i}/6 次），10s 后重试"
+              sleep 10
+            done
+            echo "直链映射探针: ${MEDIA_DIR:+已取到媒体库目录}"
+            [ -n "$MEDIA_DIR" ] || echo "::warning::取不到媒体库目录（Emby 未就绪？）——本轮直链映射自检将跳过，通知按「未检测」上报"
+            OK=0
+            # MAP_PROBED=0 表示"一次探针都没打出去"，必须与"打了且通过"区分开，
+            # 否则空库/未就绪会被当成健康（此前 MAP_OK 初值 1 就是这个坑）
+            MAP_PROBED=0
+            for i in 1 2 3; do
+              # 探活必须打 ge2o 实际在用的那个源（odlink:5245 优先，否则 OpenList:5244），
+              # 否则会出现"探活通过、但 ge2o 仍在绕 OpenList"的假健康
+              TOK=$(link_token)
+              LINK_HOST=$(link_host)
+              MAP_OK=1
+              if [ -n "$TOK" ] && [ -n "$MEDIA_DIR" ]; then
+                MAP_PROBED=1
+                RESP=$(curl -s -m 10 -X POST ${LINK_HOST}/api/fs/get \
+                  -H "Authorization: $TOK" -H 'Content-Type: application/json' \
+                  -d "$(jq -nc --arg p "$MEDIA_DIR" '{path:$p}')")
+                GC=$(printf '%s' "$RESP" | jq -r '.code // 0' 2>/dev/null || echo 0)
+                [ "$GC" = "200" ] || { MAP_OK=0; echo "直链映射自检失败: fs/get code=$GC msg=$(printf '%s' "$RESP" | jq -r '.message // empty' 2>/dev/null | redact_pub | head -c 200)"; }
+              fi
+              if curl -fsS -m 5 http://127.0.0.1:8095/emby/System/Info/Public >/dev/null 2>&1 \
+                 && [ -n "$TOK" ] \
+                 && [ "$MAP_OK" = "1" ] \
+                 && curl -s -m 5 -X POST ${LINK_HOST}/api/fs/list \
+                      -H "Authorization: $TOK" -H 'Content-Type: application/json' \
+                      -d "$(jq -nc --arg p "${MEDIA_DIR:-/onedrive}" '{path:$p,page:1,per_page:1}')" \
+                    | jq -e '.code == 200' >/dev/null 2>&1; then
+                OK=1
+                break
+              fi
+              sleep 10
+            done
+            if [ "$OK" != "1" ]; then
+              echo "::warning::302 chain unhealthy, falling back to direct mode"
+              echo "--- OpenList fs/list 诊断 ---"
+              curl -s -X POST ${LINK_HOST}/api/fs/list \
+                -H "Authorization: $TOK" -H 'Content-Type: application/json' \
+                -d '{"path":"/onedrive","page":1,"per_page":3}' 2>/dev/null \
+                | jq -c '{code: .code, msg: .message, total: (.data.total // 0)}' 2>/dev/null || true
+              # 映射诊断：fs/get 报错原因 + 同目录 fs/list 对照（区分"get 语义问题"和"子树整体不可达"）
+              if [ -n "$MEDIA_DIR" ]; then
+                echo "--- 直链映射诊断（脱敏）---"
+                curl -s -m 10 -X POST ${LINK_HOST}/api/fs/get \
+                  -H "Authorization: $TOK" -H 'Content-Type: application/json' \
+                  -d "$(jq -nc --arg p "$MEDIA_DIR" '{path:$p}')" 2>/dev/null \
+                  | jq -c '{code: .code, msg: .message}' 2>/dev/null | redact_pub || true
+                curl -s -m 10 -X POST ${LINK_HOST}/api/fs/list \
+                  -H "Authorization: $TOK" -H 'Content-Type: application/json' \
+                  -d "$(jq -nc --arg p "$MEDIA_DIR" '{path:$p,page:1,per_page:1}')" 2>/dev/null \
+                  | jq -c '{code: .code, msg: .message, total: (.data.total // 0)}' 2>/dev/null | redact_pub || true
+              fi
+              MODE="direct"
+            fi
+          fi
+          echo "$MODE" > /tmp/PLAYBACK_MODE
+          echo "PLAYBACK_MODE=$MODE" >> "$GITHUB_ENV"
+          echo "Playback mode: $MODE"
+          # 实时通知：模式决策后立刻推送 Telegram（不等运行结束）。
+          # 汇总 302 链路的关键信息：直链源、快捷方式解析、取链自检结果——
+          # 一条消息即可判断本轮直链是否真的可用。
+          LINK_SRC=$(cat /tmp/link-host 2>/dev/null || echo "-")
+          # 文案面向非技术读者：不出现服务代号/端口/internal 术语，值一律中文结论
+          case "$LINK_SRC" in
+            *5245) SRC_NAME="OneDrive 原生直链 · 可跟随网盘快捷方式";;
+            *5244) SRC_NAME="OpenList · 备用取链通道";;
+            *)     SRC_NAME="自定义源（${LINK_SRC:-未启用}）";;
+          esac
+          OD_STATS=$(curl -s -m 5 http://127.0.0.1:5245/stats 2>/dev/null || true)
+          OD_READY=$(printf '%s' "$OD_STATS" | jq -r '.ready // empty' 2>/dev/null || true)
+          OD_SC=$(printf '%s' "$OD_STATS" | jq -r '.shortcuts // 0' 2>/dev/null || echo 0)
+          if [ "$OD_READY" = "true" ]; then
+            OD_LINE="已解析 ${OD_SC} 个 · 已自动跟随换成真实直链"
+          else
+            OD_LINE="未启用 · 由 OpenList 代取直链"
+          fi
+          # 取链自检：媒体库目录能否换算出直链。
+          # ⚠️ 必须区分"打了探针且通过"和"根本没打探针"——后者报 ✅ 是假健康，
+          # 会让 watchdog 的同类检查一起失效（此前 MAP_OK 初值 1 就是这个坑）。
+          # 降级到 direct 时这项本来就不适用，别写成"未检测"让人以为是故障。
+          MAP_DEGRADED=0
+          if [ "$MODE" != "302" ]; then
+            MAP_CN="不适用（本轮为中转模式）"
+          elif [ "${MAP_PROBED:-0}" != "1" ]; then
+            MAP_CN="未检测（Emby 未就绪，本轮没打探针）"
+            MAP_DEGRADED=1
+          else
+            case "${MAP_OK:-?}" in
+              1) MAP_CN="✅ 通过";;
+              *) MAP_CN="❌ 未通过（已回退）"; MAP_DEGRADED=1;;
+            esac
+          fi
+          case "$MODE" in
+            302) MODE_CN="302 直链 · 播放器直连网盘";;
+            direct) MODE_CN="中转 · 视频经服务器转发";;
+            *) MODE_CN="$MODE";;
+          esac
+          # 统一 HTML 通知 + 统一收尾区（tg_notify.sh，checkout 后可用）
+          source "${GITHUB_WORKSPACE}/.github/scripts/telegram/tg_notify.sh"
+          START_MSG=""
+          # 状态图标随结论降级（规范 · 状态图标）：取链自检未通过/未检测时标题不能还是
+          # 「启动成功」的口吻。细节照旧下沉到 kv（规范 · 结果通知），标题只换图标、不塞原因
+          if [ "$MAP_DEGRADED" = "1" ]; then
+            tg_add_title START_MSG "⚠️ Emby 服务启动"
+          else
+            tg_add_title START_MSG "📺 Emby 服务启动"
+          fi
+          tg_add_kv START_MSG "模式" "$MODE_CN"
+          tg_add_kv START_MSG "直链源" "$SRC_NAME"
+          tg_add_kv START_MSG "网盘快捷方式" "$OD_LINE"
+          tg_add_kv START_MSG "取链自检" "$MAP_CN"
+          tg_add_kv START_MSG "时间" "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M（东八区）')"
+          # 说明行（tg_add_note，段前空行）："网盘快捷方式"不是通用词，补一句人话解释
+          tg_add_note START_MSG "网盘快捷方式 = 网盘里指向别处文件的 .url 文件；本服务会自动跟随它换成可直接播放的链接"
+          tg_add_footer START_MSG
+          echo "TG(启动): 已构建统一版式消息"
+          # 2026-11-18 档位收紧（规范 · 档位判定）：启动成功 / 启动降级（取链自检
+          # 未通过但服务在）都是常态运行信号 → 普通档
+          send_tg "$START_MSG" || true
+
+          if [ "$MODE" = "302" ]; then
+            nohup cloudflared tunnel run --url http://127.0.0.1:8095 e > /opt/logs/cloudflared.log 2>&1 &
+          else
+            nohup cloudflared tunnel run --url http://127.0.0.1:8096 e > /opt/logs/cloudflared.log 2>&1 &
+          fi
+
+          # 运行中 watchdog：ge2o 存活每分钟一次，连续 3 次失败自动回退 direct
+          cat > /opt/watchdog.sh <<'WD_EOF'
+          #!/bin/bash
+          # 统一通知发送层（回退通知用；TG_RUN_* 经 step env 透传）
+          source "${GITHUB_WORKSPACE}/.github/scripts/telegram/tg_notify.sh"
+          FAIL=0
+          TICK=0
+          MAP_WARNED=0
+          while true; do
+            sleep 60
+            TICK=$((TICK + 1))
+            MODE=$(cat /tmp/PLAYBACK_MODE 2>/dev/null || echo direct)
+            [ "$MODE" = "direct" ] && continue
+            TOK=$(cat /tmp/link-token 2>/dev/null || true)
+            LINK_HOST=$(cat /tmp/link-host 2>/dev/null || echo "http://127.0.0.1:5244")
+            MAP_OK=1
+            if [ -n "$TOK" ] && [ -n "$MEDIA_DIR" ]; then
+              # 映射探针每 5 分钟一次，不是每分钟：它每次都要 odlink 真打一次 Graph 列目录，
+              # 每分钟一次等于整轮白烧 ~300 次 Graph 调用，还会把 odlink.log 整段淹掉
+              # （实测 tail -60 出来 60 行全是这条探针）。ge2o 存活探针仍保持每分钟——
+              # 那才是需要快速发现的一类故障。
+              if [ $(( TICK % 5 )) -eq 1 ]; then
+                GC=$(curl -s -m 10 -X POST ${LINK_HOST}/api/fs/get \
+                       -H "Authorization: $TOK" -H 'Content-Type: application/json' \
+                       -d "$(jq -nc --arg p "$MEDIA_DIR" '{path:$p}')" \
+                     | jq -r '.code // 0' 2>/dev/null || echo 0)
+                [ "$GC" = "200" ] || MAP_OK=0
+              fi
+            elif [ "$MAP_WARNED" = "0" ]; then
+              # 不能静默降级：MEDIA_DIR 为空时映射探针整段跳过，watchdog 只剩
+              # "ge2o 活着 + 根目录 fs/list"（后者由 odlink 本地应答、不过 Graph），
+              # 映射断了根本发现不了。至少要在日志里留一句。
+              MAP_WARNED=1
+              echo "$(date '+%F %T') 映射探针不可用（MEDIA_DIR 为空）——本轮只探 ge2o 存活，映射断裂不会被发现"
+            fi
+            # 先单独探 ge2o 存活（原 && 链短路导致失败行分不清是哪一环挂了）
+            GE2O_OK=0
+            curl -fsS -m 5 http://127.0.0.1:8095/emby/System/Info/Public >/dev/null 2>&1 && GE2O_OK=1
+            if [ "$GE2O_OK" = "1" ] \
+               && [ -n "$TOK" ] \
+               && [ "$MAP_OK" = "1" ] \
+               && curl -s -m 5 -X POST ${LINK_HOST}/api/fs/list \
+                    -H "Authorization: $TOK" -H 'Content-Type: application/json' \
+                    -d "$(jq -nc --arg p "${MEDIA_DIR:-/onedrive}" '{path:$p,page:1,per_page:1}')" \
+                  | jq -e '.code == 200' >/dev/null 2>&1; then
+              FAIL=0
+            else
+              FAIL=$((FAIL+1))
+              # 失败现场快照：ge2o 存活 + odlink graph.err 累计值（区分限流/断链/服务挂）
+              WD_STATS=$(curl -s -m 5 http://127.0.0.1:5245/stats 2>/dev/null || true)
+              WD_GERR=$(printf '%s' "$WD_STATS" | jq -r '.graph.err // "?"' 2>/dev/null || echo "?")
+              [ -n "$WD_GERR" ] || WD_GERR="?"
+              echo "$(date '+%F %T') 302 health fail #$FAIL map_ok=$MAP_OK ge2o_ok=$GE2O_OK graph_err=$WD_GERR"
+            fi
+            if [ "$FAIL" -ge 3 ]; then
+              echo "302 unhealthy -> switching to direct"
+              pkill -f "cloudflared tunnel run" 2>/dev/null
+              sleep 3
+              nohup cloudflared tunnel run --url http://127.0.0.1:8096 e > /opt/logs/cloudflared-direct.log 2>&1 &
+              echo direct > /tmp/PLAYBACK_MODE
+              # 统一 HTML 通知 + 统一收尾区（TG_RUN_URL 由 step env 透传，时长走 /proc/1 兜底）
+              WD_MSG=""
+              tg_add_title WD_MSG "⚠️ Emby 直链已回退"
+              tg_add_kv WD_MSG "事件" "连续 3 次链路自检失败"
+              tg_add_kv WD_MSG "动作" "已自动切到中转模式（视频经服务器转发）"
+              tg_add_footer WD_MSG
+              # 不再吞 stderr：发送失败原因（429 重试耗尽 / 400 解析失败）必须可见（规范 · 发送层）
+              # 2026-11-18 档位收紧：回退后服务仍可用（自动转中转模式）→ 普通档
+              send_tg "$WD_MSG" || true
+              exit 0
+            fi
+          done
+          WD_EOF
+          MEDIA_DIR="$MEDIA_DIR" TELEGRAM_BOT_TOKEN="$TG_BOT_TOKEN" TG_CHAT_ID="$TG_CHAT_ID" \
+            GITHUB_WORKSPACE="$GITHUB_WORKSPACE" TG_RUN_URL="$TG_RUN_URL" \
+            nohup bash /opt/watchdog.sh > /opt/logs/watchdog.log 2>&1 &
+      - name: start playlog
+        # 从 "run cloudflared" 拆出：该 step 的 run 块必须远离 GitHub 的 21000 字符
+        # 表达式上限（块内含 ${{ }} 时整块按表达式模板校验，超限直接判 workflow 非法）。
+        # secrets 经 step 级 env 注入，块内只引用 $VAR，保持 run 块为纯字面量。
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          EMBY_API_KEY: ${{ secrets.EMBY_API_TOKEN }}
+          TG_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # 播放事件监听：
+          #   302 模式主源    = ge2o 访问日志（3xx → [302直链]，2xx → [中转]）
+          #   direct 模式兜底 = Emby Sessions 轮询（ge2o 被旁路，ge2o.log 里不会有播放记录）
+          #   两个数据源共享去重状态，同一个 item 180s 内只推一次
+          cat > /opt/playlog.sh <<'PL_EOF'
+          #!/bin/bash
+          # 播放事件监听：ge2o 访问日志（302 模式主源）+ Emby Sessions 轮询（兜底）
+          # 输出全部进 /opt/logs/playlog.log；workflow 日志是公开的，URL 与密钥一律脱敏
+          LOG=/opt/logs/ge2o.log
+          EMBY=http://127.0.0.1:8096
+          STATE=/tmp/playlog-state
+          LOCK=/tmp/playlog.lock
+          touch "$LOG" "$STATE"
+          DIAG=0
+          SFAIL=0
+          CTX=0
+          # 脱敏：密钥、直链 URL；并整行丢弃 ge2o 的 cacheKey 调试日志（内含完整请求头与 cf_clearance Cookie）
+          redact() {
+            grep -v "headers to encode cacheKey" \
+              | sed -E 's/api_key=[^& ]*/api_key=[redacted]/g; s/X-Emby-Token=[^& ]*/X-Emby-Token=[redacted]/g; s#https?://[^ "]*#<url>#g'
+          }
+
+          # Emby API 请求：优先用自检选出的认证方式，失败自动回退另一种，返回 http 码
+          emby_get() { # $1=路径(含前导 /) $2=输出文件
+            # 单次超时（秒）可覆盖：默认 8s 对元数据查询足够，但 Sessions 轮询在 Emby
+            # 刚恢复/重建索引时不够（见下方数据源 B，放宽到 20s 并首败重试）
+            local path=$1 out=$2 code tmo="${EMBY_GET_TIMEOUT:-8}"
+            if [ "$AUTH_MODE" = "query" ]; then
+              case "$path" in
+                *\?*) code=$(curl -s -m "$tmo" -o "$out" -w '%{http_code}' "$EMBY$path&api_key=$EMBY_API_KEY");;
+                *)    code=$(curl -s -m "$tmo" -o "$out" -w '%{http_code}' "$EMBY$path?api_key=$EMBY_API_KEY");;
+              esac
+              if [ "$code" = "200" ]; then printf '%s' "$code"; return 0; fi
+              code=$(curl -s -m "$tmo" -o "$out" -w '%{http_code}' -H "X-Emby-Token: $EMBY_API_KEY" "$EMBY$path")
+            else
+              code=$(curl -s -m "$tmo" -o "$out" -w '%{http_code}' \
+                       -H "X-Emby-Token: $EMBY_API_KEY" "$EMBY$path")
+              if [ "$code" = "200" ]; then printf '%s' "$code"; return 0; fi
+              case "$path" in
+                *\?*) code=$(curl -s -m "$tmo" -o "$out" -w '%{http_code}' "$EMBY$path&api_key=$EMBY_API_KEY");;
+                *)    code=$(curl -s -m "$tmo" -o "$out" -w '%{http_code}' "$EMBY$path?api_key=$EMBY_API_KEY");;
+              esac
+            fi
+            printf '%s' "$code"
+          }
+
+          echo "=== playlog 启动 $(date '+%F %T') ==="
+          echo "PLAYBACK_MODE=$(cat /tmp/PLAYBACK_MODE 2>/dev/null || echo unknown)"
+          echo "EMBY_API_KEY 长度=${#EMBY_API_KEY}（0 或异常值说明密钥没传进来）"
+          echo "ge2o.log 行数: $(wc -l < "$LOG" 2>/dev/null || echo 0)"
+          echo "--- ge2o.log 末尾 8 行（脱敏，用于确认访问日志格式）---"
+          tail -n 8 "$LOG" 2>/dev/null | redact
+
+          # Emby 认证矩阵自检：优雅停机用同一密钥的 X-Emby-Token 头是成功的，
+          # 这里逐个验证认证方式与端点，定位 playlog 里 401 的真正原因（公开日志只输出 http 码）
+          SC_SYS=$(curl -s -m 8 -o /dev/null -w '%{http_code}' -H "X-Emby-Token: $EMBY_API_KEY" "$EMBY/emby/System/Info")
+          SC1=$(curl -s -m 8 -o /tmp/pl-sessions.json -w '%{http_code}' -H "X-Emby-Token: $EMBY_API_KEY" "$EMBY/emby/Sessions")
+          SC2=$(curl -s -m 8 -o /dev/null -w '%{http_code}' "$EMBY/emby/Sessions?api_key=$EMBY_API_KEY")
+          SC3=$(curl -s -m 8 -o /dev/null -w '%{http_code}' -H "X-MediaBrowser-Token: $EMBY_API_KEY" "$EMBY/emby/Sessions")
+          SC4=$(curl -s -m 8 -o /dev/null -w '%{http_code}' -H "Authorization: MediaBrowser Token=\"$EMBY_API_KEY\"" "$EMBY/emby/Sessions")
+          echo "Emby 认证矩阵: System/Info(头)=$SC_SYS | Sessions 头X-Emby-Token=$SC1 查询api_key=$SC2 头X-MediaBrowser-Token=$SC3 头Authorization=$SC4"
+          if [ "$SC1" = "200" ]; then
+            AUTH_MODE=header
+          elif [ "$SC2" = "200" ]; then
+            AUTH_MODE=query
+          else
+            AUTH_MODE=query
+            echo "401 响应体片段: $(head -c 150 /tmp/pl-sessions.json 2>/dev/null)"
+          fi
+
+          # Emby 连通性自检（用选出的认证方式；只报数量，不输出用户名/媒体路径）
+          SC=$(emby_get /emby/Sessions /tmp/pl-sessions.json)
+          SN=$(jq 'if type=="array" then length else ((.Items // []) | length) end' /tmp/pl-sessions.json 2>/dev/null || echo jq失败)
+          echo "Emby Sessions 自检: http=$SC 会话数=$SN 认证方式=$AUTH_MODE"
+          # 去重（滑动窗口）：同一 item 的持续播放只推一次。
+          # 每次命中都刷新"最后请求时间"，间隔超过 300s 才视为新的一次播放；
+          # 两个数据源共享 STATE（flock 串行化）
+          claim() {
+            local iid=$1 now ts
+            now=$(date +%s)
+            (
+              flock 9 2>/dev/null || :
+              ts=$(grep -m1 "^$iid " "$STATE" 2>/dev/null | cut -d' ' -f2)
+              grep -v "^$iid " "$STATE" > "$STATE.tmp" 2>/dev/null
+              echo "$iid $now" >> "$STATE.tmp"
+              mv "$STATE.tmp" "$STATE"
+              [ -n "$ts" ] && [ $((now - ts)) -lt 300 ] && exit 1
+              exit 0
+            ) 9>"$LOCK"
+          }
+
+          # 片名与元数据反查：Items 接口 → 失败再从 Sessions 里按 Id 反查（emby_get 已含双认证回退）
+          # 一次请求把通知需要的信息全取回来（年份/类型/季集/时长/分辨率/编码/媒体路径），不再逐项查。
+          # 输出 TSV：name | year | type | series | season | episode | 时长(分) | 高度(px) | 编码 | 媒体路径
+          # 临时文件带 $BASHPID：数据源 A/B 是两个并发子 shell，同名的会互相踩。
+          item_meta() { # $1=IID
+            local iid=$1 code meta sn pid=$BASHPID
+            # ⚠️ 必须先把 $BASHPID 固化到普通变量：jq 在 $( ) 里跑，展开时 $BASHPID
+            # 已是子 shell 的 pid，读到的会是另一个（不存在的）临时文件——静默全空
+            code=$(emby_get "/emby/Items?Ids=$iid&Fields=Name,ProductionYear,Type,SeriesName,ParentIndexNumber,IndexNumber,RunTimeTicks,MediaStreams,Path,MediaSources" "/tmp/pl-item-$pid.json")
+            meta=$(jq -r '.Items[0] // empty
+                   | [
+                       (.Name // ""),
+                       (if .ProductionYear then (.ProductionYear|tostring) else "" end),
+                       (.Type // ""),
+                       (.SeriesName // ""),
+                       (if .ParentIndexNumber then (.ParentIndexNumber|tostring) else "" end),
+                       (if .IndexNumber then (.IndexNumber|tostring) else "" end),
+                       ((((.RunTimeTicks // 0) / 600000000) | floor) | tostring),
+                       (([.MediaStreams[]? | select(.Type=="Video") | (.Height // 0)] | max // 0) | tostring),
+                       ([.MediaStreams[]? | select(.Type=="Video") | (.Codec // "")][0] // ""),
+                       (.MediaSources[0].Path // .Path // "")
+                     ] | join("\u001f")' "/tmp/pl-item-$pid.json" 2>/dev/null)
+            if [ -z "$meta" ]; then
+              echo "[WARN] 元数据查询失败 item=$iid http=$code" >&2
+              code=$(emby_get /emby/Sessions "/tmp/pl-sessions-name-$pid.json")
+              sn=$(jq -r --arg id "$iid" 'if type=="array" then . else (.Items // []) end
+                     | .[] | select((.NowPlayingItem.Id // "") == $id) | .NowPlayingItem.Name' \
+                     "/tmp/pl-sessions-name-$pid.json" 2>/dev/null | head -1)
+              [ -n "$sn" ] || echo "[WARN] Sessions 反查片名失败 item=$iid http=$code" >&2
+              meta="${sn:-未知}"$'\037\037\037\037\037\037\037\037\037'
+            fi
+            printf '%s\n' "$meta"
+          }
+
+          # 客户端信息（Sessions 按 item 反查）：Client | DeviceName
+          client_meta() { # $1=IID
+            local pid=$BASHPID   # 同 item_meta：jq 在管道子 shell 里，PID 需先固化
+            emby_get /emby/Sessions "/tmp/pl-sessions-meta-$pid.json" >/dev/null
+            jq -r --arg id "$1" 'if type=="array" then . else (.Items // []) end
+                   | .[] | select((.NowPlayingItem.Id // "") == $id)
+                   | [(.Client // ""), (.DeviceName // "")] | join("\u001f")' \
+                   "/tmp/pl-sessions-meta-$pid.json" 2>/dev/null | head -1
+          }
+
+          # 客户端"出画"耗时探针 —— 起播等待里唯一能拿到的客户端侧数字。
+          #
+          # 为什么需要它：302 把播放器甩给 OneDrive 之后，视频流不再经过服务器，
+          # ge2o 再也看不到任何请求，所以"客户端建连 + 取首字节 + 缓冲 + 解码"这段
+          # 一直是完全空白（现有两项"预估值"是从 runner 上 curl 出来的，与客户端无关）。
+          # 但播放器会通过 Emby 上报播放进度 —— 轮询 Sessions，PositionTicks 首次 >0
+          # 的时刻就是"客户端真的开始出画面"的近似时刻。差值即上面那整段的成本。
+          #
+          # 纯只读、纯旁路：失败只记一行，绝不影响播放。只在每个条目本轮首次 /videos/
+          # 时启动（调用点已有 SEEN_DIR 去重），最长观测 45s。
+          probe_client_start() { # $1=IID
+            local iid=$1 t0 pid f n pos
+            t0=$(date +%s)
+            pid=$BASHPID
+            f="/tmp/pl-probe-$pid.json"
+            for n in $(seq 1 45); do
+              sleep 1
+              emby_get /emby/Sessions "$f" >/dev/null 2>&1 || true
+              pos=$(jq -r --arg id "$iid" 'if type=="array" then . else (.Items // []) end
+                     | .[] | select((.NowPlayingItem.Id // "") == $id)
+                     | (.PlayState.PositionTicks // 0)' "$f" 2>/dev/null | head -1)
+              case "$pos" in ''|*[!0-9]*) continue;; esac
+              [ "$pos" -gt 0 ] || continue
+              echo "[起播] item=$iid 客户端出画 +$(( $(date +%s) - t0 ))s（自 /videos/ 请求到达算起）"
+              rm -f "$f"
+              return 0
+            done
+            echo "[起播] item=$iid 客户端出画未观测到（45s 内 Sessions 里 PositionTicks 始终为 0）"
+            rm -f "$f"
+            return 0
+          }
+          # HTML 转义下一行 source 的真源提供（escape_html）：片名里的 & < > 会破坏
+          # parse_mode=HTML 的解析（解析失败 = 整条通知丢失）。此处不再自造转义实现
+          # （此前本文件有 sed 版 escape_html，与真源并存 = 两份实现必然漂移）
+          # 统一收尾区（TG_SEP/tg_add_footer 来自共享发送层；本块同时用它的 send_tg 发送）
+          source "${GITHUB_WORKSPACE}/.github/scripts/telegram/tg_notify.sh"
+
+          # 以下都是格式化助手：任何一项取不到就返回空，由 join_parts 跳过，不产生 "null · · 0" 这类噪声
+          two_digit() { case "$1" in ''|*[!0-9]*) return 1;; esac; printf '%02d' "$1"; }
+          fmt_dur() { # $1=分钟 → 1 小时 38 分 / 38 分钟（规范：中文三段式，紧凑格式禁入通知；
+                      # 分钟不补零，与收尾区时长写法统一：2 小时 8 分）
+            local m=${1:-0}
+            case "$m" in ''|*[!0-9]*) return 0;; esac
+            [ "$m" -lt 1 ] && return 0
+            if [ "$m" -ge 60 ]; then printf '%d 小时 %d 分' "$((m / 60))" "$((m % 60))"; else printf '%d 分钟' "$m"; fi
+          }
+          fmt_res() { # $1=视频高度(px) → 2160p/1080p/720p/480p/SD
+            local h=${1:-0}
+            case "$h" in ''|*[!0-9]*) return 0;; esac
+            [ "$h" -ge 2000 ] && { printf '2160p'; return 0; }
+            [ "$h" -ge 1000 ] && { printf '1080p'; return 0; }
+            [ "$h" -ge 700 ] && { printf '720p'; return 0; }
+            [ "$h" -ge 400 ] && { printf '480p'; return 0; }
+            [ "$h" -gt 0 ] && printf 'SD'
+          }
+          fmt_type() { # $1=Emby Type → 中文
+            case "$1" in
+              Movie) printf '电影';;
+              Episode|Series) printf '剧集';;
+              Audio) printf '音乐';;
+              Video|MusicVideo) printf '视频';;
+              *) [ -n "$1" ] && printf '%s' "$1";;
+            esac
+          }
+          # 体积格式化直接用真源 format_bytes（"5.500 GiB"，规范 · 大小：bash 侧只有
+          # 一份实现，source 了真源的通知点不再自造）——此前本文件的 fmt_size 输出
+          # "5.5 GB"（一位小数、SI 单位），已删
+          join_parts() { local out= p; for p in "$@"; do [ -n "$p" ] && out="${out:+${out} · }${p}"; done; printf '%s' "$out"; }
+
+          # ge2o 访问日志的耗时列单位随量级变化：152.244µs / 90.359458ms / 1.4s。
+          # 只认 "数字s" 会漏掉毫秒级请求——实测 PlaybackInfo 全是 ms 级，
+          # 这正是首测通知缺「Emby 读文件头」的真因（不是查找窗口太窄）。
+          # 统一归一化成秒；传入非耗时（空/异常）时返回空。
+          to_sec() {
+            local v=$1 u
+            case "$v" in
+              *µs) v=${v%µs}; u=1000000;;
+              *ms) v=${v%ms}; u=1000;;
+              *s)  v=${v%s};  u=1;;
+              *) printf ''; return 0;;
+            esac
+            case "$v" in ''|*[!0-9.]*) printf ''; return 0;; esac
+            awk -v x="$v" -v d="$u" 'BEGIN {printf "%.3f", x / d}'
+          }
+
+          # 耗时显示走真源 tg_format_seconds（规范 · 时长 第 3/4 层）：≥1 秒两位小数秒、
+          # 不足 1 秒整数毫秒——实测读文件头只要 20~30ms，按秒两位小数会显示成
+          # "0.00 秒"。真源唯一实现，此处不再内联副本。
+
+          # 取直链的冷/热标注（docs/emby.md「起播等待」）：优先用 odlink 的真实缓存命中标记
+          # （/opt/odlink-last.json 的 cached，60 秒内才算本次播放的），拿不到就按耗时
+          # 兜底（热 3~6ms、冷 0.4~1.3s，阈值 EMBY_LINK_HOT_MS 默认 200ms 可分）；
+          # 两者都取不到则留空——宁可不标，也不猜。
+          #
+          # 位置与同树其它括号说明一致：**紧跟被测量的对象、在冒号之前**（对照
+          # 「…Emby（预估值）：627 毫秒」「…读文件头（走挂载）：237 毫秒」）。
+          # $2 形态：p=独立括号（默认）→「取直链（缓存命中）：5 毫秒」；
+          #           i=并入既有括号（对象本身已有括号说明时，避免双括号）→
+          #             「拖动进度条（Emby → OneDrive 重取直链 · 缓存命中）：2.46 秒」
+          link_tag() { # $1=耗时（秒，小数或空）$2=形态 p|i → 标注串或空
+            local f=/opt/odlink-last.json hot=${EMBY_LINK_HOT_MS:-200} cached="" label=""
+            # ⚠️ 不能用 `.cached // empty`：jq 的 // 把 false 当空值，冷解析会被漏标
+            [ -f "$f" ] && cached=$(jq -r 'select((.ts // 0) > (now - 60) and (.cached != null)) | .cached' "$f" 2>/dev/null) || true
+            case "$cached" in
+              true)  label="缓存命中";;
+              false) label="冷解析";;
+            esac
+            if [ -z "$label" ]; then
+              case "$1" in ''|*[!0-9.]*) return 0;; esac
+              if [ "$(awk -v v="$1" -v h="$hot" 'BEGIN { print (v * 1000 < h) ? 1 : 0 }')" = "1" ]; then
+                label="缓存命中"
+              else
+                label="冷解析"
+              fi
+            fi
+            case "${2:-p}" in
+              i) printf ' · %s' "$label";;
+              *) printf '（%s）' "$label";;
+            esac
+          }
+
+          # Cloudflare 边缘机房代码 → 中文城市。代码是 IATA 机场码（iad=华盛顿杜勒斯、
+          # sjc=圣何塞），一般人看不懂，通知里带上中文。只映射常见节点，未收录回退原代码。
+          edge_cn() {
+            local code=$1 city=""
+            case "${code%%[0-9]*}" in
+              iad) city=华盛顿;;   sjc) city=圣何塞;;   lax) city=洛杉矶;;   ord) city=芝加哥;;
+              hkg) city=香港;;     nrt) city=东京;;     kix) city=大阪;;     icn) city=首尔;;
+              sin) city=新加坡;;   syd) city=悉尼;;     akl) city=奥克兰;;   fra) city=法兰克福;;
+              lhr) city=伦敦;;     ams) city=阿姆斯特丹;; cdg) city=巴黎;;   yyz) city=多伦多;;
+              gru) city=圣保罗;;   mex) city=墨西哥城;; bom) city=孟买;;    maa) city=金奈;;
+              del) city=德里;;     jnb) city=约翰内斯堡;; cpt) city=开普敦;;
+              *) ;;
+            esac
+            [ -n "$city" ] && printf '%s（%s）' "$code" "$city" || printf '%s' "$code"
+          }
+
+          # 跨 run 回看预热：把播放条目的媒体路径记入 warm-state.json 的 recent 列表
+          # （随备份跨 run 持久化，下轮 warmup 优先预热这些直链——最可能被回看的内容）。
+          # /var/lib/emby 属主是 emby，runner 写不进，走 sudo 读改写；文件不存在或
+          # JSON 损坏时 jq 失败 → 不写（绝不能拿空输出覆盖掉海报档位统计）。
+          # flock 与 wallwarmer 的整体覆盖写共用一把锁，缩小互踩窗口。
+          STATE_PATH=/var/lib/emby/warm-state.json
+          # $2=条目 Id（可空）：一并记下来，下轮 warmup 才能对"最近播过的条目"做
+          # 字幕预热（只有路径的话拿不到 ItemId，请求不了字幕流）。
+          record_recent() { # $1=媒体路径 [$2=条目 Id]
+            local p=$1 iid=${2:-} new
+            case "$p" in /onedrive/*) ;; *) return 0;; esac
+            (
+              flock 9 2>/dev/null || :
+              new=$(sudo jq -c --arg p "$p" --arg id "$iid" --argjson now "$(date +%s)" '
+                     .recent = (([(.recent // [])[]? | select(.path != $p)]
+                                 + [{path:$p, ts:$now}
+                                    + (if ($id | length) > 0 then {id: ($id | tonumber)} else {} end)])[-12:])' \
+                     "$STATE_PATH" 2>/dev/null) || return 0
+              [ -n "$new" ] && printf '%s' "$new" | sudo tee "$STATE_PATH" >/dev/null 2>&1
+              return 0
+            ) 9>/tmp/warm-state.lock
+          }
+
+          notify() { # $1=KIND $2=IID [$3=NAME] [$4=要直链耗时] [$5=客户端IP] [$6=读文件头/抽字幕耗时]
+            local kind=$1 iid=$2 name=$3 dur=$4 cip=$5 prep=$6
+            local code link text plain n year type series season episode mins hgt codec mpath
+            local cname dev size_b remain_s se title meta client l3 lt waitline wt sub seek
+            claim "$iid" || return 0
+            # 分隔符用 \037（单元分隔符）而非 tab：tab 是 IFS 空白字符，read 会折叠连续的
+            # 分隔符，中间的空字段（如电影没有 series/季集）会被吃掉、后面的字段整体前移
+            IFS=$'\037' read -r n year type series season episode mins hgt codec mpath <<<"$(item_meta "$iid")"
+            [ -n "$name" ] && n="$name"   # 数据源 B 自带片名，优先用它（少一次不可靠依赖）
+            # 回看预热记录：取不到路径时静默跳过（不影响通知）
+            [ -n "$mpath" ] && record_recent "$mpath" "$iid"
+
+            # 直链信息：url | size(bytes) | 剩余有效秒数
+            # 2400 = odlink.py 的 LINK_TTL（40 分钟）；改直链缓存时长时这里要同步
+            if [ "$kind" = "302直链" ] && [ -f /opt/odlink-last.json ]; then
+              lt=$(jq -r 'select((now - .ts) < 180)
+                     | [(.url // ""), ((.size // 0)|tostring), ((2400 - (now - .ts)) | floor | tostring)]
+                     | @tsv' /opt/odlink-last.json 2>/dev/null || true)
+              IFS=$'\t' read -r link size_b remain_s <<<"$lt"
+            fi
+
+            # 第 1 行：标题。剧集优先显示"剧名 SxxExx"，集名下移到元数据行，避免一行塞不下
+            se=""
+            if [ -n "$season" ]; then se="S$(two_digit "$season" || printf '?')"; fi
+            if [ -n "$episode" ]; then se="${se}E$(two_digit "$episode" || printf '?')"; fi
+            if [ "$type" = "Episode" ] && [ -n "$series" ]; then
+              # 标题交给 tg_add_title 统一转义，这里保持裸文本避免二次转义
+              title="🎬 ${series}"
+              [ -n "$se" ] && title="${title} ${se}"
+            else
+              title="🎬 ${n:-未知}"
+              [ -n "$year" ] && title="${title} (${year})"
+            fi
+
+            # 第 2 行：规格（集名 / 类型 / 时长 / 分辨率 / 编码 / 体积）
+            # 季集号已出现在标题行，这里不再重复。
+            # 排版 = 标签锚点行（用户选定）：每行全角冒号标签打头，扫读有锚点，
+            # 不再是 " · " 串起来的无锚长行
+            meta=$(join_parts \
+              "$( [ "$type" = "Episode" ] && [ -n "$n" ] && escape_html "$n" )" \
+              "$(fmt_type "$type")" \
+              "$(fmt_dur "$mins")" \
+              "$(fmt_res "$hgt")" \
+              "$(escape_html "$codec")" \
+              "$( [ "${size_b:-0}" -gt 0 ] 2>/dev/null && format_bytes "$size_b" )")
+
+            # 第 3 行：链路。302 时把直链剩余有效期说清楚——链接不是永久的
+            # emoji 不套标签，剩余有效期是元数据 → · （规范 · 取值行口径、条目与树形）
+            if [ "$kind" = "302直链" ]; then
+              l3="⚡ 302直连 OneDrive"
+              case "$remain_s" in
+                ''|*[!0-9]*) ;;
+                *) [ "$remain_s" -gt 0 ] && l3="${l3} · 直链剩余 $(( (remain_s + 59) / 60 )) 分钟";;
+              esac
+            else
+              l3="🔁 视频流经 runner 中转到网盘"
+            fi
+
+            # 第 4 行：客户端。IP 来自 ge2o 访问日志（谁在播）
+            IFS=$'\037' read -r cname dev <<<"$(client_meta "$iid")"
+            # 字段序与 docs/emby.md「播放通知」示例一致：IP（谁）在前，客户端与设备在后
+            client=$(join_parts "<code>$(escape_html "$cip")</code>" "$(escape_html "$cname")" "$(escape_html "$dev")")
+
+            # 第 5 行起：起播等待（KV 树，与测速四套「📍 测速点网络」同款，tree_lines 渲染）。
+            # 按"点下播放之后谁先谁后"排：① 客户端到服务器（隧道）② Emby 读文件头 ③ 服务器取直链
+            # ④ 加载字幕 ⑤ OneDrive 首字节 ⑥ 拖动进度条重新取链 ⑦ 播放器缓冲（测不到）。
+            # 一项一行，写清是谁（你客户端 / Emby / 服务器 / OneDrive）在等什么，不用内部黑话；
+            # ①⑤ 是 warmup 探针值、不是本次实测，故标"基线"，免得被当成这次播放的读数。
+            # 变量名不叫 wait：那是 shell 内建命令名，虽然变量与内建互不遮蔽，读起来容易混淆。
+            # 末尾 || true：[ -f ] 不成立时短路会让整条语句返回非 0，在 set -e 下会直接退出
+            [ -f /tmp/warm-baseline.env ] && . /tmp/warm-baseline.env || true   # TUNNEL_TTFB / TUNNEL_EDGE / LINK_TTFB
+            # 加载字幕：同 IP 最近一次字幕请求耗时。Emby 首次要用 ffmpeg 把内封字幕抽出来，
+            # 这常常是"读文件头"之外的另一大块，单独计时才看得到它在不在。
+            # 全文件找（与 PREP 同理：400 行窗口会被 wallwarmer 的图片请求淹没）
+            sub=""
+            if [ -n "$cip" ]; then
+              # 与 PREP 同口径：优先取带路由的那行（小写 subtitles），失败再回退 URL 的大写写法
+              sub=$(grep -aF -- "$cip" "$LOG" 2>/dev/null | grep -a 'subtitles' \
+                    | grep -aoE '\| [0-9.]+(µs|ms|s) \|' | tail -1 | tr -d '| ')
+              [ -z "$sub" ] && sub=$(grep -aF -- "$cip" "$LOG" 2>/dev/null | grep -a 'Subtitles' \
+                    | grep -aoE '\| [0-9.]+(µs|ms|s) \|' | tail -1 | tr -d '| ')
+              sub=$(to_sec "$sub")
+            fi
+            # 拖动进度条：该条目最近一次 seek 的取链耗时（seek.log 由数据源 A 的循环写入）
+            seek=""
+            if [ -f /opt/logs/seek.log ]; then
+              seek=$(grep -a "item=$iid " /opt/logs/seek.log 2>/dev/null | tail -1 | awk '{print $NF}' | tr -d 's')
+            fi
+            waitline=""
+            # 访问链写法：每行 = 谁访问哪里 + 耗时，按点下播放后的真实先后排，缺哪项
+            # 就是那步没发生/没测到。①④两段发生在服务器看不见的地方（请求到达前 /
+            # 302 之后的直连），只能用 warmup 启动时探测的参考值，就在该项内标"（预估值）"。
+            if [ -n "${TUNNEL_TTFB:-}" ]; then
+              wt="你 → Cloudflare"
+              [ -n "${TUNNEL_EDGE:-}" ] && wt="${wt} $(edge_cn "${TUNNEL_EDGE}")"
+              waitline="${waitline}${wt} → Emby（预估值）：$(tg_format_seconds "${TUNNEL_TTFB}")"$'\n'
+            fi
+            [ -n "$prep" ] && waitline="${waitline}Emby → OneDrive 读文件头（走挂载）：$(tg_format_seconds "$prep")"$'\n'
+            [ -n "$dur" ]  && waitline="${waitline}Emby → OneDrive 取直链$(link_tag "$dur")：$(tg_format_seconds "$dur")"$'\n'
+            [ -n "${LINK_TTFB:-}" ] && \
+              waitline="${waitline}你 → OneDrive 拉首字节（预估值）：$(tg_format_seconds "${LINK_TTFB}")"$'\n'
+            [ -n "$sub" ]  && waitline="${waitline}Emby → OneDrive 抽字幕：$(tg_format_seconds "$sub")"$'\n'
+            [ -n "$seek" ] && waitline="${waitline}拖动进度条（Emby → OneDrive 重取直链$(link_tag "$seek" i)）：$(tg_format_seconds "$seek")"$'\n'
+            if [ -n "$waitline" ]; then
+              # 同一棵树同时落日志：它此前只进 TG 私信，事后完全无法复核"上次起播为什么慢"。
+              # 内容只有"谁在等什么 + 耗时"，无片名/路径/URL，进公开日志安全。
+              # 放 tree_lines 之前（用未加树形前缀的原文），grep 更好认。
+              echo "[起播等待] item=$iid $(printf '%s' "$waitline" | tr '\n' ';' | sed 's/;$//')"
+              # 末项固定交代"还有一段测不到"，避免把上面几项加起来当成总共等了多久。
+              # 形态按规范 · 条目与树形：末条主体后接 " · 备注"，并入条目流由
+              # tree_lines 统一决定末条（规范 · 取值行口径）。不写成全角冒号 kv —— 值位只分
+              # <code>/裸文本两档（规范 · 取值行口径）。
+              waitline="${waitline}你 → OneDrive 拉流缓冲 · 这段服务器测不到"$'\n'
+              # tree_lines 只调用一次：重复调用会把已带 "  ├─/└─" 前缀的行再前缀一层。
+              # （此前这里有两个 if，第二个恒真 → 产出 "  ├─   ├─" 双层树 + 标题行重复）
+              waitline="$(tree_lines "$waitline")"
+            fi
+
+            # 日志侧只记片名（公开仓库，绝不落直链）；TG 私密消息里才附带直链
+            echo "🎬 播放 [$kind] ${n:-未知} (item $iid)"
+            text=""
+            tg_add_title text "$title"
+            # kv 值按 规范 · 取值行口径（机器返回值 → <code>；
+            # 结论值/状态/计数/数值 → 裸文本 + 转义）。
+            # 标题块已以换行结尾：这三行直接续写，不要再前置 \n —— 否则分隔线与规格行
+            # 之间多出一个空行（规范 · 空行：分隔线后不空行）。
+            [ -n "$meta" ] && text="${text}规格：${meta}"$'\n'
+            text="${text}链路：${l3}"$'\n'
+            [ -n "$client" ] && text="${text}客户端：${client}"$'\n'
+            # 分节标题交给 tg_add_section：emoji 不套标签（规范 · 取值行口径）、段前空行自动补全。
+            # waitline 只含树形条目，不要再自带"⏳ 起播等待"标题行，也不要再套"等待："标签
+            if [ -n "$waitline" ]; then
+              # 列表分节带计数（规范 · 分节：分节后跟条目列表必须 · N）
+              tg_add_section text "⏳ 起播等待 · $(printf '%s' "$waitline" | grep -c .)"
+              tg_add_block text "$waitline"
+            fi
+            # 长链接折叠成 <a> 超链接，避免整条通知被几百字符的 URL 淹没；
+            # 段前空一行，与正文数据区隔开。
+            # 注意与 tg_add_footer 同款处理：正文已有尾换行时（起播等待块经
+            # tg_add_block 追加过）只补一个 \n，否则补两个 —— 恒补两个会产出双空行
+            if [ -n "$link" ]; then
+              case "$text" in
+                *$'\n') text="${text}"$'\n' ;;
+                *) text="${text}"$'\n'$'\n' ;;
+              esac
+              text="${text}""<a href=\"$(escape_html "$link")\">▶ 打开直链</a>"
+            fi
+            # 统一收尾区（自带与正文间的空行；TG_RUN_* 缺席时自动降级跳过）
+            # 必须直接对 text 原地追加：tg_add_footer 的补尾换行检查的是传入变量自身，
+            # 走"中间空变量再拼接"会让那个 \n 只收尾正文末行，空行丢失（2026-09-08 实测踩坑）
+            tg_add_footer text
+            # 统一走发送层：429 按 retry_after 等待重试；HTML 解析失败直接报错
+            # 均已内建（此前自造退化链缺 429 处理，限流时播放通知会丢失）
+            send_tg "$text" || echo "[WARNING] TG 推送失败（详见发送层日志）"
+          }
+
+          # 数据源 A：ge2o 访问日志（302 模式主源）
+          #   真实格式（ge2o v2.8.x 实测样例；版本随 releases/latest 漂移，升级后请重新核对列序）：
+          #   [ge2o:v2.8.2] 2026-09-01 08:49:01 | 206 | 4.16s | 198.51.100.23 | 8095 <路由> | GET /emby/videos/554849/stream?...
+          #   3xx = 直链重定向；200/206 = 经 ge2o/Emby 中转；304 = 客户端缓存校验，不计为播放
+          (
+            tail -n0 -F "$LOG" 2>/dev/null | while read -r line; do
+              case "$line" in
+                *'/videos/'*) ;;
+                *) continue;;
+              esac
+              # 只认访问日志行（带 " | 方法 /path"），[ERROR] 等业务日志一律跳过
+              case "$line" in
+                *' | GET '*|*' | POST '*|*' | HEAD '*) ;;
+                *)
+                  if [ "$DIAG" -lt 12 ]; then
+                    DIAG=$((DIAG+1))
+                    echo "[SKIP] 非访问日志行: $(printf '%s' "$line" | redact | head -c 160)"
+                  fi
+                  continue;;
+              esac
+              case "$line" in
+                *stream*|*original*|*master.m3u8*|*universal*) ;;
+                *)
+                  if [ "$DIAG" -lt 12 ]; then
+                    DIAG=$((DIAG+1))
+                    echo "[SKIP] 非播放请求: $(printf '%s' "$line" | redact | head -c 160)"
+                  fi
+                  continue;;
+              esac
+              ST=$(printf '%s\n' "$line" | grep -oE '\| [0-9]{3} \|' | head -1 | tr -d '| ')
+              case "$ST" in
+                302|307) KIND=302直链;;
+                200|206) KIND=中转;;
+                *)
+                  if [ "$DIAG" -lt 12 ] && [ "$ST" != "304" ]; then
+                    DIAG=$((DIAG+1))
+                    echo "[SKIP] 状态码 $ST 不计为播放: $(printf '%s' "$line" | redact | head -c 160)"
+                  fi
+                  continue;;
+              esac
+              IID=$(printf '%s\n' "$line" | sed -E 's|.*emby/[Vv]ideos/([0-9]+).*|\1|')
+              case "$IID" in
+                ''|*[!0-9]*) continue;;
+              esac
+              # 首个中转事件时归档 ge2o 播放时刻上下文（脱敏），用于定位"为何没走 302 直链"
+              if [ "$KIND" = "中转" ] && [ "$CTX" -lt 1 ]; then
+                CTX=1
+                echo "--- 中转事件上下文: ge2o.log 末尾 30 行（脱敏）---"
+                tail -n 30 "$LOG" 2>/dev/null | redact
+              fi
+              # 访问日志里还有"耗时"与"客户端 IP"两列（起播慢 / 谁在播的定位依据），一并带进通知：
+              #   [ge2o:v2.8.2] <时间> | 206 | 4.16s | 198.51.100.23 | 8095 <路由> | GET /emby/videos/...
+              DUR_RAW=$(printf '%s\n' "$line" | grep -aoE '\| [0-9.]+(µs|ms|s) \|' | head -1 | tr -d '| ')
+              # 先归一化成秒（单位会变 µs/ms/s），显示格式交给 notify 里的 tg_format_seconds 按量级选
+              DUR_RAW=$(to_sec "$DUR_RAW")
+              CIP=$(printf '%s\n' "$line" | grep -oE '\| [0-9]{1,3}(\.[0-9]{1,3}){3} \|' | head -1 | tr -d '| ')
+              # Emby 准备耗时：本次播放前、同一 IP 最近一次 PlaybackInfo 的耗时。
+              # 客户端"点播放"第一步就是它，Emby 在这一步组装 MediaSources，必要时现场
+              # ffprobe、提取内封字幕（都读挂载）。与上面的"起播 X 秒"并排即可判断
+              # 10 秒等待里 Emby 占多少、ge2o 占多少、剩下多少是播放器缓冲。
+              # 全文件找而不是 tail -n 400：wallwarmer 每分钟几十行图片请求，
+              # 400 行只盖住最近 ~1 分钟，真正要的那条 PlaybackInfo 可能已被挤出窗口
+              # （首测就是因此缺项）。日志几 MB 级，播放频率低，全扫可接受。
+              PREP=""
+              if [ -n "$CIP" ]; then
+                # ge2o 对同一请求打两行：带路由的那行是完整耗时，紧随其后的空路由行是
+                # 上游子请求（µs 级，会严重低估）。路由正则里是小写 playbackinfo，
+                # 用小写即可精确取到带路由那行；取不到再回退到 URL 里的大写写法。
+                PREP=$(grep -aF -- "$CIP" "$LOG" 2>/dev/null | grep -a 'playbackinfo' \
+                       | grep -aoE '\| [0-9.]+(µs|ms|s) \|' | tail -1 | tr -d '| ')
+                [ -z "$PREP" ] && PREP=$(grep -aF -- "$CIP" "$LOG" 2>/dev/null | grep -a 'PlaybackInfo' \
+                       | grep -aoE '\| [0-9.]+(µs|ms|s) \|' | tail -1 | tr -d '| ')
+                PREP=$(to_sec "$PREP")
+              fi
+              # 同一条目的"后续"stream 请求 = 拖动进度条 / 续播后重新取链。
+              # 这是起播之后的成本，不该混进起播通知（claim 还有 300s 去重），
+              # 但必须留痕：拖动卡不卡全看这一段，故单独记 seek.log 供通知与收尾统计用。
+              SEEN_DIR=/tmp/pl-seen
+              mkdir -p "$SEEN_DIR" 2>/dev/null
+              if [ -f "$SEEN_DIR/$IID" ]; then
+                printf '%s item=%s %s\n' "$(date '+%F %T')" "$IID" "${DUR_RAW:-0}" >> /opt/logs/seek.log
+                continue
+              fi
+              : > "$SEEN_DIR/$IID" 2>/dev/null
+              # 只在"本轮该条目首次 /videos/"时启动出画探针（上面已去重），
+              # 背景跑、纯只读，结果写进 playlog.log 供事后复核
+              probe_client_start "$IID" &
+              notify "$KIND" "$IID" "" "$DUR_RAW" "$CIP" "$PREP"
+            done
+          ) &
+
+          # 数据源 B：Emby Sessions 轮询（ge2o 覆盖不到的播放：direct 模式 / 日志格式变化）
+          (
+            # 轮询比元数据查询更怕偶发抖动：Emby 刚恢复/重建索引时 8s 超时会把整轮
+            # 播放事件丢掉（direct A/B 完全依赖这条数据源），故放宽超时并首败重试一次
+            EMBY_GET_TIMEOUT=20
+            while true; do
+              sleep 10
+              MODE=$(cat /tmp/PLAYBACK_MODE 2>/dev/null || echo 302)
+              SC=$(emby_get /emby/Sessions /tmp/pl-sessions.json)
+              if [ "$SC" != "200" ]; then
+                sleep 2
+                SC=$(emby_get /emby/Sessions /tmp/pl-sessions.json)
+              fi
+              if [ "$SC" != "200" ]; then
+                SFAIL=$((SFAIL+1))
+                [ $((SFAIL % 10)) -eq 1 ] && echo "[WARN] Sessions 查询失败 http=$SC（第 $SFAIL 次）"
+                continue
+              fi
+              # 恢复行：失败计数归零前打一次，便于事后判断"播了却没通知"是不是这
+              # 条数据源整段掉线（此前只有失败日志、没有恢复日志，看不出断多久）
+              [ "$SFAIL" -gt 0 ] && echo "[INFO] Sessions 查询已恢复（此前连续失败 ${SFAIL} 次）"
+              SFAIL=0
+              jq -c 'if type=="array" then . else (.Items // []) end
+                     | .[]
+                     | select(.NowPlayingItem != null)
+                     | {id: (.NowPlayingItem.Id // ""), name: (.NowPlayingItem.Name // ""), method: (.PlayState.PlayMethod // "")}' \
+                /tmp/pl-sessions.json 2>/dev/null | while read -r s; do
+                  IID=$(printf '%s' "$s" | jq -r '.id' 2>/dev/null)
+                  NAME=$(printf '%s' "$s" | jq -r '.name' 2>/dev/null)
+                  METHOD=$(printf '%s' "$s" | jq -r '.method' 2>/dev/null)
+                  case "$IID" in
+                    ''|*[!0-9]*) continue;;
+                  esac
+                  case "$METHOD" in
+                    Transcode) KIND=中转;;
+                    *) if [ "$MODE" = "direct" ]; then KIND=中转; else KIND=302直链; fi;;
+                  esac
+                  notify "$KIND" "$IID" "$NAME"
+                done
+            done
+          ) &
+
+          wait
+          PL_EOF
+          TELEGRAM_BOT_TOKEN="$TG_BOT_TOKEN" TG_CHAT_ID="$TG_CHAT_ID" \
+            EMBY_API_KEY="$EMBY_API_KEY" \
+            nohup bash /opt/playlog.sh >> /opt/logs/playlog.log 2>&1 &
+      - name: warmup images
+        run: |
+          # 四段预热 + 一段链路基线测量：预热把"点开就播"的冷启动成本提前付掉，
+          # 基线把"网络上的时间"单独量出来（这段不进服务器日志，容易被误判成服务器慢）：
+          #   海报墙 —— Emby 现场缩放 + ge2o 内存缓存就绪
+          #   直链   —— odlink 路径逐段解析与直链签发提前完成（零流量成本）
+          #   头尾   —— ffprobe 读的正是文件头部与尾部，提前读进 VFS 稀疏缓存
+          #   起播准备 —— PlaybackInfo 连打两次：逼 Emby 把 ffprobe/字幕提取提前做完，
+          #             同时测出"冷/热"准备耗时（10 秒起播里 Emby 占多少的量化依据）
+          # 每段都带计时：预热同时就是测量工具，冷解析与冷读的耗时直接可量化。
+          cat > /opt/warmup.sh <<'WU_EOF'
+          #!/bin/bash
+          KEY="$EMBY_API_KEY"
+          EMBY=http://127.0.0.1:8096
+          GE2O=http://127.0.0.1:8095
+          # UID 是 bash 只读内建变量，赋值会直接报 "readonly variable" 并失败，
+          # 于是用户 ID 一直是 runner 的数字 uid，Latest 查询拿不到数据、预热静默空转。
+          # 改名以绝后患——这个坑让海报预热一直没真正跑过。
+          # 用户名来自 EMBY_USER secret：仓库公开，绝不写死；日志里也只打 ID 不打名字。
+          # 用 jq --arg 传参而不是拼字符串，顺带避免名字里带引号把 JSON 过滤器搞坏。
+          USER_NAME="${EMBY_USER:-}"
+          [ -n "$USER_NAME" ] || { echo "warmup: EMBY_USER 未配置，跳过"; exit 0; }
+          USER_ID=$(curl -s "$EMBY/emby/Users?api_key=$KEY" \
+                    | jq -r --arg n "$USER_NAME" '.[] | select(.Name==$n) | .Id' | head -1)
+          [ -n "$USER_ID" ] || { echo "warmup: 未找到目标用户（按 EMBY_USER 匹配），跳过"; exit 0; }
+
+          # 预热规模：可用 workflow env 覆盖，无需改脚本
+          WU_ITEMS=${WU_ITEMS:-10}             # 参与直链预热的条目数（零流量，覆盖率越高越好）
+          # 头尾预热条目数：与 WU_ITEMS 分开。302 直连下视频流不过挂载，头尾预热
+          # 基本无效、只剩"挂载冷读速度探针"这一个价值，跟着 WU_ITEMS=30 走等于
+          # 每轮白烧 1.9GB 真实流量；压到 3 条（≈190MB）探针作用不变。
+          WU_EDGE_ITEMS=${WU_EDGE_ITEMS:-3}
+          WU_EDGE_MB=${WU_EDGE_MB:-64}         # 头尾单边预热大小（每条目 ×2）
+          WU_BUDGET_MB=${WU_BUDGET_MB:-2048}   # 头尾预热总预算(MB)，达上限即停
+
+          curl -s "$EMBY/emby/Users/$USER_ID/Items/Latest?Limit=40&Fields=ImageTags,Path,MediaSources&api_key=$KEY" > /tmp/wu-items.json
+
+          # 基线与实测耗时统一落这里，供 playlog 拼"⏳ 起播等待"树读取（空值即该项缺席）。
+          # 只有 warmup 能测的网络侧读数（隧道 / OneDrive 首字节）都标"基线"，
+          # 免得被当成这次播放的实测值。
+          : > /tmp/warm-baseline.env
+
+          # ---------- 1. 直链预热（最先跑：零流量、几十秒完成，取消 run 时也保得住数据） ----------
+          # odlink 的 dir_cache(无 TTL) 与 link_cache(40min) 都在进程内存里，每轮 run 都是冷启动。
+          # 提前打一次 /api/fs/get，起播时 ge2o 打过来直接命中：路径解析结果本轮内一直有效，
+          # 40 分钟后只需重新签发直链（1 次 Graph 调用，而非逐段下钻 N 次）。
+          # 路径两个来源（去重，recent 优先）：
+          #   recent —— warm-state.json 里 playlog 跨 run 记录的最近播放路径，最可能被回看；
+          #   Latest —— 首页最近添加前 WU_ITEMS 条（原有行为）。
+          source "$EMBY302_DIR/lib.sh"     # link_host / link_token 是直链源的唯一真相
+          LK_HOST=$(link_host)
+          LK_TOKEN=$(link_token)
+          jq -r '(.recent // [])[]?.path // empty' /var/lib/emby/warm-state.json 2>/dev/null > /tmp/wu-paths.txt
+          REC_N=$(grep -c '^/onedrive/' /tmp/wu-paths.txt 2>/dev/null || echo 0)
+          for ID in $(jq -r '.[].Id' /tmp/wu-items.json | head -"$WU_ITEMS"); do
+            jq -r --arg id "$ID" '.[] | select(.Id==$id) | (.MediaSources[0].Path // .Path // empty)' /tmp/wu-items.json >> /tmp/wu-paths.txt
+          done
+          awk 'NF && !seen[$0]++' /tmp/wu-paths.txt > /tmp/wu-paths-uniq.txt
+
+          # ---------- 1b. 目录级预热（批量回填 dir_cache，覆盖率远超逐条预热） ----------
+          # odlink 列目录时会把该目录下**所有**子条目一次写进 dir_cache（无 TTL），
+          # 一次请求覆盖几十上百个文件，比逐条 fs/get 便宜两个数量级。
+          # 冷解析实测 1.75s/条（段数 5、跨盘 1 次），命中 dir_cache 之后起播只需
+          # 重新签发直链（1 次 Graph），不必再逐段解析——这是压"取直链"的主力
+          # （2026-09-13 实测 fs/get 均值 438ms；注释里旧写的"1.4 秒"是加路径寻址前的数）。
+          # 目录就十来个，串行即可（每目录约 0.5s）。
+          DIR_N=0; DIR_MS=0
+          while IFS= read -r D; do
+            [ -n "$D" ] || continue
+            case "$D" in /onedrive/*) ;; *) continue;; esac
+            T0=$(date +%s%N)
+            curl -s -o /dev/null -X POST "$LK_HOST/api/fs/list" \
+                 -H 'Content-Type: application/json' -H "Authorization: $LK_TOKEN" \
+                 -d "$(jq -nc --arg p "$D" '{path:$p}')" --max-time 30
+            MS=$(( ( $(date +%s%N) - T0 ) / 1000000 ))
+            DIR_N=$((DIR_N + 1)); DIR_MS=$((DIR_MS + MS))
+            echo "目录预热 $(basename "$D") ${MS}ms"
+          # ⚠️ 不能用 xargs -n1 dirname：它按空白分词，媒体文件名含空格/中文会被切碎，
+          # 目录名直接错成半个文件名（首轮实测就是这么静默失效的）。逐行 read 再 dirname。
+          done < <(while IFS= read -r P; do [ -n "$P" ] && dirname -- "$P"; done \
+                   < /tmp/wu-paths-uniq.txt | sort -u)
+          [ "$DIR_N" -gt 0 ] && echo "目录预热完成: ${DIR_N} 个目录 / 合计 ${DIR_MS}ms / 均值 $((DIR_MS / DIR_N))ms $(date '+%T')"
+
+          LK_N=0; LK_MS=0
+          : > /tmp/wu-ttfb.txt
+          # 进程替换而非管道喂 while：计数器要留在主 shell（管道会让 while 进子 shell）
+          while IFS= read -r P; do
+            [ -n "$P" ] || continue
+            case "$P" in /onedrive/*) ;; *) continue;; esac
+            T0=$(date +%s%N)
+            CODE=$(curl -s -o /tmp/wu-fsget.json -w '%{http_code}' -X POST "$LK_HOST/api/fs/get" \
+                  -H 'Content-Type: application/json' -H "Authorization: $LK_TOKEN" \
+                  -d "$(jq -nc --arg p "$P" '{path:$p}')" --max-time 30)
+            MS=$(( ( $(date +%s%N) - T0 ) / 1000000 ))
+            echo "直链预热 $(basename "$P") http=$CODE ${MS}ms"
+            LK_N=$((LK_N + 1)); LK_MS=$((LK_MS + MS))
+            # 直链首字节(TTFB)：302 之后播放器要新建 TLS 连接去 OneDrive 取第一个字节，
+            # 这是"点播放到出画面"里唯一能在服务端侧近似测到的客户端成本（1 字节 Range，
+            # 零流量代价）。测得慢 = OneDrive 侧响应慢，与本仓库的链路无关。
+            if [ "${WU_TTFB:-1}" != "0" ] && [ "$CODE" = "200" ]; then
+              URL=$(jq -r '.data.raw_url // empty' /tmp/wu-fsget.json 2>/dev/null)
+              if [ -n "$URL" ]; then
+                TTFB=$(curl -s -o /dev/null -w '%{time_starttransfer}' -r 0-0 \
+                       --max-time 20 "$URL" 2>/dev/null)
+                case "$TTFB" in
+                  ''|*[!0-9.]*) ;;
+                  *) echo "直链 TTFB $(basename "$P") ${TTFB}s"; printf '%s\n' "$TTFB" >> /tmp/wu-ttfb.txt;;
+                esac
+              fi
+            fi
+          done < /tmp/wu-paths-uniq.txt
+          rm -f /tmp/wu-paths.txt /tmp/wu-paths-uniq.txt /tmp/wu-fsget.json
+          if [ -s /tmp/wu-ttfb.txt ]; then
+            # 一次 awk 出三个数（均值/最大/条数），用 read 拆开，避免为拼一行跑三遍 awk
+            # v=$1+0 强制数值化：$1 与 m 都是 strnum，直接比会退化成字符串比较
+            # （"2" > "10" 为假，最大值会算错）
+            read -r TTFB_AVG TTFB_MAX TTFB_N <<<"$(awk '{v=$1+0; if (v > m) m = v; s += v; n++} END {printf "%.2f %.2f %d", s / n, m, n}' /tmp/wu-ttfb.txt)"
+            echo "直链 TTFB: n=${TTFB_N} 均值 ${TTFB_AVG}s 最大 ${TTFB_MAX}s"
+            printf 'LINK_TTFB=%s\n' "$TTFB_AVG" >> /tmp/warm-baseline.env
+          fi
+          rm -f /tmp/wu-ttfb.txt
+          if [ "$LK_N" -gt 0 ]; then
+            echo "直链预热完成: ${LK_N} 条（含回看预热 ${REC_N} 条）/ 合计 ${LK_MS}ms / 均值 $((LK_MS / LK_N))ms $(date '+%T')"
+          else
+            echo "直链预热: 无可用路径（recent 为空且 Latest 未返回 Path/MediaSources）$(date '+%T')"
+          fi
+
+          # ---------- 2. 链路基线（网络侧的两个读数，不是预热） ----------
+          # 紧跟着直链跑：零成本、秒级完成，取消 run 时也保得住这两个读数
+          # （排在海报墙/头尾这些慢段之后，中途被杀就白测了）。
+          # 其余各段测的都是服务器内部耗时；客户端感知的等待还要加"网络上的时间"：
+          #   隧道边缘机房 —— cloudflared 连到哪个 Cloudflare 机房。离你越远，客户端每次 API
+          #                    往返越贵，而这段完全不进服务器日志（ge2o 耗时只算服务端处理）。
+          #   隧道往返 TTFB —— 从公网经隧道域名打一次 Emby，测首字节。
+          #                    ⚠️ 这是**从 runner 出发**的读数，不代表客户端的真实往返；
+          #                    客户端那一侧只能靠 playlog 的 [起播] 出画探针（见 docs/emby.md）。
+          # 域名走 env EMBY_PUBLIC_HOST（由 VD secret 拼出，不写死、不落日志）。
+          # location 值大小写与位数都可能变（HKG / SJC / LAX1…），用宽松正则；
+          # 抓不到就退化为"未知"，不影响其余读数。
+          EDGE=$(grep -a 'Registered tunnel connection' /opt/logs/cloudflared.log 2>/dev/null \
+                 | grep -aoE 'location=[A-Za-z0-9]+' | tail -1 | cut -d= -f2)
+          echo "隧道边缘机房: ${EDGE:-未知}"
+          printf 'TUNNEL_EDGE=%s\n' "${EDGE:-}" >> /tmp/warm-baseline.env
+          if [ -n "${EMBY_PUBLIC_HOST:-}" ]; then
+            TT=$(curl -s -o /dev/null -w '%{time_starttransfer}' --max-time 20 \
+                 "https://${EMBY_PUBLIC_HOST}/emby/System/Info/Public" 2>/dev/null)
+            case "$TT" in
+              ''|*[!0-9.]*) echo "隧道往返 TTFB: 测量失败（超时或域名不通）";;
+              *)
+                # 不打印域名：公开日志里出现完整域名等于把入口地址公开出去
+                echo "隧道往返 TTFB: ${TT}s（经公网域名）"
+                printf 'TUNNEL_TTFB=%s\n' "$TT" >> /tmp/warm-baseline.env
+                ;;
+            esac
+          else
+            echo "隧道往返 TTFB: 跳过（未配置 EMBY_PUBLIC_HOST）"
+          fi
+
+          # ---------- 3. 海报墙预热 ----------
+          # 宽度档位读跨 run 统计 Top5（随备份跨 run 传递；兼容旧版无得分的 sizes 格式）。
+          # ⚠️ 不回退任何固定尺寸：没有客户端消费过的尺寸预热了也是白占空间，
+          # 无档位时本段与 3b 自然零请求（wallwarmer 本轮会把统计写回状态文件）。
+          # 零请求是预期行为，不是故障——日志里会打出"无（跳过）"说明原因。
+          # 请求只带 maxWidth：缓存键含参数组合，box-fit 下补 maxHeight 得到的是
+          # 更小的图，与客户端实际要的对不上（同 wallwarmer 口径）。
+          WU_SIZES=$(jq -r 'if has("scores") then .scores[]?[0] else .sizes[]? end' \
+                     /var/lib/emby/warm-state.json 2>/dev/null | tr '\n' ' ')
+          echo "海报墙/首屏预热宽度档: ${WU_SIZES:-无（跳过，等 wallwarmer 记录客户端档位）}"
+          N=0
+          for ID in $(jq -r '.[].Id' /tmp/wu-items.json | head -40); do
+            jq -r --arg id "$ID" '.[] | select(.Id==$id) | .ImageTags.Primary // empty' /tmp/wu-items.json > /tmp/wu-tag.txt 2>/dev/null
+            read -r TAG < /tmp/wu-tag.txt 2>/dev/null || TAG=
+            [ -n "$TAG" ] || continue
+            for W in $WU_SIZES; do
+              curl -s -o /dev/null "$GE2O/emby/Items/$ID/Images/Primary?maxWidth=$W&tag=$TAG"
+              N=$((N + 1))
+            done
+          done
+          echo "海报墙预热完成: ${N} 次请求 $(date '+%T')"
+
+          # ---------- 3b. 各媒体库首屏海报预热 ----------
+          # 上面的 Latest 只是"首页-最近添加"那 40 条；滑进某个媒体库的第一屏是另一批
+          # 条目，每张首图都要 经挂载冷读原图 → 现场缩放 → 写缓存（85k 条目不可能全量
+          # 预热）。这里对每个媒体库按默认排序（SortName）取前 WU_LIB_ITEMS 张预热，
+          # 让"点开任意媒体库的第一屏"也命中缓存。串行请求，避免并发冷读触发限流。
+          WU_LIB_ITEMS=${WU_LIB_ITEMS:-20}
+          LIB_N=0
+          # 宽度档位沿用上面的 $WU_SIZES（已含"无档位则零请求"语义）
+          VIEWS=$(curl -s "$EMBY/emby/Users/$USER_ID/Views?api_key=$KEY" \
+                  | jq -r '.Items[]?.Id' 2>/dev/null || true)
+          for VIEW in $VIEWS; do
+            T0=$(date +%s%N)
+            LIB_OK=0
+            # ImageTags 的值是十六进制串（无空格），"Id TAG" 空格分行即可安全 split
+            ROWS=$(curl -s "$EMBY/emby/Users/$USER_ID/Items?ParentId=$VIEW&Recursive=true&SortBy=SortName&SortOrder=Ascending&Limit=$WU_LIB_ITEMS&Fields=ImageTags&api_key=$KEY" \
+                   | jq -r '.Items[]? | "\(.Id) \(.ImageTags.Primary // "-")"' 2>/dev/null || true)
+            for ROW in $ROWS; do
+              ID=${ROW%% *}; TAG=${ROW#* }
+              { [ -n "$TAG" ] && [ "$TAG" != "-" ]; } || continue
+              for W in $WU_SIZES; do
+                curl -s -o /dev/null "$GE2O/emby/Items/$ID/Images/Primary?maxWidth=$W&tag=$TAG" || true
+                LIB_OK=$((LIB_OK + 1))
+              done
+            done
+            MS=$(( ( $(date +%s%N) - T0 ) / 1000000 ))
+            LIB_N=$((LIB_N + LIB_OK))
+            echo "媒体库首屏预热 view=$VIEW ${LIB_OK}张 ${MS}ms"
+          done
+          echo "媒体库首屏预热完成: 共 ${LIB_N} 张 $(date '+%T')"
+
+          # ---------- 4. 头尾预热 ----------
+          # Emby 起播会 ffprobe 文件，读的正是头部与尾部（moov / MKV SeekHead）。
+          # full 模式是稀疏缓存、只下载真正读过的区间，所以精准预热这两段即可让探测命中本地。
+          # 代价是真实 OneDrive 流量，故用 WU_BUDGET_MB 兜底；
+          # 这里测出的耗时同时就是"挂载冷读速度"的实测值，可反推 ffprobe 会花多久。
+          EDGE_N=0; EDGE_MS=0; USED_MB=0
+          for ID in $(jq -r '.[].Id' /tmp/wu-items.json | head -"$WU_EDGE_ITEMS"); do
+            [ "$USED_MB" -lt "$WU_BUDGET_MB" ] || { echo "头尾预热达预算 ${WU_BUDGET_MB}MB，停止 $(date '+%T')"; break; }
+            P=$(jq -r --arg id "$ID" '.[] | select(.Id==$id) | (.MediaSources[0].Path // .Path // empty)' /tmp/wu-items.json)
+            [ -n "$P" ] || continue
+            [ -f "$P" ] || { echo "头尾预热: 挂载上找不到 $(basename "$P")，跳过"; continue; }
+            T0=$(date +%s%N)
+            head -c "${WU_EDGE_MB}M" "$P" >/dev/null 2>&1
+            tail -c "${WU_EDGE_MB}M" "$P" >/dev/null 2>&1
+            MS=$(( ( $(date +%s%N) - T0 ) / 1000000 ))
+            echo "头尾预热 $(basename "$P") ${WU_EDGE_MB}MB×2 ${MS}ms"
+            EDGE_N=$((EDGE_N + 1)); EDGE_MS=$((EDGE_MS + MS)); USED_MB=$((USED_MB + WU_EDGE_MB * 2))
+          done
+          if [ "$EDGE_N" -gt 0 ]; then
+            echo "头尾预热完成: ${EDGE_N} 条 / ${USED_MB}MB / 合计 ${EDGE_MS}ms / 均值 $((EDGE_MS / EDGE_N))ms $(date '+%T')"
+          fi
+
+          # ---------- 5. 起播准备预热（PlaybackInfo 冷/热计时） ----------
+          # 客户端"点播放"的第一步是 POST /emby/Items/{id}/PlaybackInfo：Emby 在这一步组装
+          # MediaSources，必要时现场 ffprobe、提取内封字幕（都读挂载），ge2o 还会顺带把
+          # 媒体路径换成 OneDrive 直链。上游对该接口有 12 小时缓存，所以同一条目连打两次：
+          #   冷 = Emby 真实准备成本（ffprobe / 字幕提取 / 取直链）
+          #   热 = 命中缓存后的成本 ≈ 真正起播时这一段还要等的时间
+          # 两者之差就是"预热能省下的秒数"，也是"10 秒起播"里 Emby 侧占多少的直接答案。
+          # 预热的意义不只是测量：冷调用已把 Emby 侧的探测/字幕提取与直链一起跑完，
+          # 用户点开时走的是热路径。
+          PI_ITEMS=${WU_PI_ITEMS:-6}
+          PI_N=0
+          : > /tmp/wu-pi.txt
+          for ID in $(jq -r '.[].Id' /tmp/wu-items.json | head -"$PI_ITEMS"); do
+            BODY=$(jq -nc --arg u "$USER_ID" '{UserId:$u}')
+            T0=$(date +%s%N)
+            C1=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+                 "$GE2O/emby/Items/$ID/PlaybackInfo?api_key=$KEY" \
+                 -H 'Content-Type: application/json' -d "$BODY" --max-time 180)
+            C1_MS=$(( ( $(date +%s%N) - T0 ) / 1000000 ))
+            T0=$(date +%s%N)
+            C2=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+                 "$GE2O/emby/Items/$ID/PlaybackInfo?api_key=$KEY" \
+                 -H 'Content-Type: application/json' -d "$BODY" --max-time 60)
+            C2_MS=$(( ( $(date +%s%N) - T0 ) / 1000000 ))
+            echo "起播准备预热 item=$ID 冷=${C1_MS}ms(http=$C1) 热=${C2_MS}ms(http=$C2)"
+            printf '%s %s\n' "$C1_MS" "$C2_MS" >> /tmp/wu-pi.txt
+            PI_N=$((PI_N + 1))
+          done
+          if [ "$PI_N" -gt 0 ]; then
+            echo "起播准备预热完成: ${PI_N} 条 / $(awk '{c += $1; h += $2} END {printf "冷均值 %dms 热均值 %dms", c / NR, h / NR}' /tmp/wu-pi.txt) $(date '+%T')"
+          fi
+          rm -f /tmp/wu-pi.txt
+
+          # ---------- 5b. 回看条目的字幕预热（warm-state recent 带 id 的条目） ----------
+          # 首次播放带内封字幕的文件时，Emby 要现场跑一次 ffmpeg 把字幕抽出来
+          # （0.5~1.0s，是"点开到出画面"里唯一能提前干掉的一段）。对最近播过的条目
+          # 提前请求一次字幕流，把抽取结果塞进缓存；请求失败/该文件没有内封字幕都
+          # 无所谓——纯旁路，不影响任何播放链路。
+          SUB_N=0; SUB_MS=0
+          while IFS= read -r ID; do
+            case "$ID" in ''|*[!0-9]*) continue;; esac
+            BODY=$(jq -nc --arg u "$USER_ID" '{UserId:$u}')
+            PI_JSON=$(curl -s -m 60 -X POST "$GE2O/emby/Items/$ID/PlaybackInfo?api_key=$KEY" \
+                      -H 'Content-Type: application/json' -d "$BODY")
+            MSID=$(printf '%s' "$PI_JSON" | jq -r '.MediaSources[0].Id // empty' 2>/dev/null)
+            [ -n "$MSID" ] || continue
+            # 只预热内封字幕（IsExternal 为真的是外挂字幕文件，本来就直接读）
+            IDX=$(printf '%s' "$PI_JSON" | jq -r '.MediaSources[0].MediaStreams[]?
+                   | select(.Type=="Subtitle" and ((.IsExternal // false) | not))
+                   | .Index' 2>/dev/null | head -1)
+            case "$IDX" in ''|*[!0-9]*) continue;; esac
+            T0=$(date +%s%N)
+            SC=$(curl -s -o /dev/null -w '%{http_code}' -m 120 \
+                 "$EMBY/emby/Videos/$ID/$MSID/Subtitles/$IDX/Stream.srt?api_key=$KEY")
+            SUB_MS=$(( SUB_MS + ( $(date +%s%N) - T0 ) / 1000000 ))
+            SUB_N=$((SUB_N + 1))
+            echo "字幕预热 item=$ID 字幕流=$IDX http=$SC 耗时 $(( ( $(date +%s%N) - T0 ) / 1000000 ))ms"
+          done < <(jq -r '(.recent // [])[]?.id // empty' /var/lib/emby/warm-state.json 2>/dev/null | head -6)
+          [ "$SUB_N" -gt 0 ] && echo "字幕预热完成: ${SUB_N} 条 / 合计 ${SUB_MS}ms / 均值 $((SUB_MS / SUB_N))ms $(date '+%T')"
+          WU_EOF
+          EMBY_API_KEY="${{ secrets.EMBY_API_TOKEN }}" nohup bash /opt/warmup.sh > /opt/logs/warmup.log 2>&1 &
+
+      - name: start wall warmer
+        run: |
+          cat > /opt/wallwarmer.sh <<'WW_EOF'
+          #!/bin/bash
+          # 全库海报后台预热：把所有媒体条目的 Primary 海报尽量拉进 Emby 缓存
+          # （cache 软链 → /mnt/emby-cache），与 warmup.sh 的"首屏预热"互补——
+          # 首屏管"点开就热"，这里管"滑到哪都热"。首轮覆盖不全没关系：
+          # 缓存随备份持久化，按 DateCreated 倒序逐轮往深处推进。
+          # 保护措施：
+          #   - 直连 Emby(:8096)，不过 ge2o——避免把 ge2o 有限的内存缓存挤掉热条目
+          #   - 并发 WW_WORKERS + 间隔：挂载压力控制在低位（302 播放不走挂载，不受影响）
+          #   - /mnt 剩余低于阈值即停（缓存与 VFS 共享 /mnt，不与 VFS 的让位机制打架）
+          #   - Emby 连续不可达即退出（优雅停机/收尾阶段不再空转）
+          # 动态档位（跨 run 统计）：缓存键包含请求参数，客户端（Web/Infuse/爆米花）各要
+          # 各的宽度。状态文件存 [宽度,得分]（得分=按半衰期衰减的历史请求量），每轮启动
+          # 先对历史得分衰减一次，再与本轮 ge2o 实测计数合并；持续被消费的档位留存，
+          # 无人用的按半衰期退出（得分<1 淘汰），永远只留 Top-N——文件恒定百字节级。
+          KEY="$EMBY_API_KEY"
+          EMBY=http://127.0.0.1:8096
+          GE2O_LOG=/opt/logs/ge2o.log
+          USER_NAME="${EMBY_USER:-}"
+          [ -n "$USER_NAME" ] || { echo "wallwarmer: EMBY_USER 未配置，退出"; exit 0; }
+          USER_ID=$(curl -s "$EMBY/emby/Users?api_key=$KEY" \
+                    | jq -r --arg n "$USER_NAME" '.[] | select(.Name==$n) | .Id' | head -1)
+          [ -n "$USER_ID" ] || { echo "wallwarmer: 未找到目标用户（按 EMBY_USER 匹配），退出"; exit 0; }
+
+          WW_PAGE=500                                   # 每页条目数
+          WW_WORKERS=${WW_WORKERS:-2}                   # 并发数
+          WW_GAP=${WW_GAP:-0.2}                         # 每批间隔（秒）
+          # 最长预热时长（分钟）。默认 = 本轮保留时长 - 30：旧值写死 300min，大于保留
+          # 270min ⇒ wallwarmer 永远跑不到自然结束、打不出"共 N 次图片请求"结束行，
+          # 收尾通知的海报预热统计只能退回进度行（不足 200 请求时直接显示"未运行"）。
+          WW_MAX_MIN=${WW_MAX_MIN:-$(( ${EMBY_RUN_MINUTES:-300} - 30 ))}
+          # 调试短轮（保留 8min 等）时上式会变负，兜一个下限
+          [ "$WW_MAX_MIN" -ge 10 ] || WW_MAX_MIN=10
+          WW_SIZES_MAX=${WW_SIZES_MAX:-10}              # 访问尺寸上限：客户端用了几档就预热几档，超过则取得分最高的 Top-N
+          WW_DECAY=${WW_DECAY:-0.5}                     # 跨 run 衰减系数：每轮历史得分×0.5，无人消费的档位按半衰期退出
+          STATE=/var/lib/emby/warm-state.json           # 统计文件（随备份跨 run 传递），只存 Top-N 条 [宽度,得分]
+          WW_MIN_FREE_KB=${WW_MIN_FREE_KB:-10485760}    # /mnt 剩余低于 10GB 停止
+          DEADLINE=$(( $(date +%s) + WW_MAX_MIN * 60 ))
+          DONE=0 PAGE=0 EMBY_DOWN=0
+
+          free_mnt_kb() { df -k /mnt 2>/dev/null | awk 'NR==2 {print $4}'; }
+
+          # ---- 跨 run 统计：读历史得分并按半衰期衰减（每轮一次）----
+          # 旧格式（无 scores 的 sizes 数组）自动迁移：每档记 10 分起步
+          BASE=$(jq -r '.scores[]? | "\(.[0]) \(.[1])"' "$STATE" 2>/dev/null || true)
+          if [ -z "$BASE" ] && jq -e 'has("sizes")' "$STATE" >/dev/null 2>&1; then
+            BASE=$(jq -r '.sizes[]? | "\(.) 10"' "$STATE" 2>/dev/null || true)
+          fi
+          DECAYED=$(printf '%s' "$BASE" | awk -v d="$WW_DECAY" 'NF>=2 {s=$2*d; if(s>=1) printf "%s %.1f\n", $1, s}')
+          # 保底：衰减后不足 WW_KEEP_MIN 档时，从衰减前的 Top-N 补足（得分按 1.0 记）。
+          # 没有这条，长时间没人访问会把历史档位全部淘汰干净（0.5 连乘几轮就 <1），
+          # 下次访问的第一轮只能冷启动、要等第二轮才热——等于把学到的东西忘掉。
+          # ⚠️ 补足的只能是**历史实测过的尺寸**：$BASE 来自 warm-state.json，里面全是
+          # 客户端真实请求过的宽度。没有历史数据时一律不补——宁可保持零请求，
+          # 也不凭空造一个尺寸；真实流量一来，高分档位自然会把保底档挤下去。
+          # 衰减后的保底档数：有输入变量按输入的来，默认 5。
+          # 实际保留数还受 WW_SIZES_MAX 约束（persist_state 写回时只留 Top-N）
+          WW_KEEP_MIN=${WW_KEEP_MIN:-5}
+          if [ "$(printf '%s' "$DECAYED" | grep -c .)" -lt "$WW_KEEP_MIN" ] && [ -n "$BASE" ]; then
+            FILL=$(printf '%s\n' "$BASE" | sort -k2,2gr | head -"$WW_KEEP_MIN" \
+                   | awk '{printf "%s 1.0\n", $1}')
+            # DECAYED 优先、FILL 只补缺口：按宽度去重，先出现的取胜
+            BASE=$(printf '%s\n%s' "$DECAYED" "$FILL" | awk 'NF>=2 && !seen[$1]++')
+          else
+            BASE="$DECAYED"
+          fi
+          export BASE   # merged_sizes 的 awk 经 ENVIRON["BASE"] 读取（变量须导出）
+
+          # 合并得分 = 历史衰减分 + 本轮 ge2o 实测计数（排除 127.0.0.1：warmup.sh 的
+          # 首屏预热也走 ge2o，会把 400/600 的计数灌进来污染统计）。输出"得分 宽度"按分降序。
+          merged_sizes() {
+            grep -E '\| (GET|POST|HEAD) ' "$GE2O_LOG" 2>/dev/null | grep -v '127\.0\.0\.1' \
+              | grep -oE 'Images/Primary\?[^ ]*maxWidth=[0-9]+' \
+              | grep -oE 'maxWidth=[0-9]+' | sed 's/maxWidth=//' \
+              | sort | uniq -c \
+              | awk '
+                  # ⚠️ 历史得分经 ENVIRON["BASE"] 传入而非 -v：BASE 是多行文本，
+                  # awk -v 遇换行直接报 "newline in string"
+                  { live[$2]=$1 }
+                  END { n=split(ENVIRON["BASE"],b,"\n");
+                        for(i=1;i<=n;i++){ split(b[i],p," "); if(p[1]!=""){ if(!(p[1] in live)) live[p[1]]=0; live[p[1]]+=p[2]+0 } }
+                        for(w in live) printf "%.1f %s\n", live[w], w }' \
+              | sort -rn
+          }
+
+          # 统计写回：只留 Top-N（文件恒定百字节级）。/var/lib/emby 属主是 emby，
+          # runner 写不进，走 sudo tee；失败不影响预热。用 here-string 而非管道喂
+          # while——管道会让 while 进子 shell，first 标记失效、JSON 逗号丢失。
+          persist_state() { # $1="得分 宽度"多行
+            local entries="" first=1 w s recent
+            while read -r s w; do
+              [ -n "$w" ] || continue
+              [ "$first" -eq 1 ] || entries="${entries},"
+              entries="${entries}[$w,$s]"
+              first=0
+            done <<< "$(printf '%s' "$1" | sort -rn | head -"$WW_SIZES_MAX")"
+            # recent 字段（playlog 记录的最近播放路径，warmup 回看预热用）必须随写保留：
+            # 本函数是整体覆盖写，丢掉 recent 会让下轮的回看预热静默失效
+            recent=$(sudo jq -c '.recent // []' "$STATE" 2>/dev/null)
+            case "$recent" in ''|null) recent='[]';; esac
+            { printf '{"updated":%s,"scores":[%s],"recent":%s}' "$(date +%s)" "$entries" "$recent"
+            } | sudo tee "$STATE" >/dev/null 2>&1 || true
+          }
+          # ⚠️ 换序：BASE 是"宽度 得分"（:1876 从 scores 的 [宽度,得分] 读出），而
+          # persist_state 的契约是"得分 宽度"（:1920 按 `read -r s w` 拆）——此前直接
+          # 把 BASE 喂进去，宽度被当成得分、得分被当成宽度写回，海报预热实际拿
+          # "得分"（小数/个位数）当 maxWidth 请求，预热尺寸全错。
+          persist_state "$(printf '%s' "$BASE" | awk 'NF>=2 {print $2, $1}')"   # 启动即落盘衰减结果
+
+          echo "=== wallwarmer 启动 $(date '+%F %T')（并发=$WW_WORKERS 最长=${WW_MAX_MIN}min）==="
+          # 让 warmup.sh 的首屏预热先跑完（约 2-4 分钟），避免同时抢 OneDrive
+          sleep "${WW_START_DELAY:-180}"
+          while :; do
+            [ "$(date +%s)" -lt "$DEADLINE" ] || { echo "达到时长上限 ${WW_MAX_MIN}min，停止"; break; }
+            IDX=$((PAGE * WW_PAGE))
+            if ! curl -s -m 10 "http://127.0.0.1:8096/emby/System/Info/Public" >/dev/null 2>&1; then
+              EMBY_DOWN=$((EMBY_DOWN + 1))
+              [ "$EMBY_DOWN" -ge 3 ] && { echo "Emby 连续 3 次不可达，退出（收尾阶段）"; break; }
+              sleep 30; continue
+            fi
+            EMBY_DOWN=0
+            JSON=$(curl -s -m 30 "$EMBY/emby/Users/$USER_ID/Items?Recursive=true&SortBy=DateCreated&SortOrder=Descending&Limit=$WW_PAGE&StartIndex=$IDX&Fields=ImageTags&api_key=$KEY")
+            TOTAL=$(printf '%s' "$JSON" | jq -r '.TotalRecordCount // 0' 2>/dev/null)
+            # ⚠️ 分隔符用逗号而非空格：$ROWS 未加引号的 for 展开会按所有空白拆词，
+            # "Id TAG" 会被拆成两个独立"行"，Id 和 tag 错位组合（测试实测踩过）
+            ROWS=$(printf '%s' "$JSON" | jq -r '.Items[]? | "\(.Id),\(.ImageTags.Primary // "-")"' 2>/dev/null)
+            [ -n "$ROWS" ] || { echo "第 $((PAGE + 1)) 页无更多条目，遍历完成"; break; }
+            # 每页重算合并得分（历史衰减分 + 本轮 ge2o 实测累计），档位随客户端行为漂移自动跟随
+            MERGED=$(merged_sizes)
+            TOP=$(printf '%s' "$MERGED" | head -"$WW_SIZES_MAX" | awk '{printf "%s ", $2}')
+            if [ -z "$TOP" ]; then
+              # ⚠️ 不回退 400：没有客户端消费过的尺寸预热了也是白占空间——
+              # 等到有人浏览、日志里出现真实宽度再开跑
+              echo "尚无客户端图片请求数据，60s 后重试 $(date '+%T')"
+              sleep 60
+              continue
+            fi
+            PAGE=$((PAGE + 1))
+            # 统计写回：衰减分+本轮实测，只留 Top-N（≤5 条恒小）；ge2o 日志每轮
+            # 清零，跨 run 统计全靠它
+            persist_state "$MERGED"
+            echo "第 $PAGE 页 宽度档: $TOP（每条目预热 $(( $(printf '%s' "$TOP" | wc -w) )) 个尺寸）"
+            for ROW in $ROWS; do
+              ID=${ROW%%,*}; TAG=${ROW#*,}
+              { [ -n "$TAG" ] && [ "$TAG" != "-" ]; } || continue
+              # ⚠️ 请求只带 maxWidth 不带 maxHeight：缓存键包含参数组合，Emby Web 的
+              # 海报请求通常只带 maxWidth；box-fit 语义下补 maxHeight 会得到更小的图，
+              # 与客户端实际要的缓存对不上（白预热）
+              for W in $TOP; do
+                curl -s -m 30 -o /dev/null "$EMBY/emby/Items/$ID/Images/Primary?maxWidth=$W&tag=$TAG" &
+                DONE=$((DONE + 1))
+                # 并发闸：每 WW_WORKERS 张等一波
+                if [ $((DONE % WW_WORKERS)) -eq 0 ]; then wait; sleep "$WW_GAP"; fi
+                # 每 200 次请求报一次进度，每 500 次查一次 /mnt 余量
+                if [ $((DONE % 200)) -eq 0 ]; then
+                  echo "已预热 $DONE 请求 / 第 $PAGE 页 / 档位 $TOP / /mnt 剩余 $(free_mnt_kb)KB $(date '+%T')"
+                fi
+                if [ $((DONE % 500)) -eq 0 ]; then
+                  if [ "$(free_mnt_kb)" -lt "$WW_MIN_FREE_KB" ]; then
+                    echo "/mnt 剩余不足 ${WW_MIN_FREE_KB}KB，停止（已预热 $DONE 请求）"; break 3
+                  fi
+                fi
+              done
+            done
+            wait
+            case "$TOTAL" in ''|*[!0-9]*) ;; *) [ "$IDX" -ge "$TOTAL" ] && { echo "已覆盖全部 $TOTAL 条，遍历完成"; break; };; esac
+          done
+          echo "=== wallwarmer 结束: 共 $DONE 次图片请求 / $PAGE 页 $(date '+%F %T') ==="
+          WW_EOF
+          EMBY_API_KEY="${{ secrets.EMBY_API_TOKEN }}" EMBY_USER="${{ secrets.EMBY_USER }}" \
+            nohup bash /opt/wallwarmer.sh > /opt/logs/wallwarm.log 2>&1 &
+
+      - name: start incremental backup
+        # 运行期增量备份：把"收尾一次性打包 30GB"改成"运行期每 N 分钟传一次变化量"。
+        # 背景（2026-09-11 实测）：sleep 340m + 30GB 级流式打包必然超过 GitHub job
+        # 6h 硬上限，备份 step 每轮都被 SIGTERM（exit 143）→ 关键数据从未落云端。
+        # 现在关键数据在运行时就已经传完，收尾只剩一次差量同步（秒级到几分钟）。
+        # 一致性：SQLite 在 Emby 运行中直接 cp 可能拿到撕裂页，故优先 VACUUM INTO
+        # 做快照（不阻塞读写、不复制 -wal），失败才回退 cp。
+        # 排除：cache（软链到 /mnt 的图片缓存，体积大且可重建）、logs、transcoding-temp，
+        # 以及 metadata/library（Emby 下载的海报/背景图原图，2666 文件 / 878MB，
+        # 占快照 95% 文件数，可按需重建——带上它每轮恢复要多花 ~17min）。
+        env:
+          EMBY_API_KEY: ${{ secrets.EMBY_API_TOKEN }}
+        run: |
+          cat > /opt/emby_incbak.sh <<'IB_EOF'
+          #!/bin/bash
+          SRC=/var/lib/emby
+          DEST="${EMBY_BACKUP_DEST:?EMBY_BACKUP_DEST 未设置}"
+          STAGE=/tmp/emby-incbak
+          EVERY=${EMBY_BACKUP_EVERY_MIN:-25}
+          INTERVAL=$(( (EVERY > 0 ? EVERY : 25) * 60 ))
+          # 海报原图走独立通道（与核心快照互补：核心不含图像、图像通道只收图像），
+          # 目标目录取核心通道的上一级（…/emby/live → …/emby/images），互不覆盖
+          IMAGES_DEST="${DEST%/*}/images"
+          RCONF=$(rclone config file 2>/dev/null | tail -n1)
+          # ⚠️ apt 必须带超时（同 rclone-run 铁律）：镜像源不可达会挂住并吃掉整轮预算
+          command -v sqlite3 >/dev/null 2>&1 || timeout 300 sudo apt-get install -y -qq sqlite3 >/dev/null 2>&1 || true
+
+          snapshot() {
+            sudo rm -rf "$STAGE" 2>/dev/null
+            sudo mkdir -p "$STAGE/data"
+            for db in "$SRC"/data/*.db; do
+              [ -f "$db" ] || continue
+              b=$(basename "$db")
+              if sudo sqlite3 "$db" "VACUUM INTO '$STAGE/data/$b'" 2>/dev/null; then
+                :
+              else
+                sudo cp -a "$db" "$STAGE/data/$b" 2>/dev/null || true
+              fi
+            done
+            # 其余关键数据：config / plugins / metadata / root / 非 db 文件
+            # ⚠️ metadata/library 是 Emby 下载的海报/背景图原图（实测 2666 个文件 /
+            # 878MB，占整份快照 95% 的文件数与 83% 的体积），全部可按需重建——
+            # 带着它每轮恢复要多花 ~17 分钟（OneDrive 逐文件请求延迟，不是带宽）。
+            # 排除后首轮海报按需重建（风险见 docs/emby.md），缩略图由全量包与
+            # /mnt/emby-cache 兜底。
+            if command -v rsync >/dev/null 2>&1; then
+              sudo rsync -a --exclude 'cache/' --exclude 'logs/' --exclude 'transcoding-temp/' \
+                --exclude 'data/*.db' --exclude 'data/*.db-wal' --exclude 'data/*.db-shm' \
+                --exclude 'metadata/library/' \
+                "$SRC"/ "$STAGE"/ 2>/dev/null || true
+            else
+              for d in config plugins metadata root; do
+                [ -d "$SRC/$d" ] && sudo cp -a "$SRC/$d" "$STAGE"/ 2>/dev/null || true
+              done
+            fi
+            sudo chown -R "$(id -u):$(id -g)" "$STAGE" 2>/dev/null || true
+            # odlink 的 dir_cache 跨 run 持久化：它每 10 分钟把目录解析缓存 dump 到
+            # /tmp，这里顺带带上云，下一轮随快照恢复到 /var/lib/emby 后被装载——
+            # 目录解析就不必每轮从零爬（冷解析 1.75s vs 热命中 0.29s）。
+            # ⚠️ 必须在 chown 之后拷：这之前 STAGE 还归 root，runner 写不进去。
+            # ⚠️ 只在新快照**不比已恢复的那份少**时才覆盖：STAGE 里这份来自上面的
+            # rsync，就是本轮刚恢复出来的上轮缓存。若装载没成功（恢复没落地）或
+            # 落盘早于装载，/tmp 里的条目会远少于它——直接覆盖等于把跨轮传递链
+            # 自己掐断（odlink 侧也做了「未装载不落盘」的守卫，这里是第二道）。
+            if [ -f /tmp/odlink-dir-cache.json ]; then
+              # 单行 jq：多行 python -c 会让 YAML 块标量的续行掉到第 1 列，直接把 workflow 写坏
+              dc_count() { jq -r '(.entries // {}) | length' "$1" 2>/dev/null || echo 0; }
+              NEW_N=$(dc_count /tmp/odlink-dir-cache.json)
+              OLD_N=$(dc_count "$STAGE/odlink-dir-cache.json")
+              if [ "${NEW_N:-0}" -ge "${OLD_N:-0}" ]; then
+                # cp -p 保留 mtime：odlink 侧「内容没变就不重写」，mtime 因此不变；
+                # 保留它后 rclone 比对即可跳过 → 稳态下这份文件不再占每轮上传量。
+                # 用普通 cp 会把 mtime 刷成当前时间，等于每轮强制重传几十 MB。
+                cp -p /tmp/odlink-dir-cache.json "$STAGE/odlink-dir-cache.json" 2>/dev/null || \
+                  cp /tmp/odlink-dir-cache.json "$STAGE/odlink-dir-cache.json" 2>/dev/null || true
+              else
+                echo "dir_cache: 本轮快照 ${NEW_N} 条 < 已恢复 ${OLD_N} 条，保留云端更完整的那份"
+              fi
+            fi
+            # 播放事件日志也带上云：`[起播] item=N 客户端出画 +Xs` 是客户端侧**唯一**
+            # 的量化读数，而它此前只在 run 收尾才归档——想知道"这次播了多久"要么等
+            # 4.5 小时，要么取消轮（取消会中断用户正在看的片，2026-09-14 已经这么丢过
+            # 一次数据）。随快照上云后，最迟 25 分钟就能读到。文件只有几十 KB。
+            # 恢复侧会把它落到 /var/lib/emby/playlog.log（无副作用，Emby 不读它），
+            # 下一轮 rsync 带回来、再被这里覆盖成新的那份，不会累积。
+            if [ -f /opt/logs/playlog.log ]; then
+              cp /opt/logs/playlog.log "$STAGE/playlog.log" 2>/dev/null || true
+            fi
+            # 回填状态（dirs_cached / 停止原因）：dir_cache 覆盖率是起播取链的
+            # 唯一大项，"填到哪了"不该只能靠取消轮才能看——同 playlog 一个路子。
+            if [ -f /tmp/odwarm-status.txt ]; then
+              cp /tmp/odwarm-status.txt "$STAGE/odwarm-status.txt" 2>/dev/null || true
+            fi
+          }
+
+          sync_up() {  # 用 copy 而非 sync：远端不会被"本轮快照缺失"误删（安全优先）
+            # 与启动恢复侧同口径：小文件多，瓶颈在 OneDrive 的逐文件请求延迟而非带宽
+            # metadata/library 同样在这里再排一道：rsync 不可用时的 cp 兜底分支
+            # （只拷 config/plugins/metadata/root）不会经过上面的 exclude
+            rclone copy "$STAGE" "$DEST" --fast-list --transfers 16 --checkers 32 \
+              --low-level-retries 20 --onedrive-no-versions \
+              --exclude 'cache/**' --exclude 'logs/**' --exclude 'transcoding-temp/**' \
+              --exclude 'metadata/library/**' -v
+          }
+
+          once() {
+            T0=$(date +%s)
+            echo "=== 增量备份开始 $(date '+%F %T') dest=$DEST"
+            snapshot
+            N=$(sudo find "$STAGE" -type f 2>/dev/null | wc -l | tr -d ' ')
+            SZ=$(sudo du -sk "$STAGE" 2>/dev/null | awk '{print $1}')
+            echo "快照: ${N} 文件 / $(( SZ / 1024 ))MB"
+            if sync_up; then
+              echo "=== 增量备份完成 耗时 $(( $(date +%s) - T0 ))s $(date '+%T')"
+              return 0
+            fi
+            echo "[WARNING] 增量备份上传失败（耗时 $(( $(date +%s) - T0 ))s）"
+            return 1
+          }
+
+          sync_images() { # $1=等待锁的秒数（0=拿不到就跳过）
+            # 海报原图独立归档：copy 语义（云端始终保留最新一份），只传增量——
+            # 首轮约 1GB，稳态只有当轮新增的海报（秒级~分钟级）。
+            # /var/lib/emby 归 emby 用户，runner 读不了 → sudo + 显式 --config
+            # （sudo 会重置环境，不指配置的话 root 找不到 OneDrive remote）。
+            # --min-age 2m：跳过 2 分钟内仍在写入的文件，避免传半张图。
+            local WAIT="${1:-0}"
+            local SRC_IMG="$SRC/metadata/library"
+            local LOG=/tmp/emby-images-sync.log
+            [ -d "$SRC_IMG" ] || { echo "图像归档: 无 $SRC_IMG，跳过"; return 0; }
+            exec 9>/tmp/emby-images-sync.lock
+            flock -w "$WAIT" 9 || { echo "图像归档: 已有同步在进行，跳过本次"; return 0; }
+            local T0=$(date +%s)
+            echo "=== 图像归档开始 $(date '+%F %T') dest=$IMAGES_DEST"
+            if sudo rclone --config "${RCONF}" copy "$SRC_IMG" "$IMAGES_DEST/" \
+                 --fast-list --transfers 16 --checkers 32 --low-level-retries 20 \
+                 --onedrive-no-versions --min-age 2m -v > "$LOG" 2>&1; then
+              tail -n 3 "$LOG"
+              echo "=== 图像归档完成 耗时 $(( $(date +%s) - T0 ))s $(date '+%T')"
+              return 0
+            fi
+            tail -n 8 "$LOG"
+            echo "[WARNING] 图像归档上传失败（耗时 $(( $(date +%s) - T0 ))s）"
+            return 1
+          }
+
+          case "${1:-loop}" in
+            once)   once; exit $?;;
+            images) sync_images "${2:-0}"; exit $?;;
+          esac
+          # 首轮先报一下各目录体量，便于后续调参（metadata 大的话就要考虑排除它）
+          sudo du -sh "$SRC"/data "$SRC"/config "$SRC"/metadata "$SRC"/plugins "$SRC"/root 2>/dev/null || true
+          sleep 120   # 让 Emby 完成启动与 warmup 的冷读，避免首轮同步抢占带宽
+          # 图像定时归档的触发时刻（T+EMBY_IMAGE_SYNC_MIN，默认 60 分钟，每轮一次）
+          IMG_AT=$(( $(date +%s) + ${EMBY_IMAGE_SYNC_MIN:-60} * 60 ))
+          IMG_DONE=""
+          while :; do
+            once || true
+            # 到点后把图像归档丢到后台：首轮约 1GB（2~6 分钟），不能挡住下一轮核心快照；
+            # 与收尾的最终归档共用 flock，不会互相叠罗汉
+            if [ -z "$IMG_DONE" ] && [ "$(date +%s)" -ge "$IMG_AT" ]; then
+              IMG_DONE=1
+              nohup bash /opt/emby_incbak.sh images 300 >> /opt/logs/images-sync.log 2>&1 &
+              echo "图像归档（定时）已后台启动 $(date '+%T')"
+            fi
+            sleep "$INTERVAL"
+          done
+          IB_EOF
+          chmod +x /opt/emby_incbak.sh
+          nohup bash /opt/emby_incbak.sh loop > /opt/logs/incbackup.log 2>&1 &
+          # ---- 轻观测通道：小状态文件每 10 分钟上云（KB 级），与 25 分钟核心备份解耦 ----
+          # 让"回填进度 / 起播读数 / 海报补回结果"最迟 10 分钟可查，而不是等核心快照。
+          # 目标路径与核心快照相同（live/ 下同名覆盖），读取入口不变。playlog 截断到
+          # 512KB、img-restore 截断到 4KB（只留最近的，尺寸恒定）；odwarm-status.txt
+          # 本身只有十几行。
+          cat > /opt/emby_status_sync.sh <<'SS_EOF'
+          #!/bin/bash
+          # 轻观测通道。任何失败只记日志，绝不影响备份与播放。
+          set -u
+          DEST="${EMBY_BACKUP_DEST:?EMBY_BACKUP_DEST 未设置}"
+          EVERY=$(( ( ${EMBY_STATUS_SYNC_MIN:-10} > 0 ? ${EMBY_STATUS_SYNC_MIN:-10} : 10 ) * 60 ))
+          T=/tmp/emby-status-sync
+          while :; do
+            rm -rf "$T" && mkdir -p "$T"
+            [ -f /opt/logs/playlog.log ] && tail -c 524288 /opt/logs/playlog.log > "$T/playlog.log" || true
+            [ -f /tmp/odwarm-status.txt ] && cp /tmp/odwarm-status.txt "$T/odwarm-status.txt" || true
+            # 海报原图后台补回的结果：补没补成功只有这里能看到（它不进核心快照，
+            # 失败也不影响播放），顺手带上云，最迟 10 分钟可查
+            [ -f /opt/logs/img-restore.log ] && tail -c 4096 /opt/logs/img-restore.log > "$T/img-restore.log" || true
+            if rclone copy "$T" "$DEST" --fast-list --low-level-retries 10 \
+                 >> /opt/logs/status-sync.log 2>&1; then
+              echo "$(date '+%F %T') 状态上云完成"
+            else
+              echo "$(date '+%F %T') 状态上云失败" >> /opt/logs/status-sync.log
+            fi
+            rm -rf "$T"
+            sleep "$EVERY"
+          done
+          SS_EOF
+          chmod +x /opt/emby_status_sync.sh
+          nohup bash /opt/emby_status_sync.sh > /opt/logs/status-sync.log 2>&1 &
+
+      - name: start link prefetcher
+        # 把"取直链"从起播关键路径挪走（302 起播慢的主力：冷解析实测 0.65~0.86s）：
+        #   A) dir_cache 批量回填 —— 按 DateCreated 倒序遍历条目，对所属目录打一次
+        #      fs/list，odlink 会把该目录所有子条目一次写进 dir_cache（无 TTL）。
+        #      命中后首播只需 1 次 Graph 拿 downloadUrl，而不是逐段下钻 N 次。零视频流量。
+        #   B) 详情页预取 —— tail ge2o.log，客户端打开详情页必发 /emby/Items/{id}，
+        #      抓到就异步预热该条目的直链（含其目录），等你按播放时 link_cache 已热。
+        # 两个都是旁路：失败不影响任何播放链路。
+        if: env.PLAYBACK_MODE_INPUT != 'direct'
+        env:
+          EMBY_API_KEY: ${{ secrets.EMBY_API_TOKEN }}
+        run: |
+          if [ "${EMBY_PREFETCH:-1}" != "1" ]; then echo "直链预热器已关闭（EMBY_PREFETCH）"; exit 0; fi
+          cat > /opt/odwarm.sh <<'OW_EOF'
+          #!/bin/bash
+          source "$EMBY302_DIR/lib.sh"
+          KEY="$EMBY_API_KEY"
+          EMBY=http://127.0.0.1:8096
+          LK_HOST=$(link_host); LK_TOKEN=$(link_token)
+          MAX_DIRS=${EMBY_PREFETCH_MAX_DIRS:-400}
+          USER_NAME="${EMBY_USER:-}"
+
+          fs_get()  { curl -s -m 20 -o /dev/null -X POST "$LK_HOST/api/fs/get" \
+                        -H "Authorization: $LK_TOKEN" -H 'Content-Type: application/json' \
+                        -d "$(jq -nc --arg p "$1" '{path:$p}')"; }
+          fs_list() { curl -s -m 30 -o /dev/null -X POST "$LK_HOST/api/fs/list" \
+                        -H "Authorization: $LK_TOKEN" -H 'Content-Type: application/json' \
+                        -d "$(jq -nc --arg p "$1" '{path:$p}')"; }
+
+          [ -n "$USER_NAME" ] || { echo "预热器: EMBY_USER 未配置，退出"; exit 0; }
+          USER_ID=$(curl -s "$EMBY/emby/Users?api_key=$KEY" \
+                    | jq -r --arg n "$USER_NAME" '.[] | select(.Name==$n) | .Id' | head -1)
+          [ -n "$USER_ID" ] || { echo "预热器: 未找到目标用户，退出"; exit 0; }
+
+          # ---- B) 详情页预取（后台 tail）----
+          (
+            declare -A SEEN_AT=()
+            tail -F -n 0 /opt/logs/ge2o.log 2>/dev/null | while IFS= read -r line; do
+              ID=$(printf '%s' "$line" | grep -oE 'Items/[0-9]+' | head -1 | cut -d/ -f2)
+              case "$ID" in ''|*[!0-9]*) continue;; esac
+              NOW=$(date +%s); LAST=${SEEN_AT[$ID]:-0}
+              [ $(( NOW - LAST )) -gt 600 ] || continue
+              SEEN_AT[$ID]=$NOW
+              # 2>/dev/null：Emby 偶发返回非 JSON，jq 的 parse error 会刷进 odwarm.log
+              # 把真正的进度行挤掉（归档只 tail 30 行，实测被这两行占满）
+              P=$(curl -s -m 10 "$EMBY/emby/Items/$ID?api_key=$KEY" \
+                  | jq -r '.MediaSources[0].Path // .Path // empty' 2>/dev/null)
+              case "$P" in /onedrive/*) ;; *) continue;; esac
+              fs_list "$(dirname -- "$P")"
+              fs_get "$P"
+              echo "详情页预取 item=$ID $(basename "$P") $(date '+%T')"
+            done
+          ) &
+
+          # ---- A) dir_cache 批量回填（主进程）----
+          # 并发化：串行时每个 fs/list 约 2.6s（OneDrive 往返），400 个目录要 17 分钟，
+          # 服务刚起来的头十几分钟里 dir_cache 覆盖率极低、首播全走冷解析。改成攒批后
+          # 由 xargs -P 并发回填；并发度默认 8（保守起步，按 /stats 的 graph.err 与
+          # 429 反馈再逐步上调，用 EMBY_PREFETCH_PAR 覆盖，无需改代码）。
+          #
+          # 这是**后台优化**，绝不能抢真实播放的 Graph 配额（播放取链走同一个 token、
+          # 同一份配额），所以两条让路机制：
+          #   ① 播放让路：检测到有人在放（且 90 秒内还在上报进度）→ 并发降到
+          #      PAR_BUSY，并加宽批次间隔（缓存在跨轮持久化，本轮少填不会丢，下轮继续）
+          #   ② 限流退避：每批后读 odlink /stats 的 graph.err，涨了就说明在撞限流 →
+          #      批次间隔翻倍（上限 GAP_MAX），连续无新增错误再逐步收回
+          PAR=${EMBY_PREFETCH_PAR:-8}
+          PAR_BUSY=${EMBY_PREFETCH_PAR_BUSY:-2}
+          GAP_MAX=60
+          FLUSH_AT=$(( PAR * 2 ))
+          export LK_HOST LK_TOKEN
+          cat > /tmp/odwarm_list.sh <<'L_EOF'
+          #!/bin/bash
+          # 单目录 fs/list：xargs 拉起的子进程看不到父 shell 的函数，故独立成脚本
+          curl -s -m 30 -o /dev/null -X POST "$LK_HOST/api/fs/list" \
+            -H "Authorization: $LK_TOKEN" -H 'Content-Type: application/json' \
+            -d "$(jq -nc --arg p "$1" '{path:$p}')"
+          L_EOF
+          chmod +x /tmp/odwarm_list.sh
+          # 有人在放吗：必须"有 NowPlayingItem" **且** 最近 90 秒还在上报播放进度。
+          # 只看 NowPlayingItem 会把"暂停后扔在那儿的会话"也算成播放中，回填就永远
+          # 让路、一点也不填了。LastPlaybackCheckIn 带 7 位小数秒，直接字符串比会错，
+          # 故截掉小数部分再转 epoch。
+          playing() {
+            curl -s -m 10 "$EMBY/emby/Sessions?api_key=$KEY" 2>/dev/null | jq -e '
+              (now - 90) as $cut
+              | [ .[]? | select(.NowPlayingItem != null)
+                  | ((.LastPlaybackCheckIn // "") | split(".")[0] + "Z"
+                     | try fromdateiso8601 catch 0)
+                  | select(. > $cut) ]
+              | length > 0' >/dev/null 2>&1
+          }
+          stats_err() { curl -s -m 5 "$LK_HOST/stats" 2>/dev/null \
+                          | jq -r '.graph.err // 0' 2>/dev/null || echo 0; }
+          BATCH=()
+          # 回填状态写 /tmp/odwarm-status.txt：随 10 分钟轻观测通道上云，"填到哪了"
+          # 最迟 10 分钟可查，不必等收尾归档或取消轮。$1=当前原因（进行中/完成/中断）。
+          write_status() {
+            {
+              echo "updated=$(date '+%F %T')"
+              echo "reason=${1:-进行中}"
+              echo "dirs_backfilled=${DIRS} max_dirs=${MAX_DIRS} pages=${IDX} empty_pages=${EMPTY_PAGES}"
+              echo "graph_err_seen=${ERR_SEEN} gap=${GAP} par=${PAR}/${PAR_BUSY}"
+              echo "items_with_path=${WITH_PATH} items_no_path=${NO_PATH} items_scanned=${IDX}"
+              # 拿得到 Path 的条目按前两级目录的分布（最多 8 项，只进这个私有文件）
+              for k in "${!SEG2[@]}"; do printf '%s %s\n' "${SEG2[$k]}" "$k"; done \
+                | sort -rn | head -8 | sed 's/^/seg2 /'
+              echo "dirs_cached=$(curl -s -m 5 "$LK_HOST/stats" 2>/dev/null | jq -r '.dirs_cached // 0')"
+            } > /tmp/odwarm-status.txt 2>/dev/null || true
+          }
+          flush_batch() {   # 并发回填一批并刷新进度；空批直接返回
+            local n=${#BATCH[@]} par=$PAR
+            [ "$n" -gt 0 ] || return 0
+            playing && par=$PAR_BUSY      # 播放中降并发，给取链让路
+            printf '%s\n' "${BATCH[@]}" | xargs -P "$par" -n1 -I{} /tmp/odwarm_list.sh {}
+            DIRS=$((DIRS + n))
+            echo "目录回填 ${DIRS}/${MAX_DIRS}（并发 ${par}）累计 $(( $(date +%s) - T_START ))s $(date '+%T')"
+            BATCH=()
+            write_status "进行中"
+          }
+          IDX=0; DIRS=0; BAD_ROUNDS=0; EMPTY_PAGES=0; GAP=1; ERR_SEEN=$(stats_err)
+          NO_PATH=0; WITH_PATH=0
+          declare -A DSEEN=()
+          declare -A SEG2=()   # 诊断用：拿得到 Path 的条目按「前两级目录」计数（只进私有状态文件）
+          echo "=== dir_cache 回填启动 上限 ${MAX_DIRS} 个目录 并发 ${PAR}（播放中 ${PAR_BUSY}）$(date '+%F %T')"
+          # 条目来源 = /Users/{id}/Items（用户可见的库）。2026-09-14 曾怀疑"用户实际
+          # 播放的片源目录 0 命中"是用户作用域漏库，换成 admin 级 /emby/Items 后
+          # 用正确口径复核：**12/12 条播放过的路径（文件键 + 父目录键）全部在缓存里**，
+          # 该假设不成立，故改回 user 作用域（admin 版会扫进无关库、拉长回填）。
+          # 当时的探测误用带 /onedrive 前缀的完整路径和**标题字串**去匹配缓存键——
+          # 缓存键是去前缀存的，且 AV 库的条目标题与文件路径完全不同，全是假阴性。
+          while [ "$DIRS" -lt "$MAX_DIRS" ]; do
+            JSON=$(curl -s -m 30 "$EMBY/emby/Users/$USER_ID/Items?Recursive=true&SortBy=DateCreated&SortOrder=Descending&Limit=200&StartIndex=$IDX&Fields=Path,MediaSources&api_key=$KEY")
+            # Emby 偶发返回非 JSON（限流 / 500 / 半截响应）。此时 PATHS 也为空，
+            # 与"真的翻到最后一页"无法区分——原写法直接 break，实测 60/400 就提前
+            # 收工且不留任何结束行。这里单独识别：异常响应重试，连续 3 次才放弃。
+            if ! printf '%s' "$JSON" | jq -e '.Items' >/dev/null 2>&1; then
+              BAD_ROUNDS=$((BAD_ROUNDS + 1))
+              echo "目录回填: 第 $IDX 条起响应异常（非 JSON）重试 $BAD_ROUNDS/3 $(date '+%T')"
+              if [ "$BAD_ROUNDS" -ge 3 ]; then
+                REASON="响应异常中断"; echo "目录回填: 连续 3 次响应异常，提前结束（已回填 $DIRS 个目录）"
+                break
+              fi
+              sleep 10; continue
+            fi
+            BAD_ROUNDS=0
+            # 终止判据必须看「本页有没有条目」，不能看「本页有没有解析出 Path」：
+            # 有些页整页都是没 Path 的条目（虚拟条目 / 剧集壳等），原写法把这种页
+            # 当成"翻到底了"直接 break——实测覆盖率就卡在 1851 个目录上不去，
+            # 夜里播的老片（排在 DateCreated 列表后段）目录 0 命中、每次首播都要
+            # 现走冷解析。这里改成：整页无条目才收工；有条目但无 Path 只跳过该页。
+            NITEMS=$(printf '%s' "$JSON" | jq -r '(.Items // []) | length' 2>/dev/null || echo 0)
+            TOTAL=$(printf '%s' "$JSON" | jq -r '.TotalRecordCount // 0' 2>/dev/null || echo 0)
+            case "$NITEMS" in ''|*[!0-9]*) NITEMS=0;; esac
+            case "$TOTAL"  in ''|*[!0-9]*) TOTAL=0;;  esac
+            if [ "$NITEMS" -eq 0 ]; then
+              REASON="遍历完成"; echo "目录回填: 第 $IDX 条起无更多条目，遍历完成（共 $DIRS 个目录）"
+              break
+            fi
+            PATHS=$(printf '%s' "$JSON" | jq -r '.Items[]? | (.MediaSources[0].Path // .Path // empty)' 2>/dev/null)
+            if [ -z "$PATHS" ]; then
+              EMPTY_PAGES=$((EMPTY_PAGES + 1))
+              echo "目录回填: 第 $IDX 条起本页 ${NITEMS} 条无 Path，跳过该页（连续 ${EMPTY_PAGES}/5）$(date '+%T')"
+              [ "$EMPTY_PAGES" -lt 5 ] || { REASON="连续 5 页无 Path"; echo "目录回填: 连续 5 页无 Path，放弃（已回填 $DIRS 个目录）"; break; }
+            else
+              EMPTY_PAGES=0
+            fi
+            # 诊断（只进私有状态文件，不进公开日志）：本页有多少条拿不到 Path、
+            # 拿到的那些按「前两级目录」怎么分布。2026-09-14 实测缓存只覆盖 1,734
+            # 个目录、而实际播放的那些片源目录 0 命中——需要知道是"多数条目根本没有
+            # Path"还是"某些库压根没进这个 Items 查询"，两者的修法完全不同。
+            N_WITH_PATH=$(printf '%s' "$PATHS" | grep -c . || true)
+            NO_PATH=$((NO_PATH + NITEMS - N_WITH_PATH)); WITH_PATH=$((WITH_PATH + N_WITH_PATH))
+            while IFS= read -r S; do
+              [ -n "$S" ] && SEG2[$S]=$(( ${SEG2[$S]:-0} + 1 ))
+            done < <(printf '%s' "$PATHS" | sed 's#^/[^/]*/##' | awk -F/ 'NF>=2 {print $1"/"$2}')
+            while IFS= read -r P; do
+              [ -n "$P" ] || continue
+              D=$(dirname -- "$P")
+              case "$D" in /onedrive/*) ;; *) continue;; esac
+              [ -z "${DSEEN[$D]:-}" ] || continue
+              DSEEN[$D]=1
+              BATCH+=("$D")
+              [ "${#BATCH[@]}" -lt "$FLUSH_AT" ] || flush_batch
+              # 计数含未flush的批次，避免单页超额太多
+              [ "$(( DIRS + ${#BATCH[@]} ))" -lt "$MAX_DIRS" ] || break
+            done <<< "$PATHS"
+            flush_batch   # 收尾：不满一批的剩余目录
+            IDX=$((IDX + 200))
+            # 第二个终止判据：Emby 每条 Items 响应都带 TotalRecordCount，用它兜底，
+            # 免得个别页异常（假的分页游标）让循环空转到 MAX_DIRS。
+            if [ "$TOTAL" -gt 0 ] && [ "$IDX" -ge "$TOTAL" ]; then
+              REASON="遍历完 $TOTAL 条"; echo "目录回填: 已遍历全部 ${TOTAL} 条条目（共 $DIRS 个目录）"
+              break
+            fi
+            # 限流退避：Graph 错误计数涨了就翻倍间隔，连续无新增再逐步收回
+            NOW_ERR=$(stats_err)
+            if [ "$NOW_ERR" -gt "$ERR_SEEN" ]; then
+              ERR_SEEN=$NOW_ERR
+              GAP=$((GAP * 2)); [ "$GAP" -le "$GAP_MAX" ] || GAP=$GAP_MAX
+              echo "目录回填退避：Graph 错误计数升至 ${NOW_ERR}，批次间隔 → ${GAP}s $(date '+%T')"
+            elif [ "$GAP" -gt 1 ]; then
+              GAP=$((GAP / 2)); [ "$GAP" -ge 1 ] || GAP=1
+            fi
+            # 播放中额外放宽（至少 12s）：后台优化没必要和用户正在看的片抢配额
+            if playing; then
+              SLEEP_GAP=$((GAP * 4)); [ "$SLEEP_GAP" -ge 12 ] || SLEEP_GAP=12
+            else
+              SLEEP_GAP=$GAP
+            fi
+            [ "$SLEEP_GAP" -le "$GAP_MAX" ] || SLEEP_GAP=$GAP_MAX
+            sleep "$SLEEP_GAP"
+          done
+          echo "=== dir_cache 回填完成: ${DIRS} 个目录 $(date '+%F %T')"
+          write_status "${REASON:-达到上限 $MAX_DIRS}"
+          wait
+          OW_EOF
+          T_START=$(date +%s)   # 供脚本内进度行读取（export 让 nohup 子进程可见）
+          export T_START
+          EMBY_API_KEY="${{ secrets.EMBY_API_TOKEN }}" nohup bash /opt/odwarm.sh > /opt/logs/odwarm.log 2>&1 &
+
+      - name: sleep
+        run: |
+          # 保留时长由 EMBY_RUN_MINUTES 控制（默认 300 = 5 小时；调试时可手填 8 分钟）。
+          # ⚠️ 加上启动恢复与收尾增量备份，总时长必须留在 6h 以内——超过就又是
+          # "备份被 SIGTERM + 通知 skipped"。
+          MIN="${EMBY_RUN_MINUTES:-300}"
+          case "$MIN" in ''|*[!0-9]*) MIN=300;; esac
+          echo "本轮保留 ${MIN} 分钟（至 $(date -d "+${MIN} minutes" '+%F %T')）"
+          sleep "${MIN}m"
+      - name: archive diagnostics
+        if: always()
+        run: |
+          # 取消/失败时也拿得到诊断数据：抢在取消信号的 ~5 分钟宽限期内输出完（只 echo，秒级）。
+          # 必须排在 backup emby data 之前——备份是 30GB 级上传，宽限期内跑不完会被强杀，
+          # 排在它后面的话归档永远轮不到输出（2026-09-08 实测两次取消都因此拿不到日志）。
+          source "$EMBY302_DIR/lib.sh"
+          echo "--- warmup.log (tail 60) ---"
+          tail -n 60 /opt/logs/warmup.log 2>/dev/null || echo "(无 warmup.log)"
+          echo "--- incbackup.log（运行期增量备份, tail 30）---"
+          tail -n 30 /opt/logs/incbackup.log 2>/dev/null || echo "(无 incbackup.log)"
+          echo "--- odwarm.log（直链预热: 目录回填 + 详情页预取, tail 30）---"
+          tail -n 30 /opt/logs/odwarm.log 2>/dev/null || echo "(无 odwarm.log)"
+          echo "--- watchdog.log（302 健康失败行, 末 10；取证 run 37434959958 时整段缺失）---"
+          grep -a "302 health fail" /opt/logs/watchdog.log 2>/dev/null | tail -n 10 || true
+          echo "--- odlink /stats（缓存命中情况）---"
+          curl -s -m 5 http://127.0.0.1:5245/stats 2>/dev/null | jq -c . 2>/dev/null || echo "(odlink 未就绪)"
+          echo "--- seek.log（拖动取链统计）---"
+          if [ -s /opt/logs/seek.log ]; then
+            # v=$NF+0 强制数值化：$NF 与 m 都是 strnum，直接比会退化成字符串比较
+            awk '{v=$NF+0; n++; s += v; if (v > m) m = v} \
+                 END {printf "  n=%d 均值 %.1fs 最大 %.1fs\n", n, s / n, m}' /opt/logs/seek.log
+            tail -n 20 /opt/logs/seek.log
+          else
+            echo "(无 seek 记录)"
+          fi
+          echo "--- ge2o 请求耗时统计（按类型）---"
+          # 耗时列单位随量级变化（µs / ms / s）：只认秒会漏掉毫秒级请求——
+          # 实测 PlaybackInfo 全是 ms 级，首测统计里它整个分类都消失了。
+          grep -aE '\| [0-9.]+(µs|ms|s) \|' /opt/logs/ge2o.log 2>/dev/null | awk -F' \\| ' '
+            NF >= 6 {
+              unit = $3; sub(/^[0-9.]+/, "", unit)
+              val = $3; sub(/[^0-9.].*$/, "", val)
+              # +0 强制数值化：三元表达式会保留 val 的 strnum 属性，后续 ms > mx[k]
+              # 退化成字符串比较（实测输出过「均值 77ms 最大 9ms」——字符串下 "9" > "27"）
+              ms = ((unit == "µs") ? val / 1000 : ((unit == "ms") ? val : val * 1000)) + 0
+              k = "其它"
+              if ($6 ~ /PlaybackInfo/)    k = "起播准备 PlaybackInfo"
+              else if ($6 ~ /\/videos\//) k = "视频流 stream"
+              else if ($6 ~ /Subtitles/)  k = "字幕"
+              else if ($6 ~ /\/Images\//) k = "图片"
+              n[k]++; s[k] += ms; if (!(k in mx) || ms > mx[k]) mx[k] = ms
+            }
+            END { for (k in n) printf "  %s: n=%d 均值 %dms 最大 %dms\n", k, n[k], s[k] / n[k], mx[k] }' \
+            | sort
+          echo "--- ge2o.log（客户端请求 80, 脱敏）---"
+          ge2o_archive 80
+          echo "--- odlink.log（解析关键行 40, 脱敏）---"
+          # 纯 tail 会被 watchdog 每分钟一次的目录探针淹没，只取真正有信息量的行
+          grep -aE '段数=|解析失败|取直链失败|回退 OpenList|bootstrap 失败|列目录失败' \
+            /opt/logs/odlink.log 2>/dev/null | tail -n 40 | redact_urls || echo "(无 odlink.log)"
+          echo "--- odlink dir_cache 装载 ---"
+          # 装载行只在首次解析时出现一次；落盘每 10 分钟一行（4.5h 轮约 29 行）。
+          # 两者混在一起 tail，装载行必然被落盘行挤出窗口——跨 run 持久化是否生效
+          # 就看不到直接证据，只能靠 fast_path/graph.ok/dirs_cached 间接推断。
+          grep -aE 'dir_cache 装载' /opt/logs/odlink.log 2>/dev/null | tail -n 3 || echo "(无 dir_cache 装载记录)"
+          echo "--- odlink dir_cache 落盘（末 6 条）---"
+          grep -aE 'dir_cache 落盘' /opt/logs/odlink.log 2>/dev/null | tail -n 6 || echo "(无 dir_cache 落盘记录)"
+          echo "--- emby-console.log (tail 40, 脱敏) ---"
+          tail -n 40 /opt/logs/emby-console.log 2>/dev/null | redact_urls || echo "(无 emby-console.log)"
+          # 播放事件日志（playlog.log）：`[起播] item=N 客户端出画 +Xs` 是客户端侧
+          # 唯一的量化读数，必须在这里也归档一次。
+          # 为什么不能只靠末尾的自续触发 step：它在**取消轮**里会被跳过（实测
+          # 2026-09-14 取消 34810198024 时 24/25 两个 step 都是 skipped），而本 step
+          # 的 if: always() 在取消时照跑——只挂末尾等于把客户端侧数据押在一个
+          # 可能不执行的 step 上，那次取消就这么把读数弄丢了。
+          # [起播] 单列一段（tail 80 会被后续播放的其它日志挤掉，参考 dir_cache 的教训）。
+          echo "--- playlog.log [起播] 出画探针 ---"
+          grep -aF '[起播]' /opt/logs/playlog.log 2>/dev/null | tail -n 8 || echo "(无 [起播] 记录)"
+          echo "--- playlog.log (tail 60) ---"
+          tail -n 60 /opt/logs/playlog.log 2>/dev/null || echo "(无 playlog.log)"
+          # 回填自己的日志：dir_cache 覆盖率是起播取链的唯一大项，而"填到哪了/
+          # 为什么没填完"只有这里知道——是「遍历完成」（全库都覆盖了）还是
+          # 「连续 3 次响应异常」（提前中断）或「达到上限」（MAX_DIRS 卡住），
+          # 三种情形的后续动作完全不同。进度行只取末 3 条，避免刷屏。
+          echo "--- odwarm.log（回填关键行）---"
+          grep -aE '回填启动|回填完成|遍历完成|无更多条目|响应异常|退避|让路' \
+            /opt/logs/odwarm.log 2>/dev/null | tail -n 12 || echo "(无 odwarm.log)"
+          grep -aE '^目录回填 ' /opt/logs/odwarm.log 2>/dev/null | tail -n 3 || true
+          echo "--- img-restore.log（海报原图后台补回）---"
+          # 后台补回的成败只能从这份日志看：它不进核心快照、也不影响播放，
+          # 没有归档就等于"补没补成功"永远无人知晓
+          grep -aE '海报原图|补回|warning|ERROR' /opt/logs/img-restore.log 2>/dev/null | tail -n 6 || echo "(无 img-restore.log)"
+          echo "--- warmup.log（字幕预热 + 四个均值）---"
+          grep -aE '字幕预热|预热完成|均值' /opt/logs/warmup.log 2>/dev/null | tail -n 10 || echo "(无 warmup.log)"
+      - name: backup emby data
+        if: always()
+        run: |
+          set -euo pipefail
+          # 与 install emby 共用同一份公共函数，保证恢复侧与备份侧的校验口径一致
+          source "$EMBY302_DIR/lib.sh"
+          # run_elapsed_seconds：不要用 ${{ github.run_started_at }}（上下文已被平台移除，
+          # 会静默退化成"今天零点"）。详见 .github/scripts/lib/run_elapsed.sh 的文件头。
+          source "$GITHUB_WORKSPACE/.github/scripts/lib/run_elapsed.sh"
+
+          # 同步 OpenList 数据目录：仅当实例真正配置了存储（fs/list 实测通过）才回传，防止空数据覆盖远端
+          if [ -x /usr/local/bin/openlist ] && curl -s http://127.0.0.1:5244/ping >/dev/null 2>&1; then
+            OTOKEN=$(cat /tmp/openlist-token 2>/dev/null || true)
+            if [ -n "$OTOKEN" ] && curl -s -X POST http://127.0.0.1:5244/api/fs/list \
+                 -H "Authorization: $OTOKEN" -H 'Content-Type: application/json' \
+                 -d '{"path":"/onedrive","page":1,"per_page":1}' | jq -e '.code == 200' >/dev/null 2>&1; then
+              rm -rf /tmp/ol-persist && mkdir -p /tmp/ol-persist
+              cp /opt/openlist/config.json /tmp/ol-persist/ 2>/dev/null || true
+              cp /opt/openlist/data.db /tmp/ol-persist/ 2>/dev/null || true
+              rclone sync /tmp/ol-persist dropbox:self-hosted/openlist-emby/data/ -vv 2>/dev/null \
+                && echo "OpenList 数据已同步到 openlist-emby（config.json+data.db，无日志）" \
+                || echo "[WARNING] OpenList data persist failed"
+              rm -rf /tmp/ol-persist
+            else
+              echo "[WARNING] OpenList has no working storage; skip persist to protect remote data"
+            fi
+          fi
+
+          if [ ! -f /tmp/EMBY_READY_FOR_BACKUP ]; then
+              echo "⚠️ Emby 未能成功启动，跳过备份以防空数据覆盖云端。"
+              exit 0
+          fi
+
+          # 优雅停机
+          SHUTDOWN_CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+            -H "X-Emby-Token: ${{ secrets.EMBY_API_TOKEN }}" http://127.0.0.1:8096/System/Shutdown || echo 000)
+          echo "优雅停机: http=$SHUTDOWN_CODE（401 说明该密钥已失效，Emby 只能被 runner 强杀）"
+          sleep 15
+
+          # 只有在本地模式下才回传（避免覆盖云端的软链接源文件）
+          if [ ! -L /var/lib/emby ]; then
+              validate_emby_data /var/lib/emby
+              # ① 收尾增量同步（必做）：Emby 已优雅停机，这一份快照最一致。
+              #    运行期已经把绝大部分传上去了，这里只补最后一轮差量。
+              echo "🚀 收尾增量备份（关键数据，必做）..."
+              if [ -x /opt/emby_incbak.sh ] && bash /opt/emby_incbak.sh once; then
+                echo "✅ 关键数据已增量同步到 ${EMBY_BACKUP_DEST}"
+                echo "增量完成" > /tmp/emby-backup-result
+              else
+                echo "::warning::收尾增量备份失败（关键数据本轮未落云端）"
+                echo "增量失败" > /tmp/emby-backup-result
+              fi
+
+              # ①b 海报原图最终归档（可再生成，优先级最低）：排在核心增量之后，
+              #    剩余预算不足 15 分钟就跳过——原图丢了 Emby 会重新下载，绝不能
+              #    为它把整个 step 拖向 6h 上限（历史事故：备份被 TERM、通知 skipped）。
+              #    flock 与运行期的定时归档互斥，不会叠罗汉。
+              ELAPSED=$(run_elapsed_seconds)
+              IMG_LEFT=$(( ${EMBY_JOB_BUDGET:-19800} - ELAPSED - ${EMBY_IMAGE_SYNC_BUDGET:-600} ))
+              if [ -x /opt/emby_incbak.sh ] && [ "$IMG_LEFT" -ge 0 ] \
+                 && bash /opt/emby_incbak.sh images 900; then
+                echo "✅ 海报原图已最终归档（剩余预算 $((IMG_LEFT / 60)) 分钟）"
+              else
+                echo "⏭️ 海报原图归档跳过或失败（剩余预算 $((IMG_LEFT / 60)) 分钟）——原图可由 Emby 重新生成，不影响播放"
+              fi
+
+              # ② 全量打包（含图片缓存）：只在剩余预算够的时候做。
+              #    关键数据已经安全，缓存丢了只是重新冷读，绝不能为了它把
+              #    整个 step 拖过 6h 上限（历史事故：备份被 TERM、通知 skipped）。
+              ELAPSED=$(run_elapsed_seconds)
+              ETA=${EMBY_FULL_BACKUP_ETA:-2700}
+              LEFT=$(( ${EMBY_JOB_BUDGET:-19800} - ELAPSED - ETA ))
+              case "${EMBY_FULL_BACKUP:-auto}" in
+                0|false|no)
+                  echo "⏭️ 全量打包已关闭（EMBY_FULL_BACKUP=${EMBY_FULL_BACKUP}）"
+                  printf '%s · 全量已关闭\n' "$(cat /tmp/emby-backup-result 2>/dev/null)" > /tmp/emby-backup-result.tmp
+                  mv /tmp/emby-backup-result.tmp /tmp/emby-backup-result
+                  ;;
+                *)
+                  if [ "$LEFT" -lt 0 ]; then
+                    echo "⏭️ 剩余预算不足（已运行 $((ELAPSED / 60)) 分钟，全量需约 $((ETA / 60)) 分钟），跳过全量打包——图片缓存本轮不回传"
+                    printf '%s · 全量跳过（预算不足）\n' "$(cat /tmp/emby-backup-result 2>/dev/null)" > /tmp/emby-backup-result.tmp
+                    mv /tmp/emby-backup-result.tmp /tmp/emby-backup-result
+                  else
+              echo "🚀 本地模式运行结束，正在打包数据回传（含图片缓存）..."
+              src_kb=$(sudo du -skL /var/lib/emby | awk '{print $1}' || echo 0)
+              if [ -z "${src_kb:-}" ] || [ "$src_kb" -le 0 ]; then
+                # 拿不到体积就跳过全量：关键数据已增量同步，不必为了缓存让整个 step 失败
+                echo "❌ 全量打包预检失败（源体积未知），跳过"
+                printf '%s · 全量跳过（预检失败）\n' "$(cat /tmp/emby-backup-result 2>/dev/null)" > /tmp/emby-backup-result.tmp
+                mv /tmp/emby-backup-result.tmp /tmp/emby-backup-result
+              else
+              echo "待压缩目录大小: ${src_kb}KB"
+              # 打包是流式的（tar 管道直进 rcat，不落 staging），根分区只需容下
+              # zstd 工作内存与 rclone 缓冲，1GB 足够；写死 4GB 只会在根分区紧张时误杀。
+              require_free_kb /var/lib/emby $((1024 * 1024)) "emby archive preflight (root, 流式不落盘)"
+              # 流式：tar 直接管道进 rcat 上传 OneDrive（含图片缓存），30GB 级 tarball 不落本地盘
+              if sudo tar -I 'zstd -3 -T0' -chf - \
+                --exclude='logs' \
+                --exclude='transcoding-temp' \
+                -C /var/lib/emby . \
+                | rclone rcat onedrive:backup/emby/emby-backup.tar.zst -v
+              then
+                echo "📤 全量备份已流式上传 OneDrive:emby-backup/"
+                printf '%s · 全量完成\n' "$(cat /tmp/emby-backup-result 2>/dev/null)" > /tmp/emby-backup-result.tmp
+              else
+                echo "::warning::全量打包失败（关键数据已增量同步，图片缓存本轮未回传）"
+                printf '%s · 全量失败\n' "$(cat /tmp/emby-backup-result 2>/dev/null)" > /tmp/emby-backup-result.tmp
+              fi
+              mv /tmp/emby-backup-result.tmp /tmp/emby-backup-result 2>/dev/null || true
+              fi
+                  fi
+                  ;;
+              esac
+              cleanup_archive_workdir
+          else
+              echo "😴 当前为软链接模式，跳过本地打包备份。"
+              echo "跳过（软链接模式）" > /tmp/emby-backup-result
+          fi
+          echo "备份结果: $(cat /tmp/emby-backup-result 2>/dev/null || echo 未知)"
+
+      - name: send telegram notification
+        if: always()
+        env:
+          # 发送走 send_tg（429 按 retry_after 重试 + HTML 解析失败直接报错不重发 + 预览禁用），需注入标准名
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # 重要档凭据（Emby 停止通知 tier=alert 直达 @SaberFuckBot，无回落）
+          TELEGRAM_BOT_TOKEN_ALERT: ${{ secrets.TELEGRAM_BOT_TOKEN_ALERT }}
+          TELEGRAM_CHAT_ID_ALERT: ${{ secrets.TELEGRAM_CHAT_ID_ALERT }}
+          TG_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # 失败位置采集：Jobs API 查本轮失败 step（仅 failure/cancelled 时用到）
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source "$EMBY302_DIR/lib.sh"
+          STATUS="${{ job.status }}"
+          MODE=$(cat /tmp/PLAYBACK_MODE 2>/dev/null || echo unknown)
+          case "$STATUS" in
+            success) STATUS_EMOJI="✅";;
+            failure) STATUS_EMOJI="❌";;
+            cancelled) STATUS_EMOJI="⛔";;
+            # 未知状态用 ⚠️（❓ 不在规范 · 状态图标内，属自造前缀）
+            *) STATUS_EMOJI="⚠️";;
+          esac
+          # 2026-11-18 档位收紧（规范 · 档位判定）：正常收尾 → 普通；失败 / 中断 → alert
+          case "$STATUS" in
+            success) STATUS_TIER="";;
+            *)       STATUS_TIER="alert";;
+          esac
+          # 运行时长不再在本 step 自算（旧 '%dh %dm' 写法与全库收尾区不一致）：
+          # 统一交给 tg_add_footer（读 step env 的 TG_RUN_URL；时长走开机时刻兜底）
+          # 302 链路统计：直链命中/未取到/解析失败/回落 OpenList 次数（odlink /stats）
+          # 文案面向非技术读者：不出现服务代号/internal 术语，专有名词另配说明行
+          OD_SUMMARY="直链服务未运行"
+          OD_NOTE=""
+          if curl -fsS -m 5 http://127.0.0.1:5245/ping >/dev/null 2>&1; then
+            S=$(curl -s -m 5 http://127.0.0.1:5245/stats 2>/dev/null || true)
+            G_GET=$(printf '%s' "$S" | jq -r '.fs.get // 0' 2>/dev/null || echo 0)
+            G_OK=$(printf '%s' "$S" | jq -r '.fs.link_ok // 0' 2>/dev/null || echo 0)
+            G_MISS=$(printf '%s' "$S" | jq -r '.fs.link_miss // 0' 2>/dev/null || echo 0)
+            G_ERR=$(printf '%s' "$S" | jq -r '.fs.resolve_err // 0' 2>/dev/null || echo 0)
+            G_FB=$(printf '%s' "$S" | jq -r '.fs.fallback // 0' 2>/dev/null || echo 0)
+            G_XD=$(printf '%s' "$S" | jq -r '.fs.cross_drive // 0' 2>/dev/null || echo 0)
+            OD_SUMMARY="成功取到 ${G_OK} / 未取到 ${G_MISS} / 解析失败 ${G_ERR} / 改走备用 ${G_FB} / 跨网盘 ${G_XD}（共 ${G_GET} 次）"
+            OD_NOTE="改走备用 = 该文件取不到 OneDrive 直链、改由 OpenList 转发；跨网盘 = 一次取链横跨了多个网盘"
+          fi
+          # 全库海报预热统计：取 wallwarm.log 最后的进度数字与档位。
+          # 优先解析"结束"行（正常收尾时最准确）；cancelled 中途被杀时该行不存在，
+          # 退回每 200 请求的进度行；不足 200 请求（基本没跑起来）就显示未运行。
+          WW_SUMMARY="未运行"
+          if [ -f /opt/logs/wallwarm.log ]; then
+            # ⚠️ 本 step 跑在 `bash -e` 下：`VAR=$(… | grep …)` 无匹配即返回 1，整个通知
+            # step 静默 exit 1（收尾通知直接消失）。而 `A=$(…) || A=$(…)` 的"兜底"在这
+            # 里永不可达——前者先死。故每条管道都自己吃掉失败（|| true）。
+            WW_N=$(grep -oE '共 [0-9]+ 次图片请求' /opt/logs/wallwarm.log 2>/dev/null | tail -1 | grep -oE '[0-9]+' || true)
+            [ -n "$WW_N" ] || WW_N=$(grep -oE '已预热 [0-9]+ 请求' /opt/logs/wallwarm.log 2>/dev/null | tail -1 | grep -oE '[0-9]+' || true)
+            WW_TOP=$(grep '宽度档:' /opt/logs/wallwarm.log 2>/dev/null | tail -1 | sed -E 's/.*宽度档: ([^（]*).*/\1/' | tr -s ' ' || true)
+            case "$WW_N" in ''|0) ;; *) WW_SUMMARY="${WW_N} 次请求 / 宽度档 ${WW_TOP:-?}";; esac
+          fi
+          # 本轮活跃客户端：authentication.db 登态表中本轮有活动的 AppName（去重）。
+          # 活动窗口锚定 run 起点——/tmp/link-host 由本轮早期步骤创建，mtime 即本轮开始。
+          # 只列 AppName 不带设备名/用户名：TG 私信与公开日志同源（公开日志安全边界，
+          # 设备名可能含个人信息）；排除预热器自建的 'emby302 workflow' 登录态。
+          CLIENTS="未知"
+          # ⚠️ apt 必须带超时（同 rclone-run 铁律）；本步已 source lib.sh，直接复用公共函数
+          ensure_apt_pkg sqlite3 || true
+          if command -v sqlite3 >/dev/null 2>&1 && [ -f /var/lib/emby/data/authentication.db ]; then
+            CUT=$(stat -c %Y /tmp/link-host 2>/dev/null || echo $(( $(date +%s) - 7 * 3600 )))
+            CLIENTS=$(sudo sqlite3 -readonly /var/lib/emby/data/authentication.db \
+              "SELECT group_concat(AppName, '、') FROM (SELECT DISTINCT AppName FROM Tokens_2
+                WHERE IsActive=1 AND DateLastActivityInt >= $CUT AND AppName != '' AND AppName != 'emby302 workflow')" 2>/dev/null) || CLIENTS="未知"
+            [ -n "$CLIENTS" ] || CLIENTS="无记录"
+          fi
+          # 统一 HTML 版式 + 统一收尾区（发送层；本 step 无 checkout 依赖，脚本目录
+          # 已由 EMBY302_DIR 旁的 checkout 提供）
+          source "${GITHUB_WORKSPACE}/.github/scripts/telegram/tg_notify.sh"
+          case "$MODE" in
+            302) MODE_DESC="302 直链 · 播放器直连网盘";;
+            direct) MODE_DESC="中转 · 视频经服务器转发";;
+            *) MODE_DESC="$MODE";;
+          esac
+          case "$STATUS" in
+            success) STATUS_CN="成功";;
+            failure) STATUS_CN="失败";;
+            cancelled) STATUS_CN="中断";;
+            *) STATUS_CN="$STATUS";;
+          esac
+          # 失败位置/原因采集（2026-10-11）：收尾通知此前不带失败细节，主人只能点日志链接自翻。
+          # 位置 = Jobs API 里 conclusion=failure 的 step 名；原因 = 关键脚本主动落盘的
+          # /tmp/wf-fail-reason（如 setup_rclone.sh 有效性检查失败时写入，一行文本）。
+          # ⚠️ 本 step 在 bash -e 下跑：每条管道都自带 || true，防静默 exit（同上文 WW_N 教训）
+          FAIL_LOC=""
+          FAIL_REASON=""
+          if [ "$STATUS" != "success" ]; then
+            FAIL_LOC=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" \
+              --jq '.jobs[] | .steps[]? | select(.conclusion=="failure") | .name' 2>/dev/null \
+              | head -3 | paste -sd '、' - || true)
+            # 兜底：step 级没采到（如 job 整体挂）就报 job 名
+            if [ -z "$FAIL_LOC" ]; then
+              FAIL_LOC=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" \
+                --jq '.jobs[] | select(.conclusion=="failure") | .name' 2>/dev/null \
+                | head -3 | paste -sd '、' - || true)
+            fi
+            FAIL_REASON=$(cat /tmp/wf-fail-reason 2>/dev/null || true)
+          fi
+          msg=""
+          tg_add_title msg "${STATUS_EMOJI} Emby 服务停止"
+          tg_add_kv msg "状态" "${STATUS_CN}"
+          if [ -n "$FAIL_LOC" ]; then tg_add_path msg "失败位置" "$FAIL_LOC"; fi
+          tg_add_kv msg "模式" "${MODE_DESC}"
+          tg_add_kv msg "本轮直链" "$OD_SUMMARY"
+          tg_add_kv msg "海报预热" "$WW_SUMMARY"
+          # 备份结果：运行期增量 + 收尾全量的最终结论（backup step 写入 /tmp/emby-backup-result）
+          tg_add_kv msg "数据备份" "$(cat /tmp/emby-backup-result 2>/dev/null || echo 未知)"
+          tg_add_kv msg "播放客户端" "$CLIENTS"
+          tg_add_kv msg "时间" "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M（东八区）')"
+          # 说明行（tg_add_note，段前空行）：统计里的两个内部口径补一句人话
+          if [ -n "$OD_NOTE" ]; then tg_add_note msg "$OD_NOTE"; fi
+          # 失败原因 = 原始异常串（机器值）→ <pre>（规范 · 取值行口径/多行块）：<pre> 是
+          # 正文最后一块、其后只跟 footer，故放全部 kv/说明行之后、收尾区之前。
+          # tg_add_pre/tg_add_block 不带段前空行，紧随 kv 行时手补一个（规范 · 空行的来源 3）。
+          if [ -n "$FAIL_REASON" ]; then tg_append msg $'\n'; tg_add_pre msg "$FAIL_REASON"; fi
+          # 统一收尾区（⏱ 已运行 X · 🔗 运行日志；读 step env 的 TG_RUN_URL，时长走开机时刻兜底）
+          tg_add_footer msg
+          echo "TG(收尾): 已构建统一版式消息"
+          # 走发送层而非 curl 直发：429 重试已内建，HTML 解析失败直接报错（规范 · 发送层），
+          # 429 限流自动等待重试，disable_web_page_preview 内置
+          # 档位直取 "$STATUS_TIER"：写成 ${STATUS_TIER:-alert} 会把 success 分支的
+          # 空串当缺省 → ✅ 成功也进告警 bot（2026-11 文档核对发现）
+          send_tg "$msg" "$STATUS_TIER" || echo "::warning::收尾 TG 通知发送失败"
+
+      # ===== 自续触发（流式接力）=====
+      # 一轮结束立刻 dispatch 下一轮，中间不留空档；cron 只做链条断裂时的兜底。
+      # 三道护栏：① 开关（调试可关）② 人工取消不接力 ③ 已有排队 run 不重复触发
+      - name: 自续触发（下轮接力）
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # ⚠️ 不能写成 inputs.self_retrigger != false：schedule 触发时 inputs.x 为空串，
+          # GitHub 松比较下 '' == false → 定时运行永远跳不过这道判断（全库已踩过一次）
+          EMBY_SELF_RETRIGGER: ${{ github.event.inputs.self_retrigger || 'true' }}
+          # 不注入 TG_RUN_STARTED_AT：平台无 github.run_started_at 上下文，注入恒为空串；
+          # run_elapsed_seconds 直接走 /proc/1 兜底（见 .github/scripts/lib/run_elapsed.sh）
+        run: |
+          set -e
+          # redact_log / redact_urls 来自 emby302/lib.sh。**必须 source**：
+          # 步骤之间不共享 shell，此前漏了这句 → 归档时整段报
+          # "redact_log: command not found"、四段日志全空（2026-09-13 实测两轮）。
+          source "$EMBY302_DIR/lib.sh"
+          # run_elapsed_seconds 同样在这里被调用（人工取消判定）：此前本步骤只 source 了
+          # lib.sh → command not found → exit 127，接力链断在本步骤，且下面 playlog/ge2o
+          # 等归档全部跟着丢（同一轮里 backup 步骤两处 source 是齐的，只有这里漏了）。
+          source "$GITHUB_WORKSPACE/.github/scripts/lib/run_elapsed.sh"
+          # 护栏结论先记下来、不早退：本步骤同时承载播放事件日志与各服务日志的归档，
+          # 而"跳过接力"恰恰是健康接力链里的常态（上一轮还没结束，队列里有 run）。
+          # 此前三个分支都是直接 exit 0 → playlog.log 大多数轮次根本没归档过。
+          SKIP_REASON=""
+          if [ "${EMBY_SELF_RETRIGGER:-true}" != "true" ]; then
+            echo "self_retrigger=false，本轮结束后静止"
+            SKIP_REASON="开关关闭"
+          fi
+          REPO="${{ github.repository }}"
+          # ⚠️ 不要用 ${{ github.run_started_at }} 做算术：该表达式上下文已被平台移除
+          # （展开成空串 → date -d "" 退化成"北京时间当天零点"），实测会把"运行 317 分钟"
+          # 报成 664 分钟，并让下面这道护栏变成"现在是不是 05:50 之前"。
+          ELAPSED=$(run_elapsed_seconds)
+          # 6h 上限导致的取消 elapsed ≈ 21600s；远小于它说明是人为取消，不替你续
+          if [ -z "$SKIP_REASON" ] && [ "${{ job.status }}" = "cancelled" ] && [ "$ELAPSED" -lt 21000 ]; then
+            echo "本轮被取消且仅运行 $((ELAPSED / 60)) 分钟，判定为人工取消，不接力"
+            SKIP_REASON="人工取消"
+          fi
+          if [ -z "$SKIP_REASON" ]; then
+            PENDING=$(gh run list -R "$REPO" --workflow=emby.yml --limit 30 --json status \
+              | jq '[.[] | select(.status == "queued" or .status == "waiting" or .status == "pending")] | length')
+            if [ "${PENDING:-0}" -gt 0 ]; then
+              echo "已有 ${PENDING} 个排队/等待中的运行，跳过接力"
+              SKIP_REASON="已有 ${PENDING} 个排队运行"
+            fi
+          fi
+          if [ -z "$SKIP_REASON" ]; then
+            gh workflow run emby.yml -R "$REPO"
+            echo "✅ 已触发下一轮接力（本轮 ${{ job.status }}，运行 $((ELAPSED / 60)) 分钟，备份=$(cat /tmp/emby-backup-result 2>/dev/null || echo 未知)）"
+          else
+            echo "⏭️ 未接力：${SKIP_REASON}（本轮 ${{ job.status }}，运行 $((ELAPSED / 60)) 分钟）"
+          fi
+          # ---- 以下为诊断归档，无论是否接力都必须输出（此前被上面的 exit 0 挡掉） ----
+          # 播放事件日志归档：便于排查"播了但没通知"
+          echo "--- playlog.log (tail 80) ---"
+          tail -n 80 /opt/logs/playlog.log 2>/dev/null || echo "(无 playlog.log)"
+          # ge2o 分段耗时统计：把"点播放到出画面"的等待按请求类型拆开——起播准备(PlaybackInfo) /
+          # 视频流(stream) / 字幕 / 图片，一眼看出大头落在哪一段；与 warmup 的冷/热准备均值互为印证。
+          # 依赖 ge2o 访问日志列序（" | 状态码 | 耗时 | IP | 端口 路由 | 方法 路径"），
+          # 版本漂移后如遇全空只需按新格式调列号，不影响其余流程。
+          echo "--- ge2o 请求耗时统计（按类型）---"
+          # 耗时列单位随量级变化（µs / ms / s）：只认秒会漏掉毫秒级请求——
+          # 实测 PlaybackInfo 全是 ms 级，首测统计里它整个分类都消失了。
+          grep -aE '\| [0-9.]+(µs|ms|s) \|' /opt/logs/ge2o.log 2>/dev/null | awk -F' \\| ' '
+            NF >= 6 {
+              unit = $3; sub(/^[0-9.]+/, "", unit)
+              val = $3; sub(/[^0-9.].*$/, "", val)
+              # +0 强制数值化：三元表达式会保留 val 的 strnum 属性，后续 ms > mx[k]
+              # 退化成字符串比较（实测输出过「均值 77ms 最大 9ms」——字符串下 "9" > "27"）
+              ms = ((unit == "µs") ? val / 1000 : ((unit == "ms") ? val : val * 1000)) + 0
+              k = "其它"
+              if ($6 ~ /PlaybackInfo/)    k = "起播准备 PlaybackInfo"
+              else if ($6 ~ /\/videos\//) k = "视频流 stream"
+              else if ($6 ~ /Subtitles/)  k = "字幕"
+              else if ($6 ~ /\/Images\//) k = "图片"
+              n[k]++; s[k] += ms; if (!(k in mx) || ms > mx[k]) mx[k] = ms
+            }
+            END { for (k in n) printf "  %s: n=%d 均值 %dms 最大 %dms\n", k, n[k], s[k] / n[k], mx[k] }' \
+            | sort || echo "(无可用 ge2o 访问日志)"
+          # ge2o 自身日志归档：定位播放走中转而非 302 直链的原因。
+          # redact_log 会整行丢掉 ge2o 的 cacheKey 调试行（内含完整请求头与 cf_clearance Cookie）
+          echo "--- ge2o.log（客户端请求 60, 脱敏）---"
+          ge2o_archive 60
+          # 拖动进度条（seek）的取链耗时：起播之后的成本，通知里只带"最近一次"，
+          # 全量与均值在这里——拖一次卡一次的话，这里能直接看出量级。
+          echo "--- seek.log（拖动取链统计）---"
+          if [ -s /opt/logs/seek.log ]; then
+            # v=$NF+0 强制数值化：$NF 与 m 都是 strnum，直接比会退化成字符串比较
+            awk '{v=$NF+0; n++; s += v; if (v > m) m = v} \
+                 END {printf "  n=%d 均值 %.1fs 最大 %.1fs\n", n, s / n, m}' /opt/logs/seek.log 2>/dev/null
+            tail -n 20 /opt/logs/seek.log 2>/dev/null
+          else
+            echo "(本轮没有拖动取链记录)"
+          fi
+          # odlink 日志归档：直链服务的解析结果——段数/是否跨盘/Graph 码/是否取到直链。
+          # odlink 自身已脱敏（不落 token、不落完整链接），这里只再拦一道 URL 兜底。
+          # ⚠️ 必须按关键行 grep，不能纯 tail：watchdog 每分钟对媒体库目录做一次
+          #    fs/list 探针，odlink 每次都记一行"list 根目录/段数=1"，5 小时 300 行
+          #    会把真正的解析记录整段挤出窗口（实测 tail -60 出来全是探针噪声）。
+          echo "--- odlink.log（解析关键行 40, 脱敏）---"
+          grep -aE '段数=|解析失败|取直链失败|回退 OpenList|bootstrap 失败|列目录失败' \
+            /opt/logs/odlink.log 2>/dev/null | tail -n 40 | redact_urls || echo "(无 odlink.log)"
+          echo "--- odlink dir_cache 装载 ---"
+          grep -aE 'dir_cache 装载' /opt/logs/odlink.log 2>/dev/null | tail -n 3 || echo "(无 dir_cache 装载记录)"
+          echo "--- odlink dir_cache 落盘（末 6 条）---"
+          grep -aE 'dir_cache 落盘' /opt/logs/odlink.log 2>/dev/null | tail -n 6 || echo "(无 dir_cache 落盘记录)"
+          # rclone 挂载日志：VFS 缓存逐出、429/403 限流、seek 后的重取。
+          # 必须 grep 筛关键行而不是纯 tail——缓存清理类输出每 15s 一条，
+          # 5.7 小时上千行，纯 tail 只会被它们占满，看不到真正的异常。
+          echo "--- rclone-mount.log (关键行 40, 脱敏) ---"
+          grep -aE "ERROR|WARNING|throttl|429|403|rate limit|low level retry|vfs cache" \
+            /opt/logs/rclone-mount.log 2>/dev/null | tail -n 40 | redact_urls || echo "(无 rclone-mount.log)"
+          # Emby 控制台日志：起播时的 ffprobe / ffmpeg 记录，
+          # 是定位"点击播放后要等 20 秒"的关键现场——这段成本不在挂载层。
+          echo "--- emby-console.log (tail 60, 脱敏) ---"
+          tail -n 60 /opt/logs/emby-console.log 2>/dev/null | redact_urls || echo "(无 emby-console.log)"
+          # 预热日志：直链冷解析与挂载冷读的实测耗时，判断起播慢在哪一层的量化依据。
+          # 四段各有逐条输出（30 条直链 + 30 条头尾 + 起播准备），只 tail 40 会把前面的
+          # 汇总行挤掉，故先把所有汇总/均值行捞出来，再补尾部上下文。
+          echo "--- warmup.log（汇总行：四个均值）---"
+          grep -aE "预热完成|直链 TTFB:|均值" /opt/logs/warmup.log 2>/dev/null || true
+          echo "--- warmup.log (tail 40) ---"
+          tail -n 40 /opt/logs/warmup.log 2>/dev/null || echo "(无 warmup.log)"
+          # 全库海报预热日志：本轮覆盖了多少张、是否触发磁盘/停机保护
+          echo "--- wallwarm.log (tail 15) ---"
+          tail -n 15 /opt/logs/wallwarm.log 2>/dev/null || echo "(无 wallwarm.log)"

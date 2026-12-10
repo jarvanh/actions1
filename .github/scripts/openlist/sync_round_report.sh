@@ -1,0 +1,231 @@
+#!/bin/bash
+# ===== OpenList 同步 — 每轮必报 5 项（2026-12-09）=====
+#
+# 为什么单列一个脚本:
+#   用户把「每轮必须报告」写成 5 项固定口径（①marker 写入 ②缺口对比 ③熔断 TTL
+#   ④错误类型分布 ⑤目标端现有增量）。这些数据分散在三个地方——预览 pass 的
+#   内存 map（只在同步 step 可见）、marker 目录（远端）、当轮日志——跨 step 不可见，
+#   必须在同步 step 里先落盘，收尾再汇总。散落在 openlist.yml 里内联两段 bash
+#   会让步骤定义膨胀到不可读，也会让回归测试无法 stub。
+#
+# 两段式:
+#   round_report_capture  —— 同步 step 内调用。把 PREVIEW_PENDING_MAP /
+#                            PREVIEW_DEST_TOTAL_MAP 按后端根汇总落盘
+#                            （内存 map 一旦离开该 shell 就没了）。
+#   round_report_emit     —— 收尾 step 调用。读落盘 + marker + 日志，输出 5 项。
+#
+# 口径约定（与用户定义逐条对应）:
+#   ① 每个后端写入哪些 marker：以 dest_path 归后端根，报「marker 数 / 带
+#      last_success 的 marker 数 / 最新 mtime」
+#   ② 缺口 = 预览实测（PREVIEW_PENDING_MAP 字节）为主，与上一轮 trend.jsonl
+#      的剩余量比增/减；marker 口径（无 last_success 的 marker 数）作辅助
+#   ③ 熔断：本轮被跳过的后端 + 剩余 TTL + 弱证据 streak
+#   ④ 错误类型：逐文件口径归类 500 unchunked / 409 / 403 / 1001 / 5xx / 其他
+#   ⑤ 目标端现有：PREVIEW_DEST_TOTAL_MAP 字节，与上一轮比增量
+
+# 不在顶层开 set -u: 本文件会被 load_all.sh 全局 source，顶层 set -u 会把
+# 其他脚本里的裸变量读取放大成整轮致命（2026-12-10: TASK_PREVIEW_ONLY）。
+# 需要严格模式的函数自行用 local 与显式判空。
+
+ROUND_GAP_FILE="/tmp/ol_round_gap.tsv"        # 后端根 	 待传字节 	 待传文件 	 目标端字节 	 目标端文件
+ROUND_ERR_FILE="/tmp/ol_round_err.txt"        # 归类后的错误计数（key 	 count）
+ROUND_REPORT_LOG="/tmp/ol_round_report.txt"
+
+# 后端根：openlist:xxxCrypt/0/... -> openlist:xxxCrypt；gd:0 -> gd:0
+_round_backend_root() {
+  local d="${1:-}"
+  case "$d" in
+    openlist:*) printf '%s' "${d%%/*}" ;;
+    gd:*)       printf '%s' "${d%%/*}" ;;
+    *)          printf '%s' "${d%%/*}" ;;
+  esac
+}
+
+# ---------- 段一：同步 step 内落盘 ----------
+round_report_capture() {
+  : > "$ROUND_GAP_FILE" 2>/dev/null || true
+  declare -A _pend_b=() _pend_c=() _dest_b=() _dest_c=()
+  local _k _v _task _dp _root _bytes _cnt
+
+  if declare -p PREVIEW_PENDING_MAP >/dev/null 2>&1; then
+    for _k in "${!PREVIEW_PENDING_MAP[@]}"; do
+      _v="${PREVIEW_PENDING_MAP[$_k]}"
+      _task="${_k%%|*}"; _dp="${_k#*|}"
+      _root=$(_round_backend_root "$_dp")
+      _bytes="${_v%% *}"; _cnt="${_v##* }"
+      [[ "$_bytes" =~ ^[0-9]+$ ]] || continue   # unknown 不计入
+      [[ "$_cnt"   =~ ^[0-9]+$ ]] || _cnt=0
+      _pend_b[$_root]=$(( ${_pend_b[$_root]:-0} + _bytes ))
+      _pend_c[$_root]=$(( ${_pend_c[$_root]:-0} + _cnt ))
+    done
+  fi
+
+  if declare -p PREVIEW_DEST_TOTAL_MAP >/dev/null 2>&1; then
+    for _k in "${!PREVIEW_DEST_TOTAL_MAP[@]}"; do
+      _v="${PREVIEW_DEST_TOTAL_MAP[$_k]}"
+      _dp="${_k#*|}"
+      _root=$(_round_backend_root "$_dp")
+      _bytes="${_v%% *}"; _cnt="${_v##* }"
+      [[ "$_bytes" =~ ^[0-9]+$ ]] || continue
+      [[ "$_cnt"   =~ ^[0-9]+$ ]] || _cnt=0
+      _dest_b[$_root]=$(( ${_dest_b[$_root]:-0} + _bytes ))
+      _dest_c[$_root]=$(( ${_dest_c[$_root]:-0} + _cnt ))
+    done
+  fi
+
+  local _all="${!_pend_b[@]} ${!_dest_b[@]}"
+  local -A _seen=()
+  for _root in $_all; do
+    [ -n "${_seen[$_root]:-}" ] && continue
+    _seen[$_root]=1
+    printf '%s\t%s\t%s\t%s\t%s\n' \
+      "$_root" \
+      "${_pend_b[$_root]:-0}" "${_pend_c[$_root]:-0}" \
+      "${_dest_b[$_root]:-0}" "${_dest_c[$_root]:-0}" >> "$ROUND_GAP_FILE"
+  done
+  echo "每轮报告: 缺口/目标端现有已落盘 ${#_seen[@]} 个后端 -> $ROUND_GAP_FILE"
+}
+
+# ---------- 段二：错误类型归类 ----------
+# 输入: 当轮日志文件列表（stdin 或参数）。输出 key+count 到 ROUND_ERR_FILE。
+round_report_classify_errors() {
+  : > "$ROUND_ERR_FILE" 2>/dev/null || true
+  [ "$#" -gt 0 ] || { echo "每轮报告: 无日志输入，错误分布跳过"; return 0; }
+  local _cat
+  # 顺序敏感: unchunked 要在 500 之前判，否则会被归到 5xx
+  _cat=$(
+    cat "$@" 2>/dev/null | grep -oE \
+      'unchunked simple update failed|object not found|rsp_code[ =:]*1001|HTTP 409|409 Conflict|HTTP 403|403 Forbidden|HTTP 5[0-9][0-9]|code:130004|context deadline exceeded|broken pipe' \
+      | sed -e 's/.*unchunked.*/500 unchunked/' \
+            -e 's/.*object not found.*/object not found/' \
+            -e 's/.*1001.*/rsp_code 1001/' \
+            -e 's/.*409.*/409/' \
+            -e 's/.*403.*/403/' \
+            -e 's/.*HTTP 5[0-9][0-9].*/5xx/' \
+            -e 's/.*130004.*/130004/' \
+            -e 's/.*deadline.*/timeout/' \
+            -e 's/.*broken pipe.*/broken pipe/' \
+      | sort | uniq -c | sort -rn
+  )
+  [ -n "$_cat" ] || { echo "每轮报告: 本轮无匹配错误"; return 0; }
+  printf '%s\n' "$_cat" | awk '{c=$1; $1=""; sub(/^ /,""); printf "%s\t%s\n", $0, c}' > "$ROUND_ERR_FILE"
+  echo "每轮报告: 错误类型 $(wc -l < "$ROUND_ERR_FILE") 类"
+}
+
+# ---------- 段三：汇总 5 项（收尾调用）----------
+# 数据来源: 段一落盘（②⑤）、marker 目录（①）、熔断文件（③）、段二（④）。
+# 远端读取全部只读（rclone copy / cat），不触碰源端。
+round_report_collect() {
+  : > "$ROUND_REPORT_LOG" 2>/dev/null || true
+  local _mk="/tmp/ol_round_markers"
+
+  # ① marker 写入：按后端根聚合
+  rm -rf "$_mk"; mkdir -p "$_mk" 2>/dev/null || true
+  rclone copy "onedrive:/logs/sync_state" "$_mk" --include '*.json' \
+    --exclude 'backend_dead*' --exclude 'trend.jsonl' --transfers 8 2>/dev/null || true
+  {
+    echo "== ① 各后端 marker 写入 =="
+    if ls "$_mk"/*.json >/dev/null 2>&1; then
+      python3 - "$_mk" <<'PY' 2>/dev/null || echo "  (marker 解析失败)"
+import glob,json,os,sys,time
+d=sys.argv[1]; now=time.time()
+agg={}
+for p in glob.glob(os.path.join(d,'*.json')):
+    try: j=json.load(open(p))
+    except Exception: continue
+    dp=j.get('dest_path') or ''
+    if not dp: continue
+    root=dp.split('/')[0]
+    a=agg.setdefault(root,{'n':0,'succ':0,'age':1e9,'ref':0})
+    a['n']+=1
+    if j.get('last_success'): a['succ']+=1
+    if j.get('last_refusal'): a['ref']+=1
+    age=(now-os.path.getmtime(p))/60
+    if age<a['age']: a['age']=age
+for k in sorted(agg):
+    a=agg[k]
+    print(f"  {k}: marker={a['n']} 带last_success={a['succ']} 带last_refusal={a['ref']} 最新={a['age']:.0f}分钟前")
+PY
+    else
+      echo "  (无 marker 副本)"
+    fi
+
+    # ② 缺口 + ⑤ 目标端现有（段一落盘）
+    echo "== ②⑤ 缺口与目标端现有（预览口径）=="
+    if [ -s "$ROUND_GAP_FILE" ]; then
+      awk -F'\t' '{printf "  %s: 待传=%d B / %d 文件 · 目标端现有=%d B / %d 文件\n", $1,$2,$3,$4,$5}' "$ROUND_GAP_FILE"
+    else
+      # 回退: 主同步 skip_preview=true 时本地无预览，读独立 openlist-preview 的产出。
+      # 与 trend_capture_remaining 同一口径（那边已先行回退），保证通知与趋势一致。
+      _rr_fb=$(rclone cat dropbox:self-hosted/openlist/preview_remaining.json 2>/dev/null || true)
+      if [ -n "$_rr_fb" ]; then
+        printf '%s' "$_rr_fb" | python3 -c 'import json,sys
+try: d=json.load(sys.stdin)
+except Exception: d={}
+ps=d.get("pairs") or []
+if not ps: print("  (独立 preview 结果为空)")
+for p in ps:
+    print(f"  {p.get(\"backend\",\"?\")}: 待传={p.get(\"pending_bytes\",0)} B / {p.get(\"pending_files\",0)} 文件 · 目标端现有={p.get(\"dest_bytes\",0)} B / {p.get(\"dest_files\",0)} 文件")
+print(f"  (来源: 独立 preview · {d.get(\"ts\",\"未知\")})")' 2>/dev/null || echo "  (独立 preview 结果解析失败)"
+      else
+        echo "  (无预览数据: 本地未跑预览且独立 preview 未产出)"
+      fi
+    fi
+
+    # ③ 熔断
+    echo "== ③ 熔断与弱证据 =="
+    local _bd _bw
+    _bd=$(rclone cat "onedrive:/logs/sync_state/backend_dead.json" 2>/dev/null || true)
+    _bw=$(rclone cat "onedrive:/logs/sync_state/backend_dead_weak.json" 2>/dev/null || true)
+    if [ -n "$_bd" ] && [ "$_bd" != "{}" ]; then
+      # TTL 口径必须与 task_engine 一致（dead_at + OPENLIST_BACKEND_DEAD_TTL >= now
+      # 才真的跳过该后端）。否则会出现「熔断中 剩余 0 分钟」这种误导 —— 记录在文件里
+      # 但本轮根本不生效，读的人会以为该后端被跳过了。
+      printf '%s' "$_bd" | TTL="${OPENLIST_BACKEND_DEAD_TTL:-1800}" python3 -c 'import json,sys,time,os
+try: d=json.load(sys.stdin)
+except Exception: d={}
+now=int(time.time()); ttl=int(os.environ.get("TTL") or 1800)
+for k,v in d.items():
+    da=int(v.get("dead_at",0) or 0)
+    left=da+ttl-now
+    if left>0: print(f"  {k}: 熔断中 剩余 {left//60} 分钟")
+    else: print(f"  {k}: 记录已过期（TTL 已过，本轮不跳过；下轮成功后自动清理）")' 2>/dev/null || echo "  (熔断文件解析失败)"
+    else
+      echo "  无后端处于熔断"
+    fi
+    if [ -n "$_bw" ] && [ "$_bw" != "{}" ]; then
+      printf '%s' "$_bw" | python3 -c 'import json,sys
+try: d=json.load(sys.stdin)
+except Exception: d={}
+for k,v in d.items():
+    print(f"  {k}: 弱证据 streak={v.get(\"streak\",0)}")' 2>/dev/null || true
+    fi
+
+    # ④ 错误类型
+    echo "== ④ 错误类型分布 =="
+    if [ -s "$ROUND_ERR_FILE" ]; then
+      awk -F'\t' '{printf "  %s: %s\n", $1, $2}' "$ROUND_ERR_FILE"
+    else
+      echo "  本轮无匹配错误"
+    fi
+  } >> "$ROUND_REPORT_LOG" 2>&1
+  echo "每轮报告已生成: $ROUND_REPORT_LOG"
+}
+
+# 把 5 项压成 Telegram 分节（供 sync_trend.sh 调用）。
+# 版式遵守规范: 分节用 tg_add_section、kv 用 tg_add_kv、条目用 tg_add_entry。
+round_report_add_to_msg() {
+  local _var="$1"
+  [ -s "$ROUND_REPORT_LOG" ] || return 0
+  tg_add_section "$_var" "📋 必报 5 项"
+  # 每条已带 "  " 前缀，转成树形条目；过长截断避免刷屏
+  local _n=0 _line
+  while IFS= read -r _line; do
+    case "$_line" in
+      "== "*) tg_add_entry "$_var" "${_line#== }"; continue ;;
+    esac
+    _n=$((_n + 1))
+    [ "$_n" -gt 12 ] && { tg_add_entry "$_var" "还有更多，见日志"; break; }
+    tg_add_entry "$_var" "${_line#  }"
+  done < "$ROUND_REPORT_LOG"
+}

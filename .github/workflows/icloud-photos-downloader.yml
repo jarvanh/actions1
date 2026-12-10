@@ -1,0 +1,211 @@
+name: icloud-photos-downloader
+
+on:
+  schedule:
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+  watch:
+    types: started
+
+permissions:
+  contents: read
+jobs:
+  build:
+    # 安全守卫（2026-09-08）：公开仓库任何人 star 都会触发 watch 事件——仅放行仓库本人，
+    # schedule / workflow_dispatch 等其余触发方式不受影响
+    if: github.event_name != 'watch' || github.actor == 'jarvanh'
+    # 与 openlist 工作流共用并发组: 两个工作流都会启动 OpenList 容器，
+    # 数据库本地化后各 runner 持有独立副本，并发运行会互相覆盖配置（脑裂）
+    concurrency: openlist-singleton
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: rclone-install
+        run: |
+          set -e
+          # 安装 rclone：GitHub Releases 直下 .deb，并用同 Release 的 SHA256SUMS 校验（取不到校验和即失败）
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" install
+      - name: rclone-config
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE }}
+        run: |
+          set -e
+          # 写配置 + 持久化：secret 起步 → 掩码 → Dropbox 恢复优先 → 有效性检查 → 同步回 Dropbox
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" config
+      - name: rclone-run
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fuse3
+          sudo mkdir -p /dropbox /mnt/vfs/dropbox /opt/logs
+          sudo chown runner:runner /dropbox /mnt/vfs/dropbox /opt/logs
+          # 挂载改用 runner 用户（与 emby.yml 一致）：root 身份挂载时 rclone 刷新 token 会把
+          # rclone.conf 回写成 root:600，之后非 root 的 rclone（lsf / 末尾 db 回传）读取即 EACCES
+          # Ubuntu 26.04 的 fusermount3 AppArmor 白名单不含 /dropbox、/openlist
+          # （2026-11-09 ubuntu-latest 漂移后 mount 被 EPERM 拒绝）；ensure_fuse_mountpoint 幂等
+          # 补齐 user_allow_other / AppArmor 规则，并挪走「未挂载却非空」的残留。
+          source "$GITHUB_WORKSPACE/.github/scripts/lib/fuse_apparmor.sh"
+          ensure_fuse_mountpoint /dropbox /openlist
+          # 参数按"配置"画像：这个挂载只承载 icloudpd 的 cookie 目录，小文件随机读写
+          #   --cache-dir        默认 ~/.cache/rclone 会落进根分区（≈14GB），必须指向 /mnt
+          #   --attr-timeout 1m  原 10m：cookie 会被反复改写，属性缓存 10 分钟有陈旧风险
+          #   --poll-interval 0  run 期间远端目录不会自己变，关轮询省 API 配额
+          #   删除 --vfs-read-chunk-size-limit 10G：会让单个 Range 请求一路翻倍到 10GB
+          nohup rclone mount dropbox: /dropbox \
+            --config /home/runner/.config/rclone/rclone.conf \
+            --cache-dir /mnt/vfs/dropbox \
+            --allow-other --umask 000 --no-gzip-encoding \
+            --attr-timeout 1m \
+            --dir-cache-time 72h --poll-interval 0 \
+            --vfs-cache-mode full \
+            --vfs-cache-max-size 2G --vfs-cache-max-age 1h \
+            --vfs-cache-min-free-space 2G \
+            --vfs-cache-poll-interval 30s \
+            --buffer-size 16M \
+            --log-file /opt/logs/rclone-dropbox.log --log-level INFO &
+          # 等挂载就绪：下一步的 icloudpd 要立刻读写 cookie 目录
+          for _ in $(seq 1 30); do
+            mount | grep -q " on /dropbox " && break
+            sleep 2
+          done
+          echo "==========onedrive==========="
+          rclone lsf onedrive:
+          echo "==========dropbox==========="
+          rclone lsf dropbox:
+      - name: Run openlist container
+        run: |
+          set -o pipefail
+          # ===== 数据库本地化（与 openlist 工作流同模式）=====
+          # SQLite 不能跑在 rclone FUSE 挂载上 → 启动拉取本地、结束回传
+          # （见末尾 "Persist" step；撕裂快照源头 -wal/-shm/-journal 拉取时排除）
+          sudo mkdir -p /opt/openlist-data
+          sudo chmod 0777 /opt/openlist-data
+          rclone copy dropbox:self-hosted/openlist/data /opt/openlist-data \
+            --exclude "data.db-wal" --exclude "data.db-shm" --exclude "data.db-journal"
+          # 显式接收 md5sum 的退出码：管道里 awk 恒返回 0，原写法
+          # `md5sum ... | awk ... || echo none` 会把「文件缺失/读失败」吞成空串，
+          # 后续回传步骤拿空串当有效指纹 → 用空目录 sync 覆盖远端。
+          OPENLIST_DB_MD5_PULL=""
+          if ! _md5_out="$(md5sum /opt/openlist-data/data.db 2>/dev/null)"; then
+            echo "::error::拉取后 data.db 缺失或无法读取，终止本轮（避免空库启动/空目录回传）"
+            exit 1
+          fi
+          OPENLIST_DB_MD5_PULL="${_md5_out%% *}"
+          if [ -z "$OPENLIST_DB_MD5_PULL" ]; then
+            echo "::error::data.db 校验和为空，终止本轮（避免后续 destructive sync）"
+            exit 1
+          fi
+          echo "OPENLIST_DB_MD5_PULL=$OPENLIST_DB_MD5_PULL" >> "$GITHUB_ENV"
+          touch /tmp/OL_DB_PULLED
+          docker run -d --restart=unless-stopped -v /opt/openlist-data:/opt/openlist/data -p 5244:5244 -e PUID=0 -e PGID=0 -e UMASK=022 --name="openlist" openlistteam/openlist:beta
+          sleep 1m
+          docker ps
+          sudo mkdir -p /openlist /mnt/vfs/openlist /opt/logs
+          sudo chown runner:runner /openlist /mnt/vfs/openlist /opt/logs
+          # 参数按"批量写入"画像：icloudpd 会往这里持续下载大量照片
+          #   --cache-dir          默认 ~/.cache/rclone 会落进根分区（≈14GB），必须指向 /mnt
+          #   --vfs-cache-max-age 24h  ★ 原 5m 是数据风险：文件写完若 5 分钟内没回传完就被逐出
+          #   --vfs-write-back 5m  攒 5 分钟再回传，减少请求数（照片是批量写入，攒批明显更省）
+          #   --transfers 4        并行回传
+          #   --attr-timeout 1m    原 10m：目录内容随下载不断变化，缓存 10 分钟属性有陈旧风险
+          #   删除 --vfs-read-chunk-size-limit 10G：写入场景用不到，且会让读请求涨到 10GB
+          nohup rclone mount openlist: /openlist \
+            --config /home/runner/.config/rclone/rclone.conf \
+            --cache-dir /mnt/vfs/openlist \
+            --allow-other --umask 000 --no-gzip-encoding \
+            --attr-timeout 1m \
+            --dir-cache-time 72h --poll-interval 0 \
+            --vfs-cache-mode full \
+            --vfs-cache-max-size 8G --vfs-cache-max-age 24h \
+            --vfs-cache-min-free-space 2G \
+            --vfs-cache-poll-interval 30s \
+            --buffer-size 16M \
+            --vfs-write-back 5m --transfers 4 \
+            --log-file /opt/logs/rclone-openlist.log --log-level INFO &
+          for _ in $(seq 1 30); do
+            mount | grep -q " on /openlist " && break
+            sleep 2
+          done
+      - name: run icloud-photos-downloader
+        # 凭据一律经 env + 引号传入：表达式直接展开进 run 脚本时，含空格/元字符的密码会
+        # 改变 shell 词法（拆词甚至注入），且明文留在脚本正文里（2026-11-26 审查修）。
+        env:
+          APPLE_ID: ${{ secrets.APPLEID }}
+          APPLE_PASSWORD: ${{ secrets.APPLEPASSWORD }}
+        run: |
+          sudo apt-get update
+          pip install icloudpd
+          icloudpd --list-libraries --cookie-directory /dropbox/self-hosted/iCloudPhotosCookie --username "$APPLE_ID" --password "$APPLE_PASSWORD" --auto-delete
+          icloudpd --library SharedSync-6D80D39D-BDF2-49D1-9E6C-1EE9B681177F --directory /openlist/123panCrypt1/iCloudPhotosShared --cookie-directory /dropbox/self-hosted/iCloudPhotosCookie --username "$APPLE_ID" --password "$APPLE_PASSWORD" --auto-delete
+          icloudpd --library PrimarySync --directory /openlist/123panCrypt1/iCloudPhotosPersonal --cookie-directory /dropbox/self-hosted/iCloudPhotosCookie --username "$APPLE_ID" --password "$APPLE_PASSWORD" --auto-delete
+          echo "github icloud-photos-downloader 任务执行结束"
+
+      # ===== 通知（失败/取消也发布）=====
+      # 此前通知写在业务 run 块末尾且无 always()：icloudpd 非零退出时通知整段不执行，
+      # 失败时反而收不到消息；标题也恒「完成」。改为独立 step 按 job.status 分态。
+      - name: "Notify: iCloud 下载结果"
+        if: ${{ always() }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # 统一规范（规范 · 档位判定）：本域不再「全普通」——⛔ 取消 / ❌ 失败属 alert
+          TELEGRAM_BOT_TOKEN_ALERT: ${{ secrets.TELEGRAM_BOT_TOKEN_ALERT }}
+          TELEGRAM_CHAT_ID_ALERT: ${{ secrets.TELEGRAM_CHAT_ID_ALERT }}
+          TG_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          source "${GITHUB_WORKSPACE}/.github/scripts/telegram/tg_notify.sh"
+          case "${{ job.status }}" in
+            # 状态语义由标题 emoji 承担即可，kv 值里再带一个就成了重复（规范 · 结果通知）
+            success)   _emoji="✅"; _status="完成"; _tier="" ;;
+            cancelled) _emoji="⛔"; _status="已取消"; _tier="alert" ;;
+            *)         _emoji="❌"; _status="失败"; _tier="alert" ;;
+          esac
+          msg=""
+          tg_add_title msg "$_emoji iCloud 照片下载"
+          tg_add_kv msg "图库" "个人 + 共享 · 增量 · 自动清理"
+          tg_add_kv msg "状态" "$_status"
+          tg_add_footer msg
+          send_tg "$msg" "$_tier" || echo "::warning::iCloud 通知发送失败（不影响任务）"
+
+      # ===== 数据库回传（失败/取消也执行）=====
+      # 停容器 → SQLite 干净关闭 → 整目录 sync 镜像回传（db 未变化则跳过）
+      - name: "Persist: openlist 数据库回传"
+        if: ${{ always() }}
+        run: |
+          set -uo pipefail
+          sudo fusermount -uz /openlist 2>/dev/null || true
+          docker stop openlist 2>/dev/null || true
+          # 拉取步骤未成功完成时绝不回传：此时 /opt/openlist-data 可能是空目录，
+          # rclone sync 会把云端数据库整目录清空（destructive sync）。
+          if [ ! -f /tmp/OL_DB_PULLED ]; then
+            echo "::warning::数据库未成功拉取（/tmp/OL_DB_PULLED 不存在），跳过回传以保全远端"
+            exit 0
+          fi
+          # 显式接收 md5sum 退出码，失败/空结果直接 fail，绝不 continue 到 sync。
+          CUR_MD5=""
+          _md5_rc=0
+          _md5_out="$(md5sum /opt/openlist-data/data.db 2>/dev/null)" || _md5_rc=$?
+          if [ "$_md5_rc" -ne 0 ] || [ -z "$_md5_out" ]; then
+            echo "::error::回传前 data.db 缺失或 md5sum 失败（rc=${_md5_rc}），拒绝回传" >&2
+            exit 1
+          fi
+          CUR_MD5="${_md5_out%% *}"
+          if [ -z "${OPENLIST_DB_MD5_PULL:-}" ]; then
+            echo "::error::拉取时未记录有效 db 校验和，拒绝回传（无法证明源端完整）" >&2
+            exit 1
+          fi
+          # 源目录非空校验：sync 是 destructive，源为空/缺目录时必须停。
+          if [ ! -d /opt/openlist-data ] || [ -z "$(ls -A /opt/openlist-data 2>/dev/null)" ]; then
+            echo "::error::回传源目录 /opt/openlist-data 为空或不存在，拒绝 rclone sync" >&2
+            exit 1
+          fi
+          if [ "$CUR_MD5" = "$OPENLIST_DB_MD5_PULL" ]; then
+            echo "db 未变化（${CUR_MD5}），跳过回传"
+          else
+            echo "db 已变化（${OPENLIST_DB_MD5_PULL} → ${CUR_MD5}），sync 回传..."
+            rclone sync /opt/openlist-data dropbox:self-hosted/openlist/data \
+              --exclude "data.db-wal" --exclude "data.db-shm" --exclude "data.db-journal"
+            rclone delete dropbox:self-hosted/openlist/data \
+              --include "data.db-wal" --include "data.db-shm" --include "data.db-journal" 2>/dev/null || true
+            echo "回传完成"
+          fi

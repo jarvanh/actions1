@@ -1,0 +1,138 @@
+# IPan 单通道上传测试（wopan175）
+#
+# 目的: 修掉六通道基准里 IPan 容器退出的问题，并单独测出它的真实上传成绩。
+#
+# 失败的根因（run 47841627937）:
+#   原实现先 `docker stop` 再 `docker exec` 注入令牌 —— 已停止的容器不能 exec，
+#   报 `container ... is not running`，令牌没注入，通道被守卫判为 down 而跳过。
+#
+# 正确顺序（本 workflow）:
+#   起容器 → setup 建库 → **干净停止**（SQLite 关闭时把 -wal 合并进主库）
+#   → docker cp 取库 → 改库 → cp 回 → 起容器 → 验证 initialized=true 且能列云盘。
+#   关键点: 必须先 stop 再 cp，运行中直接 cp 只能拿到不带 WAL 的空壳库。
+#
+# 源: onedrive:5/1024j-视频-pornhub-channel/aeon-marks（56 文件 / 约 2.1 GiB）
+# 目标: openlist:wopan175/_bench/ipan —— 与六通道基准里 m2 的成绩可直接对比。
+name: openlist-ipan-single
+on:
+  workflow_dispatch:
+    inputs:
+      run_seconds:
+        description: "上传硬超时（秒）"
+        required: false
+        type: string
+        default: "3000"
+concurrency: openlist-ipan-single
+permissions:
+  contents: read
+jobs:
+  ipan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      RUN_SECONDS: ${{ inputs.run_seconds }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: rclone-install
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" install
+      - name: rclone-config
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE }}
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" config
+      - name: 拉取源集
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/src
+          rclone copy "onedrive:5/1024j-视频-pornhub-channel/aeon-marks" /tmp/src/aeon --transfers 6 --checkers 8 --stats 30s --stats-one-line
+          echo "源集: $(find /tmp/src/aeon -type f | wc -l) 文件, $(du -sh /tmp/src/aeon | cut -f1)"
+      - name: 取 wopan175 令牌
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/oldb
+          rclone copy dropbox:self-hosted/openlist/data /tmp/oldb --include 'data.db'
+          python3 -c "import json,sqlite3;c=sqlite3.connect('/tmp/oldb/data.db');c.row_factory=sqlite3.Row;r=c.execute(\"select addition from x_storages where mount_path='/wopan175'\").fetchone();a=json.loads(r['addition']);open('/tmp/tok175.json','w').write(json.dumps({'access':a['access_token'],'refresh':a.get('refresh_token') or ''}));print('token len',len(a['access_token']))"
+      - name: 起 IPan 并注入令牌（干净停止后改库）
+        run: |
+          set -uo pipefail
+          docker rm -f ipan-solo 2>/dev/null || true
+          docker volume rm ipan-solo-data 2>/dev/null || true
+          # restart=unless-stopped: 容器意外退出会被 docker 拉起，这是「保活」的第一层
+          docker run -d --name ipan-solo --restart=unless-stopped -p 18082:8080 -e TZ=Asia/Shanghai -v ipan-solo-data:/app/data ghcr.io/flik6/ipan:latest >/dev/null
+          echo '等待 IPan 就绪...'
+          READY=0
+          for i in $(seq 1 40); do
+            if curl -fsS -m 3 http://127.0.0.1:18082/api/setup/status >/dev/null 2>&1; then READY=1; break; fi
+            sleep 3
+          done
+          if [ "$READY" != "1" ]; then echo 'IPAN_NEVER_READY'; docker logs ipan-solo 2>&1 | tail -30; exit 1; fi
+          echo 'IPan ready'
+          IPW=$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 18)
+          echo "$IPW" > /tmp/ipan-pw
+          curl -s -m 20 -X POST http://127.0.0.1:18082/api/setup -H 'Content-Type: application/json' -d "{\"password\":\"$IPW\",\"signParam\":\"\"}" | head -c 150; echo
+          # 干净停止: SQLite 正常关闭时会把 -wal 合并进主库，之后 cp 出来才是完整库
+          echo '干净停止容器（合并 WAL）...'
+          # 在**已停止**容器上 docker exec 会失败（container is not running）；
+          # 运行中直接 cp 又只能拿到不带 WAL 的空壳库（no such table）。
+          # 改为：停容器 -> 从宿主机卷路径取完整库 -> 改 -> 写回 -> 起容器。
+          docker stop ipan-solo >/dev/null 2>&1; sleep 3
+          VOL=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Source}}{{end}}{{end}}' ipan-solo)
+          echo "data volume: $VOL"
+          sudo cp "$VOL/ipan.db" /tmp/ipan.db
+          sudo chown $(id -u):$(id -g) /tmp/ipan.db
+          python3 -c "import json,sqlite3;t=json.load(open('/tmp/tok175.json'));c=sqlite3.connect('/tmp/ipan.db');c.execute('INSERT OR REPLACE INTO wopan_tokens (id,access_token,refresh_token,updated_at) VALUES (1,?,?,0)',(t['access'],t.get('refresh') or ''));c.commit();print('injected',c.execute('select count(*) from wopan_tokens').fetchone()[0])"
+          OWN=$(sudo stat -c '%u:%g' "$VOL/ipan.db")   # cp 回卷会变 root，必须还原属主否则 IPan 写不了库
+          sudo cp /tmp/ipan.db "$VOL/ipan.db"
+          sudo chown "$OWN" "$VOL/ipan.db"
+          sudo rm -f "$VOL/ipan.db-wal" "$VOL/ipan.db-shm" 2>/dev/null || true
+          docker start ipan-solo >/dev/null
+          sleep 20
+          sleep 20
+          if ! docker ps --filter name=ipan-solo --filter status=running -q | grep -q .; then
+            echo 'IPAN_DIED_AFTER_INJECT'; docker logs ipan-solo 2>&1 | tail -30; exit 1
+          fi
+          echo '=== 验证令牌生效（列云盘根）==='
+          curl -s -m 30 -H "Authorization: $IPW" 'http://127.0.0.1:18082/api/list?path=/' | head -c 260; echo
+          echo '=== 配置 WebDAV ==='
+          curl -s -m 20 -X POST http://127.0.0.1:18082/api/settings/webdav -H 'Content-Type: application/json' -H "Authorization: $IPW" -d '{"enabled":true,"username":"bench","password":"benchpass123"}' | head -c 200; echo
+      - name: WebDAV 预检 + 单通道上传
+        run: |
+          set -uo pipefail
+          echo '=== WebDAV 探测 ==='
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X PROPFIND http://127.0.0.1:18082/dav/ -H 'Depth: 0' -u bench:benchpass123 || echo 000)
+            echo "attempt $i propfind=$code"
+            [ "$code" = "207" ] && break
+            sleep 10
+          done
+          if [ "$code" != "207" ]; then echo 'WEBDAV_NOT_READY'; docker logs ipan-solo 2>&1 | tail -30; exit 1; fi
+          # 内联 remote 会把 url 里的 // 当协议分隔符解析失败，必须用配置文件
+          export RCLONE_CONFIG=/tmp/ipan.conf
+          { echo '[ipan]'; echo 'type = webdav'; echo 'url = http://127.0.0.1:18082/dav/'; echo 'vendor = other'; echo 'user = bench'; echo 'pass = X-ZeD0R2geoYgpJ6Uo6lyEZU8beLlHc7Qx_uyg'; } > /tmp/ipan.conf
+          rclone lsf ipan: --max-depth 1 >/dev/null && echo 'ipan remote OK'
+
+          echo '=== 开始上传 ==='
+          S=$(date +%s)
+          timeout $RUN_SECONDS rclone copy /tmp/src/aeon 'ipan:_bench/ipan' \
+            --transfers 4 --checkers 6 --stats 30s --stats-one-line 2>&1 | tail -12
+          RC=$?
+          E=$(date +%s)
+          echo "ipan rc=$RC dur=$((E-S))s" | tee /tmp/res.txt
+          echo '=== 容器存活 ==='
+          docker ps --filter name=ipan-solo --format '{{.Names}} {{.Status}}'
+      - name: 落盘核对
+        if: always()
+        run: |
+          export RCLONE_CONFIG=/tmp/ipan.conf
+          { echo '[ipan]'; echo 'type = webdav'; echo 'url = http://127.0.0.1:18082/dav/'; echo 'vendor = other'; echo 'user = bench'; echo 'pass = X-ZeD0R2geoYgpJ6Uo6lyEZU8beLlHc7Qx_uyg'; } > /tmp/ipan.conf
+          echo '=== IPan 侧 _bench/ipan 大小 ==='
+          rclone size "ipan:_bench/ipan" --json 2>&1 | head -c 300; echo
+          echo '=== 逐文件核对（本地源 vs IPan 目标）==='
+          find /tmp/src/aeon -type f -printf '%f\n' | sort > /tmp/src.names
+          rclone lsf "ipan:_bench/ipan" --files-only --recursive 2>/dev/null | sed "s#.*/##" | sort > /tmp/dst.names
+          echo "源文件数: $(wc -l < /tmp/src.names)"
+          echo "目标文件数: $(wc -l < /tmp/dst.names)"
+          echo "缺失（前 10）:"
+          comm -23 /tmp/src.names /tmp/dst.names | head -10
+          cat /tmp/res.txt 2>/dev/null
+          docker rm -f ipan-solo 2>/dev/null || true

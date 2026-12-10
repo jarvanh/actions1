@@ -1,0 +1,232 @@
+# OpenList 剩余量预览测量（独立于主同步管线，后台并行）
+#
+# 为什么单独一个 workflow（2026-11-14，用户要求「预览不要阻碍同步」）:
+#   主 workflow 的 concurrency 是单例（1 running + 1 pending），预览若跑在
+#   主轮里就必须占掉那个唯一槽位 —— 一轮预览 = 少跑一轮同步（约 5h20m）。
+#   而「还差多少字节没同步」只能由预览差值算出（trend.jsonl 的
+#   remaining_bytes 在 skip_preview=true 下恒为 null，60 轮无一例外）。
+#   ⇒ 把预览拆成独立 workflow，用**独立 concurrency 组** openlist-preview，
+#     与 openlist-singleton 互不排队：同步照常跑，预览在旁边并行。
+#
+# 代价（必须说清，不是零成本）:
+#   - 会起第二个 OpenList 容器（自己的 data.db 副本，从 dropbox 拉，全程不回传）；
+#   - 目标端列举与主轮同步**共享后端带宽/限流额度** ⇒ 主轮那几对会略慢；
+#     故列举并发压到很低（OPENLIST_CHECKERS 默认 2，该变量在 3 处
+#     `--checkers` 被真实消费）。注意：本仓没有 tpslimit 参数通道，
+#     不要在这里写"已限速"——只能靠降低并发。
+#   - 因此"不阻碍同步"准确含义是：**不占同步槽位、不排队**，而非零影响。
+#
+# 只读保证（红线）:
+#   本 workflow 只做 `TASK_PREVIEW_ONLY=1 run_all_tasks` —— 该分支在 sync_task
+#   里直接 `_preview_register` 后 return，**不传输、不删除、不写 marker、
+#   不碰源端**。它唯一的产出是 stdout 里的逐对「未同步字节数」。
+name: openlist-preview
+
+on:
+  # 定时（2026-12-09 加）: 主同步默认 skip_preview=true（预览 ~36min/轮会阻塞同步），
+  # 主指标「合计未同步字节」必须由本 workflow 定期产出，否则 remaining 恒为 null。
+  # 每 3 小时一次: 主轮 6h，保证每轮至少拿到一次新鲜数据；独立 concurrency 组不占主预算。
+  schedule:
+    - cron: '0 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      preview_task:
+        description: "只测某个任务（task 名或 dest 子串；留空 = 全部 16 对）"
+        required: false
+        type: string
+        default: ""
+      list_checkers:
+        description: "列举并发（默认 2；该值经 OPENLIST_CHECKERS 被 --checkers 真实消费，压低以免与主轮同步抢后端限流）"
+        required: false
+        type: string
+        default: "2"
+
+concurrency: openlist-preview   # 独立组: 绝不与 openlist-singleton 互等
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    # 16 对全量列举（含 task1 782GiB / task3 1.7TB）耗时不可控，给足上限；
+    # 到点由平台收掉，已打印的对数仍然有效（逐对打印，不是最后才汇总）。
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    env:
+      OPENLIST_ADMIN_PASSWORD: ${{ secrets.OPENLIST_ADMIN_PASSWORD }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: rclone-install
+        run: |
+          set -e
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" install
+
+      - name: rclone-config
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE }}
+        run: |
+          set -e
+          # 与主 workflow 同一套配置来源（幂等：配置一致时无变更）
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" config
+
+      - name: 验证远端连通
+        run: |
+          rclone lsf dropbox: | head -5
+          rclone lsf onedrive: | head -5
+
+      - name: 拉起 OpenList 容器（预览副本）
+        run: |
+          set -e
+          docker rm -f openlist-preview 2>/dev/null || true
+          sudo mkdir -p /opt/openlist-data
+          sudo chmod 0777 /opt/openlist-data
+          # 与主 workflow 完全相同的拉库口径（含排除项）: 预览必须列举
+          # 生产实际加载的那份配置，否则测的是别的东西。
+          rclone copy dropbox:self-hosted/openlist/data /opt/openlist-data \
+            --exclude "data.db-wal" --exclude "data.db-shm" --exclude "data.db-journal" \
+            --exclude "log/**" --exclude "temp/**"
+          echo "拉取完成: $(ls -la /opt/openlist-data/ | tail -n +2 | wc -l) 个条目"
+          docker run -d --restart=no -v /opt/openlist-data:/opt/openlist/data \
+            -p 5244:5244 -e PUID=0 -e PGID=0 -e UMASK=022 \
+            --name=openlist-preview openlistteam/openlist:beta
+
+      - name: 校验 OpenList 容器运行状态
+        run: |
+          set -e
+          source "$GITHUB_WORKSPACE/.github/scripts/openlist/load_all.sh"
+          echo "等待 OpenList 就绪..."
+          if wait_openlist_ready; then
+            echo "✅ 预览副本容器已就绪"
+          else
+            echo "❌ 容器未能就绪"
+            exit 1
+          fi
+
+      - name: 预览测量（只读列举，输出逐对未同步字节）
+        env:
+          PREVIEW_TASK_FILTER: ${{ inputs.preview_task }}
+          OPENLIST_CHECKERS: ${{ inputs.list_checkers }}
+          OPENLIST_TRANSFERS: ${{ inputs.list_checkers }}
+          OPENLIST_SUBDIR_LIST_PARALLEL: ${{ inputs.list_checkers }}
+          # 列举前刷新目标端缓存（2026-11-15）: 不刷新时 OpenList 的 WebDAV 读
+          # 会用容器 DB 快照里的旧目录树 ⇒ 两轮数字可能逐字节相同（实测 12/13 对
+          # 完全相同），测到的是"DB 快照"而不是"后端真值"，无法判断收敛。
+          PREVIEW_REFRESH_CACHE: "1"
+          # 递归刷新等待给到 90s（默认 40s 是给同步主流程省时间用的；预览要准）
+          OPENLIST_FS_REFRESH_SLEEP: "90"
+        run: |
+          set -uo pipefail
+          source "$GITHUB_WORKSPACE/.github/scripts/openlist/load_all.sh"
+
+          # ===== 初始化预览全局变量（2026-11-14 修，run 43572054748 实证）=====
+          # 主 workflow 不开 set -u，未初始化只是空串；本 workflow 开了 set -u，
+          # 而 PREVIEW_PAIR_COUNT 等标量**只在 flush_task_preview 里初始化**（line 478）
+          # —— 本工作流为避免 Telegram 刷屏**刻意不调 flush** ⇒ 首次自增即
+          # "unbound variable" 崩溃。故在此把全部预览标量补齐（与 flush 的初始化同值）。
+          PREVIEW_PAIR_COUNT=0
+          PREVIEW_PAIRS_TSV=""
+          PREVIEW_TOTAL_SYNC_BYTES=0
+          PREVIEW_TOTAL_SYNC_COUNT=0
+          PREVIEW_TOTAL_NEW_COUNT=0
+          PREVIEW_TOTAL_UPD_COUNT=0
+          PREVIEW_FAIL_PAIRS=""
+          PREVIEW_FAIL_SRC_PAIRS=""
+          PREVIEW_TASK_NAME=""
+          # PREVIEW_SRC_LIST_CACHE / PREVIEW_PENDING_MAP 是关联数组，已在
+          # task_preview.sh 顶层 declare -A，无需重复。
+
+          # 降低对后端的冲击（与主轮同步并行，不能把它拖垮）。
+          # 只调并发，不声称限速 —— 本仓无 tpslimit 参数通道。
+          export OPENLIST_CHECKERS="${OPENLIST_CHECKERS:-2}"
+          export RCLONE_CHECKERS="${OPENLIST_CHECKERS}"
+          export RCLONE_TRANSFERS="${OPENLIST_TRANSFERS}"
+
+          echo "=== 预览测量开始（只读：不传输 / 不删除 / 不写 marker）==="
+          echo "列举并发=${OPENLIST_CHECKERS}"
+
+          # 任务过滤: 只预览匹配的同步对（留空=全部）
+          if [ -n "${PREVIEW_TASK_FILTER:-}" ]; then
+            export FORCE_SYNC_TASK="${PREVIEW_TASK_FILTER}"
+            echo "任务过滤: ${PREVIEW_TASK_FILTER}"
+          fi
+
+          TASK_PREVIEW_ONLY=1 run_all_tasks
+
+          # ===== 逐对输出未同步量 =====
+          # PREVIEW_PENDING_MAP 的键是 "<task>|<dest>"，值是 "<bytes> <count>"
+          # （见 task_preview.sh）。逐对打印而不是最后汇总: 万一 180min 到点被
+          # 收掉，已算出的对仍然有用。
+          echo ""
+          echo "===== 逐对未同步量 · 目标端现有量 ====="
+          _total=0
+          _pairs=0
+          _unknown=0
+          _d_total=0
+          for _k in "${!PREVIEW_PENDING_MAP[@]}"; do
+            _v="${PREVIEW_PENDING_MAP[$_k]}"
+            _b="${_v%% *}"
+            _c="${_v##* }"
+            # 目标端现有量（2026-11-17 加）: pending 只说明"还缺多少"，两轮间
+            # 逐字节相同而持久化复核却 690/690 全通过时，必须靠这一列判别是
+            # "没落地"还是"读到旧缓存 / 替代名未记账"。目标端在涨即数据在落地。
+            _dv="${PREVIEW_DEST_TOTAL_MAP[$_k]:-unknown 0}"
+            _db="${_dv%% *}"; _dc="${_dv##* }"
+            _dcol="未知"
+            if [[ "$_db" =~ ^[0-9]+$ ]]; then
+              _dcol="$(format_bytes "$_db")/${_dc} 文件"
+              _d_total=$((_d_total + _db))
+            fi
+            if ! [[ "$_b" =~ ^[0-9]+$ ]]; then
+              printf '  %-64s %14s  目标端 %s\n' "$_k" "未知" "$_dcol"
+              _unknown=$((_unknown + 1))
+              continue
+            fi
+            _total=$((_total + _b))
+            _pairs=$((_pairs + 1))
+            printf '  %-64s 缺 %14s (%s 文件)  目标端 %s\n' "$_k" "$(format_bytes "$_b")" "$_c" "$_dcol"
+          done
+          echo "-----"
+          echo "有数据的对数: ${_pairs} · 未知: ${_unknown}"
+          echo "合计未同步: $(format_bytes "$_total")（${_total} 字节）"
+          echo "目标端现有合计（含已对齐部分，仅可比对数）: $(format_bytes "$_d_total")（${_d_total} 字节）"
+          echo ""
+          echo "对照口径: 该数字 = 源端有、目标端无（或大小不一致）的文件字节合计；"
+          echo "  与上一轮同名 workflow 的合计对比，即可判断是否单调收敛。"
+          echo "  ⚠️ 2026-11-17 补充: 仅凭 pending 下降与否会误判 —— 若 pending 两轮"
+          echo "  逐字节相同但「目标端现有」在涨，说明数据确实在落地（pending 不降"
+          echo "  另有原因，如替代名产物未记入 fixed_files 而被重复计为缺失）。"
+
+          # 结果持久化（2026-12-09 加）: 主同步默认 skip_preview=true（预览 ~36min/轮
+          # 会阻塞同步），主指标改由本 workflow 定期产出。
+          # 写 dropbox 而**不写 onedrive** —— 红线只允许对源端只读；主指标是旁路测
+          # 出来的数据，不该往源端目录加文件。
+          # 用纯 bash 拼 JSON: 多行 python 在 YAML 块里缩进会破坏文档（已踩过一次）。
+          round_report_capture >/dev/null 2>&1 || true
+          if [ -s /tmp/ol_round_gap.tsv ]; then
+            {
+              printf '{"ts":"%s","pairs":[' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+              _first=1
+              while IFS=$'\t' read -r _b _pb _pc _db _dc; do
+                [ "$_first" = 1 ] || printf ','
+                _first=0
+                printf '{"backend":"%s","pending_bytes":%s,"pending_files":%s,"dest_bytes":%s,"dest_files":%s}' \
+                  "$_b" "$_pb" "$_pc" "$_db" "$_dc"
+              done < /tmp/ol_round_gap.tsv
+              printf ']}'
+            } > /tmp/preview_remaining.json 2>/dev/null || true
+            if [ -s /tmp/preview_remaining.json ]; then
+              rclone copyto /tmp/preview_remaining.json dropbox:self-hosted/openlist/preview_remaining.json 2>&1 | tail -1 || true
+              echo "已写主指标: dropbox:self-hosted/openlist/preview_remaining.json"
+              head -c 300 /tmp/preview_remaining.json; echo
+            fi
+          fi
+
+      - name: 收尾清理
+        if: ${{ always() }}
+        run: |
+          docker rm -f openlist-preview 2>/dev/null || true
+          echo "预览副本容器已清理（不触碰主实例 openlist）"

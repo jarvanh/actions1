@@ -1,0 +1,375 @@
+#!/bin/bash
+# ===== OpenList 同步工具 — 同步结果通知构建 =====
+#
+# 职责边界:
+#   - 构建同步结果的 Telegram 通知（成功/失败/跳过/无变化 4 个分支共用排版）
+#   - 共享段落构建器: 头部(任务/路径/大小/状态)、自动拆分、排除规则
+#
+# 拆分缘由: sync_engine.sh 曾同时承担同步编排、驱动维护、修复管线、通知排版四类
+#   职责（2000+ 行），通知部分与同步逻辑无耦合，独立后按职责即可定位。
+#
+# 依赖: utils.sh (get_transferred_bytes_from_log),
+#       rclone_query.sh (_build_exclude_patterns, _get_path_stats),
+#       telegram/tg_notify.sh (escape_html, tree_fold/tree_code_fold,
+#         tg_entry/tg_add_* — 排版与发送真源，由 load_all.sh L0 层 source),
+#       telegram.sh (send_telegram_message), file_fix.sh (_fix_method_short),
+#       openlist_driver.sh (_refresh_openlist_cache)
+# 被依赖: sync_engine.sh (sync_with_logging)
+
+# 清单分隔符兜底（真源 utils.sh）: 单测可能只 source 本文件，set -u 下未绑定会中止
+: "${OL_FIELD_SEP=$'\037'}"
+# ===== 通知消息公共段落构建 =====
+# 4 个通知分支共享的头部/任务信息/排除规则段落。
+# 统一走 telegram/tg_notify.sh 的 tg_* 排版助手（HTML）；
+# 读取调用方（_send_sync_result_notification）作用域:
+#   source_size_human / dest_size_human / count_info / task_name /
+#   source_path / dest_path / exclude_list / AUTO_SPLIT_INFO
+
+# 头部: 标题 + 分隔线 + 任务/路径 + 大小 + 可选状态行 + 文件数信息
+# 用法: _notify_add_header <var> <标题（含 emoji）> [状态行文本]
+_notify_add_header() {
+  tg_add_title "$1" "$2"
+  tg_add_kv "$1" "任务" "$task_name"
+  tg_add_path "$1" "源端" "$source_path"
+  tg_add_path "$1" "目标" "$dest_path"
+  tg_add_kv "$1" "源端大小" "$source_size_human"
+  tg_add_kv "$1" "目标大小" "$dest_size_human"
+  if [ -n "${3:-}" ]; then
+    tg_add_kv "$1" "状态" "$3"
+  fi
+  tg_add_kv "$1" "文件数" "$count_info"
+}
+
+# AUTO_SPLIT_INFO 段（仅非空时插入；内容为 task_engine.sh 经 tg_add_section/
+# tg_add_block 构建的 HTML 分节片段，段前空行与结尾换行由助手保证，直接追加）
+_notify_add_autosplit() {
+  [ -n "$AUTO_SPLIT_INFO" ] || return 0
+  # AUTO_SPLIT_INFO 是 task_engine.sh 在**独立变量**上构建的分节片段：tg_add_section 对空
+  # 消息不补段前空行（真源注释「段前空行的两个例外」第 2 条），所以片段自身不带前导空行。
+  # 直接 tg_append 进正文会让分节与上一行粘连（2026-09-12 审计发现）。
+  # 这里按正文尾部状态补出那一个空行——与 tg_add_section / tg_add_note 同口径。
+  case "${!1}" in
+    ''|*$'\n'$'\n') ;;
+    *$'\n') tg_append "$1" $'\n' ;;
+    *) tg_append "$1" $'\n'$'\n' ;;
+  esac
+  tg_append "$1" "${AUTO_SPLIT_INFO}"
+  return 0
+}
+
+# 排除规则段（仅非空时插入；模式 code 等宽展示）
+# 用法: _notify_add_excludes <var>
+_notify_add_excludes() {
+  [ -z "$exclude_list" ] && return 0
+  # 列表分节带计数（规模一眼可见）
+  tg_add_section "$1" "🚫 排除规则 · $(printf '%s' "$exclude_list" | grep -c .)"
+  # 树形（tree_code_fold：逐行 <code>转义</code> + 超 8 条折叠）——此前用 "• " 平铺，
+  # 与同一条通知里的失败清单（├─/└─）两种前缀并存（规范 · 条目与树形）
+  tg_add_block "$1" "$(tree_code_fold "$exclude_list")"
+  return 0
+}
+
+# 发送同步结果通知（从 sync_with_logging 拆分出来）
+# 构建包含源/目标大小、排除规则、修复结果的通知消息
+# 参数: <源端> <目标端> <任务名> <同步退出码> <本轮日志> <末次尝试日志>
+#       <失败清单> <修复清单> <是否 object-not-found> [rclone 额外参数...]
+# 注: 曾收 fix_log 参数（用于给失败条目挂"修复过程"子行），2026-09-12 删掉子行后
+#   通知侧不再读修复日志——过程细节看收尾区的运行日志链接。
+# 设置全局变量: SYNC_FAILED, SYNC_SKIPPED, SYNC_TRANSFERRED_BYTES
+_send_sync_result_notification() {
+  local source_path="$1"
+  local dest_path="$2"
+  local task_name="$3"
+  local sync_status="$4"
+  local log_filename="$5"
+  local last_attempt_log="$6"
+  local fail_list="$7"
+  local fix_list="$8"
+  local has_object_not_found="$9"
+  shift 9
+  local extra_args=("$@")
+
+  SYNC_FAILED=0
+  # 部分失败标志: 本次同步有文件成功但有文件失败/缺失（导出给调用方，
+  # 子目录进度树据此区分 ⚠️ 部分失败 / ❌ 完全失败）
+  SYNC_PARTIAL=0
+
+  # 获取源端和目标端大小及文件数量（各只调一次 --json）
+  local source_size_human="未知"
+  local dest_size_human="未知"
+  local source_count="未知"
+  local dest_count="未知"
+  local count_info=""
+  local src_stats dst_stats
+
+  src_stats=$(_get_path_stats "$source_path" "${extra_args[@]}")
+  source_count=$(echo "$src_stats" | awk '{print $2}')
+  source_size_human=$(echo "$src_stats" | awk '{print $3 ($4? " "$4 : "")}')
+  local source_count_raw="$source_count"
+  [ "$source_count" = "0" ] && source_count="未知"
+
+  # 同步后刷新 OpenList 缓存，确保 _get_path_stats 拿到真实文件数
+  # 避免 stale 缓存里残留"幽灵文件"导致 dest_count 虚高，误报同步成功
+  if [[ "$dest_path" == openlist:* ]]; then
+    # 本次同步**零传输** ⇒ 后端没被写入，列表不可能因为我们的写入而 stale
+    # ⇒ 跳过刷新（含 60s 等待）。一轮 ~14 次刷心里通常有几处属于这种场合。
+    if [ "${SYNC_TRANSFERRED_BYTES:-0}" = "0" ]; then
+      echo "本次同步无传输，跳过同步后缓存刷新（无新写入 ⇒ 无 stale 风险）" | tee -a "$log_filename"
+    else
+      echo "同步后刷新 OpenList 缓存以获取真实文件数..." | tee -a "$log_filename"
+      _refresh_openlist_cache "$dest_path"
+    fi
+  fi
+
+  dst_stats=$(_get_path_stats "$dest_path" "${extra_args[@]}")
+  dest_count=$(echo "$dst_stats" | awk '{print $2}')
+  dest_size_human=$(echo "$dst_stats" | awk '{print $3 ($4? " "$4 : "")}')
+  local dest_count_raw="$dest_count"
+  [ "$dest_count" = "0" ] && dest_count="未知"
+
+  # 始终显示文件数信息（数值一律裸文本；count_info 为已构建的 HTML 片段，不走 tg_add_kv）
+  # 差异数只在源端比目标端多（确有文件没同步过去）时前置；目标端更多时该数会为负
+  # （上一轮修复留下的替代名 / 删除未执行），前置成「差异 -1」读者看不懂。
+  if [[ "$source_count_raw" =~ ^[0-9]+$ ]] && [[ "$dest_count_raw" =~ ^[0-9]+$ ]]; then
+    local count_diff=$((source_count_raw - dest_count_raw))
+    if [ "$count_diff" -gt 0 ]; then
+      count_info="差异 ${count_diff} · 源端 ${source_count} / 目标 ${dest_count}"
+    elif [ "$count_diff" -eq 0 ]; then
+      count_info="${source_count} · 一致"
+    else
+      count_info="源端 ${source_count} / 目标 ${dest_count}"
+    fi
+  else
+    count_info="源端 ${source_count} / 目标 ${dest_count}"
+  fi
+
+  # 提取 --exclude 规则，方便在通知中说明
+  local exclude_list=""
+  exclude_list=$(_build_exclude_patterns "${extra_args[@]}")
+
+  # 构建 fix_summary（已修复文件树形列表: 一文件一行，原名 → 实际名 · 大小 · 方式；
+  # HTML 格式，路径 code 等宽，动态内容经 escape_html 转义，条目经 tree_lines 加 ├─/└─；
+  # 每组上限 8 条，超出折叠"还有 N 条…"——折叠行并入条目流，末条 └─ 由 tree_lines 决定）
+  local fix_summary=""
+  local fix_total=0
+  if [ -s "$fix_list" ]; then
+    fix_total=$(grep -c . "$fix_list" 2>/dev/null || true)
+    local _fix_entries=""
+    while IFS="$OL_FIELD_SEP" read -r f_original f_alternative f_method f_restore f_size f_bytes f_mid; do
+      [ -z "$f_original" ] && continue
+      local f_method_tag _entry
+      f_method_tag=$(_fix_method_short "$f_mid")
+      # 双机器值条目（原名 → 替代名）走 tg_entry_pair；同名修复时第二主体为空自动省略
+      if [ "$f_original" != "$f_alternative" ]; then
+        _entry="$(tg_entry_pair "$f_original" "$f_alternative" "$f_size" "$f_method_tag")"
+      else
+        _entry="$(tg_entry "$f_original" "$f_size" "$f_method_tag")"
+      fi
+      _fix_entries+="${_entry}"$'\n'
+    done < "$fix_list"
+    # 超 8 条折叠交给真源 tree_fold（规范 · 折叠行）：条目流已由 tg_entry* 构建（已转义、
+    # 已含 <code>），tree_fold 只截断 + 加折叠行；不能再走 tree_code_fold（二次转义），
+    # 也不再自己手写 head -n 8 + 折叠行（此前是 tree_fold 的重复实现）
+    fix_summary="$(tree_fold "${_fix_entries%$'\n'}")"$'\n'
+  fi
+  [ -z "$fix_summary" ] && fix_summary="无"$'\n'
+
+  # 上报本轮经替代方式同步的文件数（进度面板收尾标题据此区分"带修复的完成"）
+  # auto-split 子任务各报一次，面板侧累加
+  [ "$fix_total" -gt 0 ] && progress_add_fixed_files "$fix_total"
+
+  # 构建 fail_summary（无法同步的文件树形列表: 一个文件一行，条目行统一走 tg_entry，
+  # 失败原因取 fail_list 第三列——由 file_fix.sh 按「规范 · 说人话」写成一句人话）。
+  #
+  # 为什么不挂"修复过程"子行（2026-09-12 用户拍板删掉）:
+  #   子行原样灌入 file_fix 的日志片段，单个文件就能撑出 15+ 行（源/目标全路径、
+  #   rclone 原始报错、内部机制术语），一条通知里最难看的正是它；而日志片段的结论
+  #   早已由第三列的失败原因概括。要看过程的读者走收尾区的运行日志链接。
+  #   删掉子行后本列表回到「单行条目流」，折叠直接交给真源 tree_fold——
+  #   此前那套"按条目计数手写折叠行"的二层列表特例（规范 · 折叠行）随之作废。
+  local fail_summary=""
+  local fail_total=0
+  if [ -s "$fail_list" ]; then
+    fail_total=$(grep -c . "$fail_list" 2>/dev/null || true)
+    local _fail_entries=""
+    while IFS="$OL_FIELD_SEP" read -r fpath fsize fmsg; do
+      [ -z "$fpath" ] && continue
+      _fail_entries+="$(tg_entry "$fpath" "$fsize" "$fmsg")"$'\n'
+    done < "$fail_list"
+    if [ -n "$_fail_entries" ]; then
+      fail_summary="$(tree_fold "${_fail_entries%$'\n'}")"$'\n'
+    fi
+  fi
+  [ -z "$fail_summary" ] && fail_summary="无"$'\n'
+
+  # 解析本次同步传输的字节数
+  SYNC_TRANSFERRED_BYTES=$(get_transferred_bytes_from_log "$log_filename")
+  # 口径留痕（2026-11-17 加，run 44027961070 实证）: 被 timeout 收掉的 rclone
+  # **不打印**最终汇总块，此时上面的数只能取"进度峰值"，含失败/回滚字节 ⇒ 是
+  # 上界。不说明就会被当成落盘量: 该轮同一对里写着「本批成功 0 个 / 直接失败
+  # 569 个」，pair 却报 40.736 GiB；全日志 "Transferred:" 出现 0 次、进度行
+  # 1654 条、timeout 截断 23 次 ⇒ 所有轮的传输量其实都是这个口径。
+  if ! transferred_bytes_is_exact "$log_filename"; then
+    echo "  ↳ 传输量为进度口径（rclone 未输出最终 Transferred 汇总，通常是被 timeout 收掉）⇒ $(format_bytes "$SYNC_TRANSFERRED_BYTES") 是**上界**，含失败/回滚字节，不能当落盘量" | tee -a "$log_filename"
+  fi
+  SYNC_SKIPPED=0
+
+  # 子目录拆分模式下，如果没有文件变更且无错误，跳过通知
+  if [ "$SYNC_SKIP_QUIET" = "1" ] && [ ! -s "$fail_list" ] && [ ! -s "$fix_list" ]; then
+    if ! grep -Eqi 'Copied|Deleted|Renamed|Moved' "$log_filename" 2>/dev/null; then
+      SYNC_SKIPPED=1
+      echo "无文件变更，跳过通知 (SYNC_SKIP_QUIET=1, task=${task_name})"
+      rm -f "$log_filename" 2>/dev/null || true
+      return 0
+    fi
+  fi
+
+  # ===== 构建并发送通知消息 =====
+
+  if [ -s "$fail_list" ]; then
+    # 有无法同步的文件，标记失败以便上层触发大文件切割
+    # fail_list 只列出失败文件（其余已正常同步），恒为部分失败
+    SYNC_FAILED=1
+    SYNC_PARTIAL=1
+    # 根据错误类型构建状态消息
+    local fail_status_msg="部分文件无法同步"
+    if [ "$has_object_not_found" -eq 1 ]; then
+      fail_status_msg="源文件不存在于远端 · 部分文件无法同步"
+    fi
+    local partial_msg=""
+    _notify_add_header partial_msg "⚠️ ${task_name} 部分文件同步失败" "$fail_status_msg"
+    _notify_add_excludes partial_msg
+    _notify_add_autosplit partial_msg
+    # fix_total 为 0 时不插该分节：本分支是「有文件彻底失败」，替代方式同步清单常为空，
+    # 此时渲染成「✅ 已通过其他方式同步 · 0」+「无」——状态图标与计数自相矛盾
+    # （规范 · 状态图标：图标要与结论一致），且空分节白占版面（2026-09-12 修正）
+    if [ "$fix_total" -gt 0 ]; then
+      tg_add_section partial_msg "✅ 已通过其他方式同步 · ${fix_total}"
+      tg_append partial_msg "${fix_summary}"
+    fi
+    tg_add_section partial_msg "❌ 无法同步文件 · ${fail_total}"
+    tg_append partial_msg "${fail_summary}"
+    tg_add_footer partial_msg
+
+    send_telegram_message "$partial_msg"
+
+  elif [ -s "$fix_list" ]; then
+    # 所有缺失文件都已通过其他方式同步
+    local partial_msg=""
+    _notify_add_header partial_msg "⚠️ ${task_name} 部分文件已通过其他方式同步" "${fix_total} 个缺失文件已全部通过替代方式同步"
+    _notify_add_excludes partial_msg
+    _notify_add_autosplit partial_msg
+    tg_add_section partial_msg "✅ 已通过其他方式同步 · ${fix_total}"
+    tg_append partial_msg "${fix_summary}"
+    tg_add_footer partial_msg
+
+    send_telegram_message "$partial_msg"
+
+  elif [ "$sync_status" -ne 0 ] || grep -Eqi '(^|[^[:alpha:]])(ERROR|Failed|timeout|forbidden|unauthorized|permission denied|connection refused)([^[:alpha:]]|$)' "$last_attempt_log"; then
+    # 同步返回非零或日志包含错误关键字
+    SYNC_FAILED=1
+    # 检测是否为部分失败：目标已有部分文件但少于源端
+    local is_partial_failure=0
+    if [[ "$source_count_raw" =~ ^[0-9]+$ ]] && [[ "$dest_count_raw" =~ ^[0-9]+$ ]] && \
+     [ "$dest_count_raw" -gt 0 ] && [ "$dest_count_raw" -lt "$source_count_raw" ]; then
+      is_partial_failure=1
+    fi
+    SYNC_PARTIAL=$is_partial_failure
+    # 提取关键错误日志
+    local critical_logs="无明显错误关键字"
+    if [ -f "$log_filename" ]; then
+      critical_logs=$(grep -Ei "error|failed|too large|timeout|permission denied|connection refused" "$log_filename" | tail -n 5 || true)
+      [ -n "$critical_logs" ] || critical_logs="无明显错误关键字"
+      # 尾部安全截断：裸 tail -c 会切断 UTF-8，<pre> 跨分片破版（规范 · 多行块）
+      critical_logs=$(tg_tail_safe "$critical_logs" 1200)
+    fi
+    local err_title err_status _err_tier
+    if [ "$is_partial_failure" -eq 1 ]; then
+      err_title="⚠️ ${task_name} 部分文件同步失败"
+      # 英文 token 中文化（规范 · 失败与异常：退出码 45，而不是 exit=45）
+      err_status="部分文件同步失败 · 退出码 ${sync_status}"
+      # ⚠️ 走普通档（规范 · 档位判定「部分失败但已自动降级、服务可用」）：fail_list 只含
+      # 失败文件，其余已正常同步、部分文件已通过其他方式同步（fix_list），无需读者当场动手
+      _err_tier=""
+    else
+      err_title="❌ ${task_name} 同步失败"
+      err_status="同步失败 · 退出码 ${sync_status}"
+      # ❌ 失败 → alert（规范 · 档位判定）
+      _err_tier="alert"
+    fi
+    local err_msg=""
+    _notify_add_header err_msg "$err_title" "$err_status"
+    _notify_add_excludes err_msg
+    _notify_add_autosplit err_msg
+    # 「· 关键日志」是说明性后缀，别与计数的 " · N" 混写（易误读为数量）
+    tg_add_section err_msg "🧾 错误详情（关键日志）"
+    if [ -n "$critical_logs" ] && [ "$critical_logs" != "无明显错误关键字" ]; then
+      # 日志为原始输出（可能含 <>& 字符），交给 tg_add_pre 统一转义 + <pre> 包裹
+      local err_log_lines=""
+      while IFS= read -r line; do
+        [ -n "$line" ] && err_log_lines+="${line}"$'\n'
+      done <<< "$critical_logs"
+      tg_add_pre err_msg "${err_log_lines%$'\n'}"
+    else
+      # 没有关键日志时给一句说明（走 tg_add_note：段前空行与转义都由助手保证）
+      tg_add_note err_msg "无明显错误关键字"
+    fi
+    tg_add_footer err_msg
+    # 档位按上面的分支判定（❌ 失败 = alert、⚠️ 部分失败 = 普通），由调用点显式声明
+    send_telegram_message "$err_msg" HTML "$_err_tier"
+    # 发送完整日志文件（sendDocument 不走 sendMessage 发送层，媒体上传固有例外；
+    # 429 限流仍按 retry_after 重试，不让日志文件静默丢失）
+    local err_log_size
+    err_log_size=$(stat -c%s "$log_filename" 2>/dev/null || echo 0)
+    if [ "$err_log_size" -gt 0 ] && [ "$err_log_size" -lt "${OPENLIST_ERR_LOG_MAX_BYTES:-50000000}" ]; then
+      local _doc_resp _doc_wait
+      # 重试次数与发送层对齐（5 次；此前 3 次，与 规范 · 发送层「429 重试最多 5 次」口径不一）
+      for _doc_attempt in 1 2 3 4 5; do
+        _doc_resp=$(curl -s -m 60 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
+          -F chat_id="${TELEGRAM_CHAT_ID}" \
+          -F document=@"$log_filename" \
+          -F parse_mode="HTML" \
+          -F caption="📁 $(escape_html "$task_name") · 错误日志" 2>/dev/null) || true
+        if echo "$_doc_resp" | grep -q '"ok":true'; then break; fi
+        # 容忍冒号两侧空格；等待值钳到 60s（与真源 tg_notify.sh 同口径）
+        _doc_wait=$(echo "$_doc_resp" | grep -oE '"retry_after"[[:space:]]*:[[:space:]]*[0-9]+' | head -1 | grep -oE '[0-9]+$')
+        if [ -n "$_doc_wait" ]; then
+          [ "$_doc_wait" -gt 60 ] && _doc_wait=60
+          sleep "$_doc_wait"
+        else
+          # 429 但响应体没有 retry_after：按规范默认 5s 重试，不能直接 break
+          if echo "$_doc_resp" | grep -qE '"error_code"[[:space:]]*:[[:space:]]*429|Too Many Requests'; then
+            echo "⚠️ Telegram 日志附件限流 (429 未给 retry_after)，按 5s 重试..." >&2
+            sleep 5
+            continue
+          fi
+          # 400 解析失败不重发，但必须把原因暴露出来（此前直接 break，日志附件静默丢失）
+          echo "$_doc_resp" | grep -q "can.t parse entities" && echo "❌ Telegram 日志附件 HTML 解析失败（400），未发送: $(echo "$_doc_resp" | head -c 200)" >&2
+          break
+        fi
+      done
+      true
+    fi
+  else
+    # 同步返回成功，检查是否有文件缺失（部分失败）
+    local is_partial_success=0
+    if [[ "$source_count_raw" =~ ^[0-9]+$ ]] && [[ "$dest_count_raw" =~ ^[0-9]+$ ]] && \
+       [ "$dest_count_raw" -lt "$source_count_raw" ]; then
+      is_partial_success=1
+      SYNC_FAILED=1
+      SYNC_PARTIAL=1
+    fi
+    local ok_message=""
+    if [ "$is_partial_success" -eq 1 ]; then
+      # 同步"成功"但目标文件数少于源端，视为部分失败
+      _notify_add_header ok_message "⚠️ ${task_name} 部分文件同步失败" "部分文件同步失败 · 退出码 0 · 文件数不一致"
+    else
+      _notify_add_header ok_message "✅ ${task_name} 同步完成"
+    fi
+    _notify_add_excludes ok_message
+    _notify_add_autosplit ok_message
+    tg_add_footer ok_message
+
+    send_telegram_message "$ok_message"
+  fi
+}

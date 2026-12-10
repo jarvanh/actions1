@@ -1,0 +1,225 @@
+name: pixivutil2
+
+on:
+  schedule:
+    - cron: '0 19 * * *'
+  workflow_dispatch:
+  watch:
+    types: started
+
+permissions:
+  contents: read
+jobs:
+  build:
+    # 安全守卫（2026-09-08）：公开仓库任何人 star 都会触发 watch 事件——仅放行仓库本人，
+    # schedule / workflow_dispatch 等其余触发方式不受影响
+    if: github.event_name != 'watch' || github.actor == 'jarvanh'
+    # 2026-11-10：mount 层已由 .github/scripts/lib/fuse_apparmor.sh 适配 26.04，
+    # 并在真实 26.04 runner 上验证四类挂载点全部通过（run 42730947602），用回 ubuntu-latest。
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    concurrency: pixivutil2-singleton
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: rclone-install
+        id: rclone-install
+        run: |
+          set -e
+          # 安装 rclone：GitHub Releases 直下 .deb，并用同 Release 的 SHA256SUMS 校验（取不到校验和即失败）
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" install
+      - name: rclone-config
+        id: rclone-config
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE }}
+        run: |
+          set -e
+          # 写配置 + 持久化：secret 起步 → 掩码 → Dropbox 恢复优先 → 有效性检查 → 同步回 Dropbox
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" config
+      - name: rclone-run
+        id: rclone-run
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fuse3
+          sudo mkdir -p /onedrive /mnt/vfs/onedrive /opt/logs
+          sudo chown runner:runner /onedrive /mnt/vfs/onedrive /opt/logs
+          # 尝试卸载已挂载的目录（如果存在）
+          fusermount -uz /onedrive 2>/dev/null || true
+          # 挂载改用 runner 用户（与 emby.yml 一致）：root 身份挂载时 rclone 刷新 token 会把
+          # rclone.conf 回写成 root:600，之后非 root 的 rclone 读取即 EACCES
+          grep -q '^user_allow_other' /etc/fuse.conf 2>/dev/null || echo user_allow_other | sudo tee -a /etc/fuse.conf >/dev/null
+          # 26.04 的 fusermount3 AppArmor 白名单不含 /onedrive（否则 mount 秒退 1）；
+          # fuse_apparmor.sh 统一处理 user_allow_other / AppArmor / 未挂载残留。
+          source "$GITHUB_WORKSPACE/.github/scripts/lib/fuse_apparmor.sh"
+          ensure_fuse_mountpoint /onedrive
+          # 启动 rclone mount
+          # 参数按"混合（应用目录）"画像：读 config.ini 之类的小文件，同时批量下载图片写入
+          #   --cache-dir          默认 ~/.cache/rclone 会落进根分区（≈14GB），必须指向 /mnt
+          #   --vfs-cache-max-age 1h  原 5m：下载的图片还没写完就被逐出会出问题
+          #   --vfs-write-back 2m   写完攒 2 分钟再回传，减少请求数
+          #   --attr-timeout 1m     原 10m：应用会频繁改写配置与数据库，属性缓存 10 分钟有陈旧风险
+          #   删除 --vfs-read-chunk-size-limit 10G：会让单个 Range 请求一路翻倍到 10GB
+          rclone mount onedrive: /onedrive \
+            --config /home/runner/.config/rclone/rclone.conf \
+            --cache-dir /mnt/vfs/onedrive \
+            --allow-other --umask 000 --no-gzip-encoding \
+            --attr-timeout 1m \
+            --dir-cache-time 72h --poll-interval 0 \
+            --vfs-cache-mode full \
+            --vfs-cache-max-size 8G --vfs-cache-max-age 1h \
+            --vfs-cache-min-free-space 2G \
+            --vfs-cache-poll-interval 30s \
+            --buffer-size 16M \
+            --vfs-write-back 2m --transfers 4 \
+            --log-file /opt/logs/rclone-onedrive.log --log-level INFO \
+            --daemon --daemon-wait 60s
+      - name: run pixivutil2
+        id: pixiv
+        run: |
+          cd /onedrive/software/PixivUtil2
+
+          # 备份配置文件
+          if [ -f config.ini ]; then
+            cp config.ini /tmp/config.ini.backup
+          fi
+
+          # 丢弃所有本地修改，避免 git pull 冲突
+          git reset --hard
+          git clean -fd
+
+          # 拉取最新代码
+          git pull https://github.com/Nandaka/PixivUtil2.git
+
+          # 恢复配置文件
+          if [ -f /tmp/config.ini.backup ]; then
+            cp /tmp/config.ini.backup config.ini
+          fi
+
+          # 安装依赖
+          pip install -r requirements.txt
+
+          LOG_FILE=/tmp/pixivutil2.log
+          REPORT_FILE=/tmp/pixiv_report.env
+          rm -f "$REPORT_FILE"
+
+          # 运行 PixivUtil2
+          # PixivUtil2 跑完一律走 sys.exit(ERROR_CODE)：9005（作品页 404 / 服务端错误，已自动跳过）
+          # 被 Linux 截断成 8 位就是退出码 45。默认 shell 是 bash -e，非零退出会直接中断本步骤，
+          # 导致后面的 Telegram 报告永远发不出去，所以这里先关掉 -e 自己接管退出码。
+          set +e
+          python PixivUtil2.py -c config.ini -s 6 -x 2>&1 | tee "$LOG_FILE"
+          PU_EXIT=${PIPESTATUS[0]}
+          set -e
+
+          echo "github PixivUtil2 任务执行结束（exit=${PU_EXIT}）"
+
+          # 统计口径：
+          #   Image #                 本次遍历的作品数
+          #   Already downloaded in DB 本地 DB 已有，直接跳过
+          #   Giving up image_id      抓取失败（多为作品被删除/隐藏导致 404）
+          #   Checking local filename 真正进入下载校验的文件数，其中 Local file exists 表示文件已存在
+          #                           未重复下载，两者差额即本次新增下载的文件数
+          TOTAL=$(grep -c "^Image # " "$LOG_FILE" || true)
+          SKIPPED=$(grep -c "Already downloaded in DB" "$LOG_FILE" || true)
+          FAILED=$(grep -c "Giving up image_id" "$LOG_FILE" || true)
+          CHECKED=$(grep -c "Checking local filename" "$LOG_FILE" || true)
+          EXISTED=$(grep -c "Local file exists" "$LOG_FILE" || true)
+          DOWNLOADED=$((CHECKED - EXISTED))
+          if [ "$DOWNLOADED" -lt 0 ]; then
+            DOWNLOADED=0
+          fi
+
+          # 退出码语义映射（2026-09-28 通知语义修正）：标题按可行动性拆分——
+          #   cookie 失效 = 看了能动手（❌ + 更新动作）；未知错误 = 跑了但没跑完
+          #   （⚠️，run 仍红）；1/45 = 收藏 404/已删除，属"只能接受"（⚠️）
+          case "$PU_EXIT" in
+            0)   PU_STATUS="success"; PU_NOTE="" ;;
+            # 英文 token 不直出通知（规范 · 失败与异常）：ERROR_CODE=N / exit=N 一律写中文
+            1)   PU_STATUS="warning"; PU_NOTE="存在失败项 · 错误码 1" ;;
+            45)  PU_STATUS="warning"; PU_NOTE="作品页 404/服务端错误 · 错误码 9005（8 位截断为 45）" ;;
+            100) PU_STATUS="failure"; PU_NOTE="cookie 已失效，更新 cookie 后恢复 · 错误码 100" ;;
+            *)   PU_STATUS="unknown"; PU_NOTE="未知错误 · 退出码 ${PU_EXIT}" ;;
+          esac
+
+          {
+            echo "PU_EXIT=${PU_EXIT}"
+            echo "PU_STATUS=${PU_STATUS}"
+            # NOTE 里含括号，必须用单引号包起来，否则 notify 步骤 source 时会语法错误
+            echo "PU_NOTE='${PU_NOTE}'"
+            echo "PU_TOTAL=${TOTAL}"
+            echo "PU_SKIPPED=${SKIPPED}"
+            echo "PU_DOWNLOADED=${DOWNLOADED}"
+            echo "PU_FAILED=${FAILED}"
+          } > "$REPORT_FILE"
+
+          {
+            echo "## PixivUtil2 运行结果"
+            echo ""
+            echo "- 遍历作品：${TOTAL}"
+            echo "- 新增下载：${DOWNLOADED}"
+            echo "- 已在库跳过：${SKIPPED}"
+            echo "- 抓取失败：${FAILED}"
+            echo "- 退出码：${PU_EXIT} ${PU_NOTE}"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: telegram-notify
+        if: always()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # 告警档凭据（tier=alert 直达告警 bot @SaberFuckBot，无回落）
+          TELEGRAM_BOT_TOKEN_ALERT: ${{ secrets.TELEGRAM_BOT_TOKEN_ALERT }}
+          TELEGRAM_CHAT_ID_ALERT: ${{ secrets.TELEGRAM_CHAT_ID_ALERT }}
+          TG_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -e
+          source "${GITHUB_WORKSPACE}/.github/scripts/telegram/tg_notify.sh"
+
+          PU_EXIT=""; PU_STATUS=""; PU_NOTE=""
+          PU_TOTAL=0; PU_SKIPPED=0; PU_DOWNLOADED=0; PU_FAILED=0
+
+          # 报告文件不存在说明任务在 PixivUtil2 启动之前就断了（rclone 挂载 / 依赖安装等）
+          if [ -f /tmp/pixiv_report.env ]; then
+            . /tmp/pixiv_report.env
+          else
+            # notrun = 启动前即中断（挂载/依赖阶段失败），与 cookie 失效（failure）分标题
+            PU_STATUS="notrun"
+            PU_NOTE="未生成运行报告，任务在 PixivUtil2 启动前即中断（挂载/依赖阶段）"
+          fi
+
+          # 标题按可行动性拆分（2026-09-28 语义修正）：cookie 失效 = 能动手（❌）；
+          # 未知错误 = 跑了但没跑完（⚠️）；notrun = 整轮没启动（❌，基础设施问题）
+          case "$PU_STATUS" in
+            success) TITLE="✅ PixivUtil2 任务完成" ;;
+            warning) TITLE="⚠️ PixivUtil2 任务完成" ;;
+            unknown) TITLE="⚠️ PixivUtil2 未完成" ;;
+            failure) TITLE="❌ PixivUtil2 cookie 已失效" ;;
+            *)       TITLE="❌ PixivUtil2 未运行" ;;
+          esac
+          # 档位：cookie 失效/未运行 = 告警（能动手/真异常），其余走日常（发送层 tg_route）
+          case "$PU_STATUS" in
+            failure|notrun) PU_TIER="alert" ;;
+            *)              PU_TIER="" ;;
+          esac
+
+          msg=""
+          tg_add_title msg "$TITLE"
+          tg_add_kv msg "遍历" "${PU_TOTAL}"
+          tg_add_kv msg "新增下载" "${PU_DOWNLOADED}"
+          tg_add_kv msg "已在库" "${PU_SKIPPED}"
+          # "Giving up" 全部是作品 404/已删除（无法处理），写「失败」会误导成事故
+          # （规范 · 失败与异常）；为 0 时不出行
+          if [ "${PU_FAILED}" -gt 0 ]; then
+            tg_add_kv msg "无法获取" "${PU_FAILED} 个（404/已删除，无法处理）"
+          fi
+          # 退出码属机器值 → <code>（规范 · 机器值）
+          tg_add_path msg "退出码" "${PU_EXIT:-N/A}"
+          [ -n "$PU_NOTE" ] && tg_add_note msg "$PU_NOTE"
+          tg_add_footer msg
+          # 通知发送失败不额外把任务判失败，避免"任务没事、只是 TG 抖动"却变红
+          # 通知发送走档位路由（cookie 失效/未运行 → 告警 bot @SaberFuckBot，直达无回落）
+          send_tg "$msg" "${PU_TIER:-}" || echo "⚠️ Telegram 通知发送失败，详见步骤日志"
+
+          # 让任务变红的口径：cookie 失效（failure）/ 未知错误（unknown）/
+          # 启动前中断（notrun）；1/45 这类"跑完但有跳过"按成功处理
+          case "$PU_STATUS" in
+            failure|unknown|notrun) exit 1 ;;
+          esac

@@ -1,0 +1,236 @@
+name: ql
+
+# 自续触发（收尾用 gh workflow run 起下一轮）需要 actions:write，其余只读
+permissions:
+  contents: read
+  actions: write
+
+on:
+  schedule:
+    # - cron: "0 2,8,14,20 * * *"
+    # 兜底触发（自续触发是主接力机制，见收尾「自续触发（下轮接力）」步骤）。
+    # 频率取 1h 而非 */5：高频 cron 会被 GitHub 限流（实测 */5 曾 4.5h 零触发），
+    # 且每 5 分钟造一个被单例挡掉的排队运行、把 run 列表塞满；交接本身由"队列里
+    # pending 运行在上一轮结束瞬间接管"完成——零空档不靠频率。
+    - cron: "0 * * * *"
+  workflow_dispatch:
+    inputs:
+      self_retrigger:
+        description: "收尾是否自动起下一轮（关掉则本轮结束后静止）"
+        type: boolean
+        default: true
+  watch:
+    # types: started
+
+jobs:
+  build:
+    # 安全守卫（2026-09-08）：公开仓库任何人 star 都会触发 watch 事件——仅放行仓库本人，
+    # schedule / workflow_dispatch 等其余触发方式不受影响
+    if: github.event_name != 'watch' || github.actor == 'jarvanh'
+    concurrency: ql-singleton
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      # - name: Check Workflow Status
+      #   run: |
+      #     workflow_runs=$(curl -s -X GET \
+      #       -H "Accept: application/vnd.github.v3+json" \
+      #       -H "Authorization: Bearer ${{ secrets.PAT }}" \
+      #       "https://api.github.com/repos/${{ github.repository }}/actions/runs")
+          
+      #     isRunning=$(echo "$workflow_runs" | jq '.workflow_runs[] | select(.name == "ql" and .status == "in_progress")')
+          
+      #     if [[ -n $isRunning ]]; then
+      #       echo "Another workflow is already running. Aborting current workflow."
+      #       exit 0
+      #     else
+      #       echo "No running workflows found. Continuing with the workflow execution."
+      #     fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: rclone-install
+        run: |
+          set -e
+          # 安装 rclone：GitHub Releases 直下 .deb，并用同 Release 的 SHA256SUMS 校验（取不到校验和即失败）
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" install
+      - name: rclone-config
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE }}
+        run: |
+          set -e
+          # 写配置 + 持久化：secret 起步 → 掩码 → Dropbox 恢复优先 → 有效性检查 → 同步回 Dropbox
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" config
+      - name: rclone-run
+        run: |
+          set -euo pipefail
+          cleanup_archive_workdir() {
+            rm -f ~/ql.tar.gz 2>/dev/null || true
+          }
+          free_kb() { df -Pk "${1:-$HOME}" | awk 'NR==2 {print $4}'; }
+          require_free_kb() {
+            local path="$1" min_kb="$2" label="$3"
+            local avail
+            avail=$(free_kb "$path")
+            if [ "${avail:-0}" -lt "$min_kb" ]; then
+              echo "❌ ${label}: insufficient free space at ${path}. available=${avail}KB required=${min_kb}KB" >&2
+              exit 1
+            fi
+            echo "✅ ${label}: free space ok at ${path}. available=${avail}KB required=${min_kb}KB"
+          }
+          require_free_kb "$HOME" $((2 * 1024 * 1024)) "ql restore preflight"
+          sudo apt-get update
+          sudo apt-get install -y fuse3
+          # sudo mkdir /dropbox
+          # sudo nohup rclone mount dropbox: /dropbox --vfs-cache-mode full &
+          echo "==========onedrive==========="
+          rclone lsf onedrive:
+          echo "==========dropbox==========="
+          rclone lsf dropbox:
+          # if rclone lsd dropbox:self-hosted/ql/data/dep_cache &>/dev/null; then
+          #   echo "目录存在，开始删除..."
+          #   rclone purge dropbox:self-hosted/ql/data/dep_cache
+          # else
+          #   echo "目录不存在，无需删除"
+          # fi
+          # rclone sync dropbox:self-hosted/ql ~/ql -vv
+          cleanup_archive_workdir
+          rclone copyto dropbox:self-hosted/ql.tar.gz ~/ql.tar.gz -vv
+          if [ ! -s ~/ql.tar.gz ] || ! tar -tzf ~/ql.tar.gz >/dev/null; then
+            echo "❌ ql restore validation: ql.tar.gz is empty or unreadable" >&2
+            exit 1
+          fi
+          mkdir -p ~/ql
+          tar -xzvf ~/ql.tar.gz -C ~/ql
+          cleanup_archive_workdir
+      # - name: Check if the tunnel is running
+      #   env:
+      #     TUNNEL_NAME: "ql" # 替换为你的隧道名称
+      #   run: |
+      #     wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+      #     sudo dpkg -i cloudflared-linux-amd64.deb
+      #     sudo mkdir ~/.cloudflared/
+      #     sudo rclone copy dropbox:self-hosted/.cloudflared ~/.cloudflared -vv
+
+      #     # 获取隧道列表
+      #     OUTPUT=$(cloudflared tunnel list)
+          
+      #     # 查找目标隧道的行
+      #     TUNNEL_LINE=$(echo "$OUTPUT" | grep -w "$TUNNEL_NAME")
+      #     if [ -z "$TUNNEL_LINE" ]; then
+      #       echo "The tunnel '$TUNNEL_NAME' does not exist. Proceeding."
+      #       exit 0
+      #     fi
+  
+      #     # 提取 CONNECTIONS 列并检查是否为空
+      #     CONNECTIONS=$(echo "$TUNNEL_LINE" | awk '{if (NF>=4) print $4; else print "-"}')
+      #     if [ "$CONNECTIONS" == "-" ]; then
+      #       echo "The tunnel '$TUNNEL_NAME' exists but has no active connections. Proceeding."
+      #     else
+      #       echo "The tunnel '$TUNNEL_NAME' is running with connections: $CONNECTIONS. Stopping actions."
+      #       exit 31
+      #     fi
+      - name: Set up Docker
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Run docker container
+        run: |
+          docker run -dit \
+            -v ~/ql:/ql/data \
+            -p 5700:5700 \
+            --name qinglong \
+            --hostname qinglong \
+            --restart unless-stopped \
+            whyour/qinglong:latest  
+      - name: sleep
+        run: |
+          sleep 1m       
+      - name: Verify Qinglong container is running
+        run: docker ps    
+      - name: run cloudflared
+        env:
+          VD: ${{ secrets.VD }}
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/cloudflared/install_cloudflared.sh"
+          sudo mkdir -p ~/.cloudflared/
+          sudo chown -R runner:runner ~/.cloudflared
+          # rclone 以 runner 身份运行：root 运行会在 token 刷新时把 rclone.conf 回写成
+          # root:600，之后非 root 的 rclone（末尾 ql.tar.gz 回传）读取即 EACCES
+          rclone copy dropbox:self-hosted/.cloudflared ~/.cloudflared -vv
+          source "$GITHUB_WORKSPACE/.github/scripts/lib/require_vd.sh"
+          require_vd ql
+          cloudflared tunnel route dns ql ql.${VD}.eu.org
+          if [ -f "$GITHUB_WORKSPACE/.github/scripts/tunnels/tunnels.sh" ]; then
+            bash "$GITHUB_WORKSPACE/.github/scripts/tunnels/tunnels.sh" ensure ql || true
+          else
+            nohup cloudflared tunnel run --url http://127.0.0.1:5700 ql &
+          fi
+      - name: sleep
+        run: |
+          sleep 340m          
+      - name: Stop
+        run: |
+          set -euo pipefail
+          cleanup_archive_workdir() {
+            rm -f ~/ql.tar.gz 2>/dev/null || true
+          }
+          free_kb() { df -Pk "${1:-$HOME}" | awk 'NR==2 {print $4}'; }
+          require_free_kb() {
+            local path="$1" min_kb="$2" label="$3"
+            local avail
+            avail=$(free_kb "$path")
+            if [ "${avail:-0}" -lt "$min_kb" ]; then
+              echo "❌ ${label}: insufficient free space at ${path}. available=${avail}KB required=${min_kb}KB" >&2
+              exit 1
+            fi
+            echo "✅ ${label}: free space ok at ${path}. available=${avail}KB required=${min_kb}KB"
+          }
+          docker stop qinglong
+          sleep 1m
+          # qinglong 数据目录由容器写入，可能存在非 runner 可读文件；
+          # 使用 sudo 统计和打包，避免 preflight/tar 因权限直接失败。
+          src_kb=$(sudo du -sk ~/ql | awk '{print $1}')
+          if [ -z "${src_kb:-}" ] || [ "$src_kb" -le 0 ]; then
+            echo "❌ ql archive preflight: unable to calculate source size" >&2
+            exit 1
+          fi
+          echo "待压缩目录大小: ${src_kb}KB"
+          require_free_kb "$HOME" $((src_kb + 1024 * 1024)) "ql archive preflight"
+          sudo tar -czvf ~/ql.tar.gz --exclude="*.tmp" --exclude="*.log" --exclude="./dep_cache" -C ~/ql .
+          # root 产出的包落在 $HOME，随后由 runner 身份的 rclone 上传/校验，显式放开读权限
+          sudo chmod 644 ~/ql.tar.gz
+          archive_bytes=$(stat -c%s ~/ql.tar.gz 2>/dev/null || echo 0)
+          if [ "$archive_bytes" -le 0 ] || ! tar -tzf ~/ql.tar.gz >/dev/null; then
+            echo "❌ ql archive validation: ql.tar.gz is empty or unreadable" >&2
+            exit 1
+          fi
+          echo "✅ ql.tar.gz 校验通过: $(numfmt --to=iec-i --suffix=B "$archive_bytes" 2>/dev/null || echo "${archive_bytes}B")"
+      - name: sync
+        run: |
+          set -euo pipefail
+          rclone copyto ~/ql.tar.gz dropbox:self-hosted/ql.tar.gz -vv
+          sleep 1m
+          # rclone delete onedrive:self-hosted/ql.tar.gz
+          # sleep 1m
+          rclone copyto ~/ql.tar.gz dropbox:self-hosted/ql.tar.gz -vv
+          rm -f ~/ql.tar.gz
+          sleep 1m
+          echo "Stopping GitHub Actions"
+
+      # ===== 自续触发（下轮接力）=====
+      # 放在最后一步：数据已回传完才派下一轮，避免下一轮开机时读到半份数据。
+      # 五条判据（开关关闭 / 人工取消 / 失败轮是否接力 / 已有排队 / 连续失败熔断）
+      # 与统一日志都在 .github/scripts/lib/self_retrigger.sh 里，与 emby 同源。
+      - name: 自续触发（下轮接力）
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SR_STATUS: ${{ job.status }}
+          SR_ENABLED: ${{ github.event.inputs.self_retrigger || 'true' }}
+          # 熔断告警接线（self_retrigger_breaker_alert，tier=alert）；凭据缺失时
+          # 发送层留痕跳过，不影响接力判定
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_BOT_TOKEN_ALERT: ${{ secrets.TELEGRAM_BOT_TOKEN_ALERT }}
+          TELEGRAM_CHAT_ID_ALERT: ${{ secrets.TELEGRAM_CHAT_ID_ALERT }}
+          TG_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          source "$GITHUB_WORKSPACE/.github/scripts/lib/self_retrigger.sh"
+          self_retrigger ql.yml || true

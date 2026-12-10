@@ -1,0 +1,166 @@
+name: self-hosted_backup
+
+on:
+  schedule:
+    - cron: '0 2 * * *' # 每天 UTC 02:00（北京 10:00）运行
+  workflow_dispatch:
+
+concurrency:
+  group: self-hosted-backup
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: rclone-install
+        run: |
+          set -e
+          # 安装 rclone：GitHub Releases 直下 .deb，并用同 Release 的 SHA256SUMS 校验（取不到校验和即失败）
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" install
+      - name: rclone-config
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE }}
+        run: |
+          set -e
+          # 写配置 + 持久化：secret 起步 → 掩码 → Dropbox 恢复优先 → 有效性检查 → 同步回 Dropbox
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" config
+      - name: Download, Compress and Backup
+        run: |
+          set -euo pipefail
+          cleanup_backup_workdir() {
+            rm -f self-hosted_latest.tar.gz 2>/dev/null || true
+            rm -rf self-hosted.tmp 2>/dev/null || true
+          }
+          free_kb() { df -Pk "${1:-.}" | awk 'NR==2 {print $4}'; }
+          require_free_kb() {
+            local path="$1" min_kb="$2" label="$3"
+            local avail
+            avail=$(free_kb "$path")
+            if [ "${avail:-0}" -lt "$min_kb" ]; then
+              echo "❌ ${label}: insufficient free space at ${path}. available=${avail}KB required=${min_kb}KB" >&2
+              exit 1
+            fi
+            echo "✅ ${label}: free space ok at ${path}. available=${avail}KB required=${min_kb}KB"
+          }
+          require_free_kb "." $((5 * 1024 * 1024)) "self-hosted backup initial preflight"
+          trap cleanup_backup_workdir EXIT
+          # 💡 修改：直接使用固定文件名 self-hosted_latest.tar.gz，从而覆盖旧文件
+          ARCHIVE_NAME="self-hosted_latest.tar.gz"
+          
+          echo "Phase 1: Initial full download..."
+          rclone sync "dropbox:self-hosted" "./self-hosted" -P --retries 5 --retries-sleep 10s --low-level-retries 20 \
+            --exclude "**/logs/**" \
+            --exclude "**/cache/**" \
+            --exclude "**/.cache/**" \
+            --exclude "**/tmp/**" \
+            --exclude "**/*.log" \
+            --exclude "**/*.tmp"
+            
+          echo "Phase 2: Catch-up sync 1 (Delta)..."
+          sleep 5
+          rclone sync "dropbox:self-hosted" "./self-hosted" -P --retries 5 --retries-sleep 10s --low-level-retries 20 \
+            --exclude "**/logs/**" \
+            --exclude "**/cache/**" \
+            --exclude "**/.cache/**" \
+            --exclude "**/tmp/**" \
+            --exclude "**/*.log" \
+            --exclude "**/*.tmp"
+            
+          echo "Phase 3: Catch-up sync 2 (Final Delta)..."
+          sleep 5
+          rclone sync "dropbox:self-hosted" "./self-hosted" -P --retries 5 --retries-sleep 10s --low-level-retries 20 \
+            --exclude "**/logs/**" \
+            --exclude "**/cache/**" \
+            --exclude "**/.cache/**" \
+            --exclude "**/tmp/**" \
+            --exclude "**/*.log" \
+            --exclude "**/*.tmp"
+          
+          echo "Compressing data..."
+          src_kb=$(du -sk ./self-hosted | awk '{print $1}')
+          if [ -z "${src_kb:-}" ] || [ "$src_kb" -le 0 ]; then
+            echo "❌ self-hosted archive preflight: unable to calculate source size" >&2
+            exit 1
+          fi
+          echo "待压缩目录大小: ${src_kb}KB"
+          require_free_kb "." $((src_kb + 1024 * 1024)) "self-hosted archive preflight"
+          rm -f "$ARCHIVE_NAME"
+          tar -czf "$ARCHIVE_NAME" "./self-hosted"
+          archive_bytes=$(stat -c%s "$ARCHIVE_NAME")
+          if [ -z "${archive_bytes:-}" ] || [ "$archive_bytes" -le 0 ]; then
+            echo "❌ self-hosted archive validation: archive is empty" >&2
+            exit 1
+          fi
+          tar -tzf "$ARCHIVE_NAME" >/dev/null
+          archive_human=$(numfmt --to=iec-i --suffix=B "$archive_bytes" 2>/dev/null || echo "${archive_bytes}B")
+          {
+            echo "SELF_HOSTED_ARCHIVE_NAME=$ARCHIVE_NAME"
+            echo "SELF_HOSTED_ARCHIVE_BYTES=$archive_bytes"
+            echo "SELF_HOSTED_ARCHIVE_HUMAN=$archive_human"
+          } >> "$GITHUB_ENV"
+          echo "✅ 压缩包校验通过: ${ARCHIVE_NAME} (${archive_human})"
+          
+          echo "Uploading archive to OneDrive backup/ (Overwriting latest)..."
+          # 💡 修改：使用 copy 命令上传同名文件，会自动覆盖 OneDrive backup/ 下的旧包
+          rclone copy "$ARCHIVE_NAME" "onedrive:backup/" -P --retries 3
+          rm -f "$ARCHIVE_NAME"
+          
+      - name: Send Telegram Notification
+        if: always()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # 告警档凭据（tier=alert 直达告警 bot @SaberFuckBot，无回落）
+          TELEGRAM_BOT_TOKEN_ALERT: ${{ secrets.TELEGRAM_BOT_TOKEN_ALERT }}
+          TELEGRAM_CHAT_ID_ALERT: ${{ secrets.TELEGRAM_CHAT_ID_ALERT }}
+          STATUS: ${{ job.status }}
+          TG_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if { [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; } && { [ -z "$TELEGRAM_BOT_TOKEN_ALERT" ] || [ -z "$TELEGRAM_CHAT_ID_ALERT" ]; } then
+            echo "Telegram 凭证未配置，跳过发送通知。"
+            exit 0
+          fi
+          source "${GITHUB_WORKSPACE}/.github/scripts/telegram/tg_notify.sh"
+
+          msg=""
+          # 状态语义对齐规范 · 状态图标：cancelled=⛔ 中断（区别于 ❌ 失败）
+          if [ "$STATUS" == "cancelled" ]; then
+            tg_add_title msg "⛔ 任务已中断"
+            tg_add_note msg "任务被取消，数据未受影响；如需继续请重新运行。"
+            tg_add_footer msg
+            send_tg "$msg" alert || echo "::warning::TG 通知发送失败（不影响任务结果）"
+            exit 0
+          fi
+          if [ "$STATUS" == "success" ]; then
+            ARCHIVE_NAME="${SELF_HOSTED_ARCHIVE_NAME:-self-hosted_latest.tar.gz}"
+            FILE_SIZE_BYTES="${SELF_HOSTED_ARCHIVE_BYTES:-0}"
+            # 大小走真源 format_bytes（规范 · 大小：bash 侧只有一份实现，source 了
+            # 真源的通知点直接用它）——numfmt --to=iec-i 输出 "3.4GiB"（无空格、
+            # 非三位小数），与全库 "3.400 GiB" 形态漂移
+            FILE_SIZE_HUMAN=$(format_bytes "$FILE_SIZE_BYTES")
+            if [ "$FILE_SIZE_BYTES" -le 0 ]; then
+              _tier="alert"   # ⚠️ 状态异常 = 需人工检查日志
+              tg_add_title msg "⚠️ Self-Hosted 数据备份状态异常"
+              tg_add_kv msg "日期" "$(TZ=Asia/Shanghai date +'%Y-%m-%d')"
+              tg_add_path msg "文件" "$ARCHIVE_NAME"
+              tg_add_kv msg "文件大小" "$FILE_SIZE_HUMAN"
+              tg_add_note msg "备份任务成功但未记录到有效压缩包大小，请检查 GitHub Actions 日志。"
+            else
+              tg_add_title msg "✅ Self-Hosted 数据备份成功"
+              tg_add_kv msg "日期" "$(TZ=Asia/Shanghai date +'%Y-%m-%d')"
+              tg_add_path msg "文件" "$ARCHIVE_NAME"
+              tg_add_kv msg "文件大小" "$FILE_SIZE_HUMAN"
+              tg_add_note msg "已覆盖旧包"
+            fi
+          else
+            _tier="alert"     # ❌ 备份失败 = 告警档
+            tg_add_title msg "❌ Self-Hosted 数据备份失败"
+            tg_add_note msg "请前往 GitHub Actions 检查日志详情。"
+          fi
+          tg_add_footer msg
+          send_tg "$msg" "${_tier:-}" || echo "::warning::TG 通知发送失败（不影响任务结果）"

@@ -1,0 +1,164 @@
+# OpenList 目标端「短哈希孤儿」清理（2026-12-04）
+#
+# 为什么单独一个 workflow:
+#   · 主 workflow 的 concurrency 是单例，清理跑在主轮里会占掉唯一槽位（少跑一轮同步）；
+#   · 清理要「列举源端 + 列举目标端 + 删除」，与同步争后端限流，必须独立调度、独立观察；
+#   · 用独立组 openlist-cleanup，不与 openlist-singleton / openlist-preview 互等。
+#
+# 安全边界（红线）:
+#   · 只删 openlist:* 目标端；脚本对非 openlist 目标直接 exit 2；
+#   · 源端只做 rclone lsjson 只读列举，不存在任何写源端动作；
+#   · 删除判据三条同时满足: 短哈希形态 + 未被任何 marker 引用 + 源端无同名；
+#   · 源端或目标端列举失败 ⇒ 该对整轮跳过（宁漏勿错）；
+#   · 台账写 run artifact，不写 onedrive。
+name: openlist-cleanup
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "scan=只读清点（默认，不删）; delete=执行删除（无上限）"
+        required: true
+        type: choice
+        options: ["scan", "delete"]
+        default: "scan"
+      pair_filter:
+        description: "只清指定对（dest 子串，逗号分隔；留空=4 个后端全部注册对）"
+        required: false
+        type: string
+        default: ""
+      include_plain:
+        description: "是否把普通孤儿（目标端有、源端无、未被 marker 引用）也纳入：true 时范围更大、风险更高"
+        required: false
+        type: choice
+        options: ["false", "true"]
+        default: "false"
+      list_checkers:
+        description: "列举并发（默认 2，压低避免与主轮抢限流）"
+        required: false
+        type: string
+        default: "2"
+
+concurrency: openlist-cleanup
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      OPENLIST_ADMIN_PASSWORD: ${{ secrets.OPENLIST_ADMIN_PASSWORD }}
+      MODE: ${{ inputs.mode }}
+      PAIR_FILTER: ${{ inputs.pair_filter }}
+      INCLUDE_PLAIN: ${{ inputs.include_plain }}
+      OPENLIST_CHECKERS: ${{ inputs.list_checkers }}
+      OPENLIST_TRANSFERS: ${{ inputs.list_checkers }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: rclone-install
+        run: |
+          set -e
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" install
+      - name: rclone-config
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE }}
+        run: |
+          set -e
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" config
+      - name: 验证远端连通
+        run: |
+          rclone lsf dropbox: | head -3
+          rclone lsf onedrive: | head -3
+      - name: 拉起 OpenList 容器（清理副本）
+        run: |
+          set -e
+          docker rm -f openlist-cleanup 2>/dev/null || true
+          sudo mkdir -p /opt/openlist-data
+          sudo chmod 0777 /opt/openlist-data
+          rclone copy dropbox:self-hosted/openlist/data /opt/openlist-data \
+            --exclude "data.db-wal" --exclude "data.db-shm" --exclude "data.db-journal" \
+            --exclude "log/**" --exclude "temp/**"
+          docker run -d --restart=no -v /opt/openlist-data:/opt/openlist/data \
+            -p 5244:5244 -e PUID=0 -e PGID=0 -e UMASK=022 \
+            --name=openlist-cleanup openlistteam/openlist:beta
+      - name: 校验 OpenList 容器运行状态（失败自动重建，最多 3 次）
+        run: |
+          set -euo pipefail
+          source "$GITHUB_WORKSPACE/.github/scripts/openlist/load_all.sh"
+          for i in 1 2 3; do
+            echo "== 第 $i 次校验 =="
+            if wait_openlist_ready; then echo "✅ 清理副本容器已就绪"; exit 0; fi
+            echo "⚠️ 第 $i 次未就绪（多为 data.db 拉取时撞上主轮回传的半写状态），重建容器..."
+            docker rm -f openlist-cleanup 2>/dev/null || true
+            sudo rm -rf /opt/openlist-data; sudo mkdir -p /opt/openlist-data; sudo chmod 0777 /opt/openlist-data
+            rclone copy dropbox:self-hosted/openlist/data /opt/openlist-data \
+              --exclude "data.db-wal" --exclude "data.db-shm" --exclude "data.db-journal" \
+              --exclude "log/**" --exclude "temp/**"
+            docker run -d --restart=no -v /opt/openlist-data:/opt/openlist/data \
+              -p 5244:5244 -e PUID=0 -e PGID=0 -e UMASK=022 \
+              --name=openlist-cleanup openlistteam/openlist:beta
+            sleep 30
+          done
+          echo "❌ 重建 3 次后容器仍未就绪"; exit 1
+      - name: 拉取 marker（只读）
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/scan_markers
+          rclone copy "onedrive:/logs/sync_state" /tmp/scan_markers \
+            --include "*.json" --exclude "*.listing.json.gz" --transfers 8 --checkers 8
+          echo "marker 文件数: $(ls /tmp/scan_markers | wc -l)"
+      - name: 逐对清理（4 个注册后端）
+        run: |
+          set -uo pipefail
+          source "$GITHUB_WORKSPACE/.github/scripts/openlist/load_all.sh"
+          OUTDIR=/tmp/cleanup_out; rm -rf "$OUTDIR"; mkdir -p "$OUTDIR"
+          BACKENDS="openlist:wopan176Crypt openlist:wopan175 openlist:baidupanCrypt openlist:aliyundriveCrypt"
+          echo "模式=$MODE · 目标后端: $BACKENDS"
+          for entry in "${SYNC_TASK_REGISTRY[@]}"; do
+            IFS="|" read -r _id _src _dst _name _flags <<< "$entry"
+            keep=0
+            for be in $BACKENDS; do
+              case "$_dst" in "$be"|"$be"/*) keep=1 ;; esac
+            done
+            [ "$keep" = "1" ] || continue
+            if [ -n "$PAIR_FILTER" ]; then
+              hit=0
+              IFS="," read -ra FS <<< "$PAIR_FILTER"
+              for f in "${FS[@]}"; do f="$(echo "$f" | xargs)"; [ -n "$f" ] || continue; case "$_dst" in *"$f"*) hit=1 ;; esac; done
+              [ "$hit" = "1" ] || continue
+            fi
+            echo ""
+            echo "########## $_dst (源 $_src) ##########"
+            bash "$GITHUB_WORKSPACE/.github/scripts/openlist/cleanup_orphans.sh" \
+              "$_src" "$_dst" /tmp/scan_markers "$MODE" \
+              "$OUTDIR/$(echo "$_dst" | tr '/:' '__').json" || echo "⚠️ 该对失败/跳过: $_dst"
+          done
+          echo ""
+          echo "== 汇总 =="
+          python3 - "$OUTDIR" <<'PY' || true
+          import json, os, sys
+          d = sys.argv[1]; tf = tb = td = tdf = 0
+          for fn in sorted(os.listdir(d)):
+              if not fn.endswith(".json"): continue
+              j = json.load(open(os.path.join(d, fn)))
+              tf += j["candidates"]; tb += j["candidate_bytes"]; td += j.get("deleted", 0); tdf += j.get("delete_failed", 0)
+              print("%-40s 候选 %6d (%8.2f GiB) 已删 %6d 失败 %d | 目标端 %d 文件/短哈希 %d" % (
+                  j["dst_root"], j["candidates"], j["candidate_bytes"]/1024**3, j.get("deleted", 0), j.get("delete_failed", 0),
+                  j["dst_files"], j["short_hash_files"]))
+          print("合计候选 %d (%.2f GiB) · 已删 %d · 失败 %d" % (tf, tb/1024**3, td, tdf))
+          PY
+      - name: 上传清理台账（artifact）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cleanup-ledger
+          path: /tmp/cleanup_out
+          if-no-files-found: warn
+      - name: 收尾清理容器
+        if: always()
+        run: |
+          docker rm -f openlist-cleanup 2>/dev/null || true
+          echo "清理副本容器已销毁（不触碰主实例 openlist）"

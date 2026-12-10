@@ -1,0 +1,434 @@
+name: ph-dl
+
+concurrency:
+  group: video-processing
+  cancel-in-progress: false
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      clean_tg_uploaded_videos:
+        description: '清空 Telegram 频道所有消息并删除 uploaded_videos.json，会重新上传全部视频到 Telegram 频道'
+        type: boolean
+        default: false
+        required: false
+      auto_delete_duplicates:
+        description: '删除重复视频：1、ID+标题相同→保留最大/最新 2、标题不同但哈希一致→删除旧文件 3、标题不同且哈希不同的仍仅通知 4、关闭时全部仅标记"待删除"不删除'
+        type: boolean
+        default: false
+        required: false
+      dedupe_by_id_only:
+        description: '仅按 ID 删除重复视频，跳过标题和哈希校验：同 ID 视为重复，直接删除较小/较旧文件，保留最大/最新。无论 auto_delete_duplicates 是否开启都会执行删除。注意：可能误删标题不同但碰巧同 ID 的视频'
+        type: boolean
+        default: false
+        required: false
+  watch:
+    types: started
+
+permissions:
+  contents: read
+jobs:
+  build:
+    # 安全守卫（2026-09-08）：公开仓库任何人 star 都会触发 watch 事件——仅放行仓库本人，
+    # schedule / workflow_dispatch 等其余触发方式不受影响
+    if: github.event_name != 'watch' || github.actor == 'jarvanh'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      # 统一收尾区（tg_add_footer）: 运行日志链接 + 已运行时长（所有通知 step 继承）
+      TG_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      # OneDrive 远程路径：rclone 配置中的远端 + 路径
+      SOURCE_REMOTE: "onedrive:0/j-1024j-视频-pornhub-favorites"
+      # SOURCE_REMOTE: "onedrive:3/1024j-视频-pornhub-channel"
+      # SOURCE_REMOTE: "onedrive:4/1024j-视频-pornhub-channel"
+      # SOURCE_REMOTE: "onedrive:5/1024j-视频-pornhub-channel"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # ============ 环境准备：rclone 安装与挂载 ============
+      - name: rclone-install
+        run: |
+          set -e
+          # 安装 rclone：GitHub Releases 直下 .deb，并用同 Release 的 SHA256SUMS 校验（取不到校验和即失败）
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" install
+      - name: rclone-config
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE }}
+        run: |
+          set -e
+          # 写配置 + 持久化：secret 起步 → 掩码 → Dropbox 恢复优先 → 有效性检查 → 同步回 Dropbox
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" config
+      - name: rclone-run
+        run: |
+          # 挂载 OneDrive 到本地目录（后台运行，vfs 全量缓存模式）
+          sudo apt-get update
+          sudo apt-get install -y fuse3
+          mkdir ~/onedrive
+          nohup rclone --vfs-cache-mode full mount onedrive: ~/onedrive &
+          echo "~/onedrive 文件列表"
+          cd ~/onedrive
+          ls
+
+      # ============ 步骤1：清理 yt-dlp 残留文件 ============
+      - name: cleanup yt-dlp residual files
+        # 清理是附加能力：失败不级联跳过后续；脚本内部「0 清理不发」自己判定
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          bash "${GITHUB_WORKSPACE}/.github/scripts/tg-channel/cleanup_ytdlp_residual.sh"
+
+      # ============ 步骤2：检测并去重重复视频 ============
+      - name: check duplicate videos by ID and dedupe by hash
+        # 去重是附加能力：失败不级联跳过上传，脚本内部按「发现重复组才发」处理
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # ⚠️ 删除失败需人工重试 → alert 档（规范 · 档位判定）
+          TELEGRAM_BOT_TOKEN_ALERT: ${{ secrets.TELEGRAM_BOT_TOKEN_ALERT }}
+          TELEGRAM_CHAT_ID_ALERT: ${{ secrets.TELEGRAM_CHAT_ID_ALERT }}
+          AUTO_DELETE: ${{ github.event.inputs.auto_delete_duplicates == 'true' }}
+          DEDUPE_BY_ID_ONLY: ${{ github.event.inputs.dedupe_by_id_only == 'true' }}
+        run: |
+          bash "${GITHUB_WORKSPACE}/.github/scripts/tg-channel/dedupe_ph_videos.sh"
+
+      # ============ 步骤3：清空 Telegram 频道并重置上传记录 ============
+      - name: clean telegram channel and reset upload archive
+        if: github.event.inputs.clean_tg_uploaded_videos == 'true'
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION_STRING: ${{ secrets.TG_SESSION }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID_PH }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # ❌ 清理失败走 alert 档（规范 · 档位判定）
+          TELEGRAM_BOT_TOKEN_ALERT: ${{ secrets.TELEGRAM_BOT_TOKEN_ALERT }}
+          TELEGRAM_CHAT_ID_ALERT: ${{ secrets.TELEGRAM_CHAT_ID_ALERT }}
+        run: |
+          bash "${GITHUB_WORKSPACE}/.github/scripts/tg-channel/reset_tg_channel.sh" \
+            "${TELEGRAM_CHANNEL_ID}" \
+            "ph-dl"
+
+      # ============ 步骤4：将 OneDrive 中尚未上传的视频补传到 Telegram 频道 ============
+      - name: transcode and send videos to telegram
+        # id 供兜底步读取 outcome：本步失败时步骤5 会被跳过，兜底若只看步骤5 就整轮静默
+        id: sync_send
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION_STRING: ${{ secrets.TG_SESSION }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID_PH }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # ⚠️（部分失败需人工重试）/ ❌（全部失败）→ alert；📺 成功走普通
+          TELEGRAM_BOT_TOKEN_ALERT: ${{ secrets.TELEGRAM_BOT_TOKEN_ALERT }}
+          TELEGRAM_CHAT_ID_ALERT: ${{ secrets.TELEGRAM_CHAT_ID_ALERT }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          # 缺 secret 早失败：只列名称、不打印值。
+          # 2026-11-22：迁移时漏配 TELEGRAM_CHANNEL_ID_PH，sync_to_tg.sh 只回一句
+          # "Usage: ... <SOURCE_REMOTE> <CHANNEL_ID>..."，完全看不出是配置缺失。
+          missing=""
+          [ -z "${TELEGRAM_CHANNEL_ID:-}" ] && missing="$missing TELEGRAM_CHANNEL_ID_PH"
+          [ -z "${TG_API_ID:-}" ] && missing="$missing TG_API_ID"
+          [ -z "${TG_API_HASH:-}" ] && missing="$missing TG_API_HASH"
+          [ -z "${TG_SESSION_STRING:-}" ] && missing="$missing TG_SESSION"
+          if [ -n "$missing" ]; then
+            echo "::error::ph-dl 缺少必需 secret：$missing（仅列名称，不打印值）"
+            exit 1
+          fi
+          sudo apt-get install -y ffmpeg
+          pip3 install telethon
+          bash "${GITHUB_WORKSPACE}/.github/scripts/tg-channel/sync_to_tg.sh" \
+            "$SOURCE_REMOTE" \
+            "${TELEGRAM_CHANNEL_ID}" \
+            "ph"
+
+      # ============ 步骤5：yt-dlp 下载新增收藏并处理上传 ============
+      - name: run ph-dl favorites
+        id: phdl_run
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID_PH }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # 本步通知当前走普通档（损坏清单 / 汇总），预置 alert 凭据：将来升档不必再改 env
+          TELEGRAM_BOT_TOKEN_ALERT: ${{ secrets.TELEGRAM_BOT_TOKEN_ALERT }}
+          TELEGRAM_CHAT_ID_ALERT: ${{ secrets.TELEGRAM_CHAT_ID_ALERT }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION_STRING: ${{ secrets.TG_SESSION }}
+          # 频道用户名同样走 env + 引号：直接展开进 URL 会让含 / ? & 等字符的值改变路径，
+          # 且原文会留在脚本正文/报错里（2026-11-26 审查修）。
+          PH_USERNAME: ${{ secrets.PORNHUBNAME }}
+        run: |
+          # 同上前置校验（本步也会用到 TG 凭据）
+          missing=""
+          [ -z "${TELEGRAM_CHANNEL_ID:-}" ] && missing="$missing TELEGRAM_CHANNEL_ID_PH"
+          [ -z "${TG_API_ID:-}" ] && missing="$missing TG_API_ID"
+          [ -z "${TG_API_HASH:-}" ] && missing="$missing TG_API_HASH"
+          [ -z "${TG_SESSION_STRING:-}" ] && missing="$missing TG_SESSION"
+          if [ -n "$missing" ]; then
+            echo "::error::ph-dl 缺少必需 secret：$missing（仅列名称，不打印值）"
+            exit 1
+          fi
+          sudo apt-get update
+          sudo apt-get install python3 -y
+          sudo apt-get install ffmpeg -y
+          pip3 install --upgrade yt-dlp telethon
+
+          # 同步远端最新的 uploaded_videos.json 到挂载目录（刷新 VFS 缓存）
+          # step4 通过 rclone copyto 直接写远端，挂载目录可能读到旧缓存；否则 process_ph_download.sh 可能在旧文件基础上 >> 追加导致丢项
+          TARGET_DIR="$HOME/onedrive/0/j-1024j-视频-pornhub-favorites"
+          mkdir -p "$TARGET_DIR"
+          if rclone cat "$SOURCE_REMOTE/uploaded_videos.json" > "$TARGET_DIR/uploaded_videos.json.remote" 2>/dev/null && [ -s "$TARGET_DIR/uploaded_videos.json.remote" ]; then
+            mv "$TARGET_DIR/uploaded_videos.json.remote" "$TARGET_DIR/uploaded_videos.json"
+            echo "已同步 uploaded_videos.json 从远端到挂载目录 (size: $(wc -c < "$TARGET_DIR/uploaded_videos.json"))"
+          else
+            rm -f "$TARGET_DIR/uploaded_videos.json.remote"
+            echo "uploaded_videos.json 在远端为空或不存在，跳过同步"
+          fi
+
+          # 同步远端最新的 failed_videos.json（损坏名单）到挂载目录
+          # 否则下面的库存统计拿不到损坏名单，会把已标记损坏的文件算进"待上传"
+          if rclone cat "$SOURCE_REMOTE/failed_videos.json" > "$TARGET_DIR/failed_videos.json.remote" 2>/dev/null && [ -s "$TARGET_DIR/failed_videos.json.remote" ]; then
+            mv "$TARGET_DIR/failed_videos.json.remote" "$TARGET_DIR/failed_videos.json"
+            echo "已同步 failed_videos.json 从远端到挂载目录 (size: $(wc -c < "$TARGET_DIR/failed_videos.json"))"
+          else
+            rm -f "$TARGET_DIR/failed_videos.json.remote"
+            # 远端没有损坏名单（如刚执行过频道重置）时，删掉挂载目录里的陈旧副本，避免统计读到过期数据
+            rm -f "$TARGET_DIR/failed_videos.json"
+            echo "failed_videos.json 在远端为空或不存在，跳过同步"
+          fi
+
+          cd ~/onedrive/0/j-1024j-视频-pornhub-favorites
+          echo "favorites 文件列表"
+          ls
+          echo "favorites 文件夹 下载前大小"
+          # 版式助手 + 发送层 + format_bytes 的真源（本 step 后面发通知也用它，
+          # 这里提前 source 是为了算大小时就能拿到 format_bytes）
+          source "${GITHUB_WORKSPACE}/.github/scripts/telegram/tg_notify.sh"
+          BEFORE_SIZE=$(du -s --block-size=1 . 2>/dev/null | cut -f1)
+          BEFORE_SIZE_H=$(format_bytes "${BEFORE_SIZE:-0}")
+          echo "$BEFORE_SIZE_H"
+
+          # 下载到临时目录，验证完整性后再上传到 OneDrive
+          DOWNLOAD_TMP="/tmp/ph-dl-downloads"
+          mkdir -p "$DOWNLOAD_TMP"
+
+          # 阶段标记：本步若中途失败，兜底通知据此说明卡在哪一步（见下一步）
+          printf '%s\n' "拉取收藏夹列表" > /tmp/ph-dl-stage
+          BEFORE_COUNT=$(wc -l < archive.txt 2>/dev/null || echo 0)
+
+          # 收藏夹总条数（远端 favorites 列表的实际长度，与本地库存是两回事）：
+          # --flat-playlist 只列条目不下载；取不到就留空，通知里降级为「未知」
+          PH_FAV_TOTAL=$(yt-dlp --flat-playlist --simulate -i \
+            "https://www.pornhub.com/users/${PH_USERNAME}/videos/favorites" \
+            --print id 2>/dev/null | grep -c . || true)
+          echo "收藏夹总条数: ${PH_FAV_TOTAL:-未知}"
+
+          # 迁移 archive.txt 到新格式（id|filename|url），兼容旧格式（Pornhub id）
+          if [ -f archive.txt ]; then
+            awk -F'|' '{
+              if (NF >= 2) { print }                              # 新格式: id|filename|url
+              else if ($1 ~ /^[Pp]ornhub[[:space:]].+/) {         # 旧格式: Pornhub ph5fdf9f06b965d
+                id=$1; sub(/^[Pp]ornhub[[:space:]]+/, "", id); print id "||"
+              } else if ($1 != "") { print $1 "||" }              # 仅 ID
+            }' archive.txt > archive.txt.migrated
+            mv archive.txt.migrated archive.txt
+          fi
+          # 生成 yt-dlp 用的临时 archive（格式: Pornhub id），process_ph_download.sh 写入真正的 archive.txt
+          YT_DLP_ARCHIVE="/tmp/yt-dlp-archive.txt"
+          grep -v '^$' archive.txt 2>/dev/null | while IFS='|' read -r id _ _; do
+            [ -n "$id" ] && echo "Pornhub $id"
+          done > "$YT_DLP_ARCHIVE"
+
+          # 优先选择 H.264+AAC 流并合并为 MP4。仅 remux（不重编码），避免 ffmpeg 转码被中断导致 moov atom 缺失。
+          # 下载到临时目录，process_ph_download.sh 验证完整性后写入 archive.txt（id|filename|url）并上传到 OneDrive。
+          printf '%s\n' "下载并处理新增收藏" > /tmp/ph-dl-stage
+          # 下载失败标志：yt-dlp 失败时收尾标题必须降级，不能继续报「✅ 同步完成」
+          # （0 个新增既可能是「本来就没有」也可能是「下载失败」，两者对读者含义相反）
+          DOWNLOAD_FAILED=0
+          yt-dlp -f "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[ext=mp4]/best" \
+            --merge-output-format mp4 --remux-video mp4 --force-overwrites \
+            --download-archive "$YT_DLP_ARCHIVE" --playlist-end 50 \
+            -o "$DOWNLOAD_TMP/%(title)s-%(id)s.%(ext)s" \
+            --exec "bash ${GITHUB_WORKSPACE}/.github/scripts/tg-channel/process_ph_download.sh {} %(webpage_url)q" \
+            -i "https://www.pornhub.com/users/${PH_USERNAME}/videos/favorites" \
+            || { DOWNLOAD_FAILED=1; echo "url不存在"; }
+          rm -f "$YT_DLP_ARCHIVE"
+
+          # 损坏文件通知（process_ph_download.sh 验证失败并丢弃的文件；统一 HTML 版式）
+          # NEW_CORRUPT = 本轮新增的损坏数（收尾标题恒 ✅，不再参与降级判定）；
+          # 与库存里的累计损坏数（CORRUPT_VIDEOS）是两回事，别混用
+          NEW_CORRUPT=0
+          # 目录可能因前面步骤失败而不存在：按「本轮没下载」处理，不因判空丢通知
+          DOWNLOAD_TMP="${DOWNLOAD_TMP:-/tmp/ph-dl-downloads}"
+          if [ -f "$DOWNLOAD_TMP/corrupted.txt" ]; then
+            # grep -c . 而非 wc -l：文件末行无换行符时 wc -l 会少计 1
+            CORRUPTED_COUNT=$(grep -c . "$DOWNLOAD_TMP/corrupted.txt" || true)
+            CORRUPTED_LIST=$(cat "$DOWNLOAD_TMP/corrupted.txt")
+          fi
+          if [ "${CORRUPTED_COUNT:-0}" -gt 0 ]; then
+            msg=""
+            # 损坏是「只能接受」的终态而非事故（2026-09-28 语义修正）：数量下沉到分节计数，
+            # 处置写进 kv——文件已删除并重置下载记录（archive 移除 ID），下轮自动
+            # 重下；源端文件本身损坏则每轮重复，无法修复
+            # （标题不再带计数：紧跟的分节已有 ` · N`，同一数字写两遍只会让人以为是两回事）
+            tg_add_title msg "🗑️ ph-dl 新增损坏视频"
+            tg_add_kv msg "处置" "已删除并重置下载记录，下轮自动重下；源端持续损坏则每轮重复，无法修复"
+            tg_add_section msg "📋 文件列表 · ${CORRUPTED_COUNT}"
+            # tree_code_fold: 逐行转义 + 超 8 条折叠（裸文件名未转义会触发 400 整条退化）
+            tg_add_block msg "$(tree_code_fold "$CORRUPTED_LIST")"
+            tg_add_footer msg
+            send_tg_chunked "$msg"
+            NEW_CORRUPT=$CORRUPTED_COUNT
+          fi
+          rm -rf "$DOWNLOAD_TMP"
+
+          AFTER_COUNT=$(wc -l < archive.txt 2>/dev/null || echo 0)
+          DOWNLOAD_COUNT=$((AFTER_COUNT - BEFORE_COUNT))
+          if [ "$DOWNLOAD_COUNT" -lt 0 ]; then
+            DOWNLOAD_COUNT=0
+          fi
+          echo "本次新增下载数量: ${DOWNLOAD_COUNT}"
+          echo "favorites 文件夹 下载后大小"
+          AFTER_SIZE=$(du -s --block-size=1 . 2>/dev/null | cut -f1)
+          AFTER_SIZE_H=$(format_bytes "${AFTER_SIZE:-0}")
+          echo "$AFTER_SIZE_H"
+
+          # 计算视频文件统计（总数 / 已上传 / 待上传 / 损坏已跳过；
+          # 脚本第 4 字段 failed 恒为 0，仅作格式占位，此处不展示）
+          # 使用外部 Python 脚本避免内联 heredoc 与 YAML 的歧义
+          TARGET_DIR="$HOME/onedrive/0/j-1024j-视频-pornhub-favorites"
+          VIDEO_STATS=$(python3 "${GITHUB_WORKSPACE}/.github/scripts/tg-channel/compute_video_stats.py" "$TARGET_DIR" || echo "0|0|0|0|0")
+          TOTAL_VIDEOS=$(echo "$VIDEO_STATS" | cut -d'|' -f1)
+          UPLOADED_VIDEOS=$(echo "$VIDEO_STATS" | cut -d'|' -f2)
+          PENDING_VIDEOS=$(echo "$VIDEO_STATS" | cut -d'|' -f3)
+          CORRUPT_VIDEOS=$(echo "$VIDEO_STATS" | cut -d'|' -f5)
+          VIDEO_SUMMARY="视频文件 ${TOTAL_VIDEOS} 条，已上传 ${UPLOADED_VIDEOS} 条，待上传 ${PENDING_VIDEOS} 条，损坏已跳过 ${CORRUPT_VIDEOS} 条"
+          echo "$VIDEO_SUMMARY"
+
+          # 强制将挂载目录中 appended 的 uploaded_videos.json 写回远端（VFS full 模式写回是后台异步，避免 VM 销毁前丢数据）
+          TARGET_DIR="$HOME/onedrive/0/j-1024j-视频-pornhub-favorites"
+          if [ -f "$TARGET_DIR/uploaded_videos.json" ] && [ -s "$TARGET_DIR/uploaded_videos.json" ]; then
+            cp "$TARGET_DIR/uploaded_videos.json" /tmp/uploaded_videos.final.txt
+            if rclone copyto /tmp/uploaded_videos.final.txt "$SOURCE_REMOTE/uploaded_videos.json" 2>/dev/null; then
+              echo "uploaded_videos.json 已同步回远端 (size: $(wc -c < /tmp/uploaded_videos.final.txt))"
+            else
+              echo "WARN: uploaded_videos.json 回写远端失败，下次运行时可能重复上传部分视频"
+            fi
+            rm -f /tmp/uploaded_videos.final.txt
+          fi
+
+          # 逐条构造成员条目（文件名 · 大小 · URL），交给 tree_fold 统一截断；
+          # 不再把整行塞进 <code>（规范 · 条目与树形）。
+          # URL 是读者点得开的外部链接 → <a>（规范 · 机器值）；tg_entry 会对元数据整体
+          # 转义（标签被吃掉），故只让它处理文件名/大小，链接段手工拼 <a>。
+          FILE_LIST=""
+          if [ -f new_downloads_list.txt ]; then
+            while IFS=$'\t' read -r _n _s _u || [ -n "${_n:-}" ]; do
+              [ -z "$_n" ] && continue
+              _u="${_u%$'\r'}"
+              _line=$(tg_entry "$_n" "$_s")
+              [ -n "$_u" ] && _line+=" · <a href=\"$(escape_html "$_u")\">打开</a>"
+              FILE_LIST+="${_line}"$'\n'
+            done < new_downloads_list.txt
+          fi
+
+          printf '%s\n' "汇总统计并发送通知" > /tmp/ph-dl-stage
+          # 统一 HTML 版式 + 统一收尾区（散装消息合并为一条，明细树形列出）
+          msg=""
+          # 标题随本轮实际情况降级（规范 · 状态图标）：下载失败 → ⚠️，不能恒 ✅。
+          # 损坏丢弃是「只能接受」的终态（明细已有 🗑️ 单独通知 + 下方 kv），不参与降级；
+          # 库存累计损坏数仍只作 kv。
+          # 标题写「同步」而不是「下载」：本 workflow 是「拉收藏夹增量 → 去重 →
+          # 转码上传频道」，写「下载」会让人以为只下不传，也解释不了下面那几行
+          # 库存/已上传统计
+          if [ "${DOWNLOAD_FAILED:-0}" -eq 1 ]; then
+            # ⚠️ 走普通侧：yt-dlp 失败=本轮自动降级未取全，服务/链路可用、下轮自动重试，无需动手（规范 · 档位判定）
+            tg_add_title msg "⚠️ ph 收藏夹同步未完成"
+            tg_add_kv msg "下载结果" "yt-dlp 失败，本轮未取到新视频（详见运行日志）"
+          else
+            tg_add_title msg "✅ ph 收藏夹同步完成"
+          fi
+          tg_add_kv msg "收藏夹" "${PH_FAV_TOTAL:-未知} 个视频"
+          tg_add_kv msg "视频文件" "${TOTAL_VIDEOS} 条"
+          tg_add_kv msg "库存状态" "已上传 ${UPLOADED_VIDEOS} · 待上传 ${PENDING_VIDEOS}"
+          if [ "${CORRUPT_VIDEOS:-0}" -gt 0 ]; then
+            tg_add_kv msg "损坏已跳过" "${CORRUPT_VIDEOS} 条（累计）"
+          fi
+          if [ "${NEW_CORRUPT:-0}" -gt 0 ]; then
+            tg_add_kv msg "本次损坏丢弃" "${NEW_CORRUPT} 个（已单独通知）"
+          fi
+          tg_add_kv msg "本次下载" "${DOWNLOAD_COUNT} 个视频"
+          # du 输出属机器返回值 → 等宽（规范 · 取值行口径）
+          tg_add_path msg "磁盘占用" "${BEFORE_SIZE_H} → ${AFTER_SIZE_H}"
+          if [ -n "$FILE_LIST" ]; then
+            _file_n=$(printf '%s\n' "$FILE_LIST" | { grep -c . || true; })
+            tg_add_section msg "📋 本次新增 · ${_file_n}"
+            tg_add_block msg "$(tree_fold "${FILE_LIST%$'\n'}")"
+          fi
+          tg_add_footer msg
+          send_tg_chunked "$msg"
+          # 汇总已发出：下一步的 always() 兜底据此避免重复推送
+          touch /tmp/ph-dl-summary-sent
+
+      # ============ 步骤6：汇总未发出时的兜底（失败/取消才发） ============
+      - name: "Notify: ph-dl 未完成兜底"
+        # 下载/上传步中途失败时，汇总通知（步骤5 末尾）根本走不到——独立成步 + always()
+        # 才能保证「这一轮出事」有人知道（规范 · 接线）。已发过汇总则跳过，不复读。
+        if: ${{ always() }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # 崩溃兜底走 alert 档（重要通知）：整轮没跑完属于「需人看一眼」的事件
+          TELEGRAM_BOT_TOKEN_ALERT: ${{ secrets.TELEGRAM_BOT_TOKEN_ALERT }}
+          TELEGRAM_CHAT_ID_ALERT: ${{ secrets.TELEGRAM_CHAT_ID_ALERT }}
+          # 两个业务步都要看：步骤4（补传频道）失败时步骤5 会被跳过，
+          # 只看 steps.phdl_run.outcome 会让整轮静默（规范 · 接线）
+          PH_SYNC_OUTCOME: ${{ steps.sync_send.outcome }}
+          PH_RUN_OUTCOME: ${{ steps.phdl_run.outcome }}
+        run: |
+          set -uo pipefail
+          if [ -f /tmp/ph-dl-summary-sent ]; then
+            echo "本轮汇总已发出，兜底跳过"
+            exit 0
+          fi
+          # 步骤4 若已发出自己的频道同步汇总，不再补发（避免同一故障两条通知）
+          if [ -f "${RUNNER_TEMP:-/tmp}/tg-channel-summary-sent" ]; then
+            echo "步骤4 已发出频道同步汇总，兜底跳过"
+            exit 0
+          fi
+          # 先恢复环境再发（规范 · 失败与异常）：失败可能停在挂载/网络，这里只发文本
+          # 真源只在 step 顶层 source 一次（规范 · 通知函数的正确接法）
+          source "${GITHUB_WORKSPACE}/.github/scripts/telegram/tg_notify.sh"
+          # 取消单独成一档（规范 · 状态图标：⛔ 中断 ≠ ❌ 失败）
+          if [ "${PH_SYNC_OUTCOME:-}" = "cancelled" ] || [ "${PH_RUN_OUTCOME:-}" = "cancelled" ]; then
+            _stage=$(cat /tmp/ph-dl-stage 2>/dev/null || echo "任务启动")
+            msg=""
+            tg_add_title msg "⛔ ph 收藏夹同步已中断"
+            tg_add_kv msg "阶段" "$_stage"
+            tg_add_kv msg "结果" "run 被取消，本轮未产出汇总；已下载的文件与频道内容不受影响"
+            tg_add_note msg "如需继续请重新运行本 workflow（增量，不会重下已完成）"
+            tg_add_footer msg
+            send_tg_chunked "$msg" alert \
+              || echo "::warning::ph-dl 兜底通知发送失败（不影响任务结论）"
+            exit 0
+          fi
+          case "${PH_SYNC_OUTCOME:-}:${PH_RUN_OUTCOME:-}" in
+            *failure*) ;;
+            *) echo "本轮未失败（sync=${PH_SYNC_OUTCOME:-unknown} run=${PH_RUN_OUTCOME:-unknown}），兜底跳过"; exit 0 ;;
+          esac
+          STAGE=$(cat /tmp/ph-dl-stage 2>/dev/null || echo "任务启动")
+          msg=""
+          tg_add_title msg "❌ ph 收藏夹同步异常退出"
+          tg_add_kv msg "阶段" "$STAGE"
+          tg_add_kv msg "影响" "本轮未产出汇总；已下载的文件与频道内容不受影响"
+          tg_add_note msg "看收尾区运行日志定位；修好后直接重跑本 workflow（增量，不会重下已完成）"
+          tg_add_footer msg
+          send_tg_chunked "$msg" alert \
+            || echo "::warning::ph-dl 兜底通知发送失败（不影响任务结论）"

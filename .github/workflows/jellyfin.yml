@@ -1,0 +1,275 @@
+name: jellyfin
+
+# 自续触发（收尾用 gh workflow run 起下一轮）需要 actions:write，其余只读
+permissions:
+  contents: read
+  actions: write
+
+on:
+  schedule:
+    # - cron: "0 2,8,14,20 * * *"
+    # 兜底触发（自续触发是主接力机制，见收尾「自续触发（下轮接力）」步骤）。
+    # 频率取 1h 而非 */5：高频 cron 会被 GitHub 限流（实测 */5 曾 4.5h 零触发），
+    # 且每 5 分钟造一个被单例挡掉的排队运行、把 run 列表塞满；交接本身由"队列里
+    # pending 运行在上一轮结束瞬间接管"完成——零空档不靠频率。
+    - cron: "0 * * * *"
+  workflow_dispatch:
+    inputs:
+      self_retrigger:
+        description: "收尾是否自动起下一轮（关掉则本轮结束后静止）"
+        type: boolean
+        default: true
+  watch:
+    # types: started
+
+jobs:
+  build:
+    # 安全守卫（2026-09-08）：公开仓库任何人 star 都会触发 watch 事件——仅放行仓库本人，
+    # schedule / workflow_dispatch 等其余触发方式不受影响
+    if: github.event_name != 'watch' || github.actor == 'jarvanh'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    concurrency: jellyfin-singleton
+    steps:
+      - name: Check Workflow Status
+        run: |
+          set -euo pipefail
+          # -f：API 报错/限流必须 fail-closed；否则 jq 空输入会落到「无运行中」分支
+          workflow_runs=$(curl -fsS -X GET \
+            -H "Accept: application/vnd.github.v3+json" \
+            -H "Authorization: Bearer ${{ secrets.PAT }}" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/runs")
+          
+          isRunning=$(echo "$workflow_runs" | jq --arg run_id "${{ github.run_id }}" '.workflow_runs[] | select(.name == "jellyfin" and .status == "in_progress" and (.id|tostring) != $run_id)')
+          
+          if [[ -n $isRunning ]]; then
+            echo "Another workflow is already running. Aborting current workflow."
+            exit 31
+          else
+            echo "No running workflows found. Continuing with the workflow execution."
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: rclone-install
+        run: |
+          set -e
+          # 安装 rclone：GitHub Releases 直下 .deb，并用同 Release 的 SHA256SUMS 校验（取不到校验和即失败）
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" install
+      - name: rclone-config
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE }}
+        run: |
+          set -e
+          # 写配置 + 持久化：secret 起步 → 掩码 → Dropbox 恢复优先 → 有效性检查 → 同步回 Dropbox
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" config
+      - name: rclone-run
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fuse3
+          sudo mkdir -p /content/drive/MyDrive/my /content/drive/MyDrive/1024 \
+            /content/drive/MyDrive/my/i /content/drive/MyDrive/my/j /content/drive/MyDrive/my/k \
+            /content/drive/MyDrive/my/av1 /content/drive/MyDrive/my/av2 /content/drive/MyDrive/my/dropbox
+          # 挂载改用 runner 用户（与 emby.yml 一致）：root 身份挂载时 rclone 刷新 token 会把
+          # rclone.conf 回写成 root:600，之后非 root 的 rclone（含下面的 lsf）读取即 EACCES
+          grep -q '^user_allow_other' /etc/fuse.conf 2>/dev/null || echo user_allow_other | sudo tee -a /etc/fuse.conf >/dev/null
+          sudo chown -R runner:runner /content
+          sudo mkdir -p /mnt/vfs /opt/logs
+          sudo chown runner:runner /mnt/vfs /opt/logs
+          # Ubuntu 26.04 的 fusermount3 AppArmor 白名单不含 /content/…（否则 mount 秒退 1）；
+          # fuse_apparmor.sh 统一补 user_allow_other / AppArmor / 未挂载残留。
+          source "$GITHUB_WORKSPACE/.github/scripts/lib/fuse_apparmor.sh"
+          ensure_fuse_mountpoint \
+            /content/drive/MyDrive/1024 \
+            /content/drive/MyDrive/my/i \
+            /content/drive/MyDrive/my/j \
+            /content/drive/MyDrive/my/k \
+            /content/drive/MyDrive/my/av1 \
+            /content/drive/MyDrive/my/av2 \
+            /content/drive/MyDrive/my/dropbox
+
+          # 七个远程逐个挂载。参数按"媒体播放"画像：大文件顺序读 + 拖进度（随机 seek）
+          #   --cache-dir         每个远程独立子目录（官方明确：同一缓存目录不要给重叠远程共用）
+          #   --vfs-cache-max-size 4G × 7 = 28G，/mnt（≈65GB）吃得下；原来写 50G 且落在根分区（≈14GB）
+          #   chunk 32M × 4 并发  seek 后能快速起新 chunk，不必等一个大块下载完
+          #   --vfs-handle-caching 5m  拖进度会反复开关同一文件，句柄多留一会儿
+          #   删除 --vfs-read-chunk-size-limit 10G：会让单个 Range 请求一路翻倍到 10GB
+          #   删除 --allow-non-empty：挂载点都是刚建的空目录，留着只会掩盖"挂载点非空"
+          mount_one() {   # $1=远程 $2=挂载点 $3=缓存/日志用的名字
+            mkdir -p "/mnt/vfs/$3"
+            nohup rclone mount "$1" "$2" \
+              --config /home/runner/.config/rclone/rclone.conf \
+              --cache-dir "/mnt/vfs/$3" \
+              --allow-other --umask 000 --no-gzip-encoding \
+              --attr-timeout 10m \
+              --dir-cache-time 72h --poll-interval 0 \
+              --vfs-cache-mode full \
+              --vfs-cache-max-size 4G --vfs-cache-max-age 24h \
+              --vfs-cache-min-free-space 2G \
+              --vfs-cache-poll-interval 30s \
+              --buffer-size 16M \
+              --vfs-read-chunk-size 32M --vfs-read-chunk-streams 4 \
+              --vfs-read-ahead 64M --max-read-ahead 64M \
+              --vfs-handle-caching 5m \
+              --log-file "/opt/logs/rclone-$3.log" --log-level INFO &
+          }
+          mount_one 1024:    /content/drive/MyDrive/1024        1024
+          mount_one i:       /content/drive/MyDrive/my/i        i
+          mount_one j:       /content/drive/MyDrive/my/j        j
+          mount_one k:       /content/drive/MyDrive/my/k        k
+          mount_one av1:     /content/drive/MyDrive/my/av1      av1
+          mount_one av2:     /content/drive/MyDrive/my/av2      av2
+          mount_one dropbox: /content/drive/MyDrive/my/dropbox  dropbox
+
+          # 等 7 个挂载都就绪（后台 rclone 不会自己退出，这里不能用 wait）
+          MOUNTED=0
+          for _ in $(seq 1 30); do
+            MOUNTED=$(mount | grep -c " on /content/drive/MyDrive/" || true)
+            [ "${MOUNTED:-0}" -ge 7 ] && break
+            sleep 2
+          done
+          echo "挂载就绪: ${MOUNTED}/7"
+          echo "==========i==========="
+          rclone lsf i:
+          echo "==========j==========="
+          rclone lsf j:
+          echo "==========k==========="
+          rclone lsf k:
+          echo "==========o==========="
+          rclone lsf o:
+          echo "==========1024==========="
+          rclone lsf 1024:
+          echo "==========av1==========="
+          rclone lsf av1:
+          echo "==========av2==========="
+          rclone lsf av2:
+          echo "==========dropbox==========="
+          rclone lsf dropbox:
+      # Jellyfin 的 datadir 里有 jellyfin.db（SQLite），而 SQLite 不能直接跑在 rclone FUSE 上
+      # （撕裂快照、锁语义都不可靠）。沿用 openlist 工作流的本地化模式，但做一处调整：
+      # metadata / cache / subtitles 这些目录可能几十 GB、全量拉取不现实，而它们并不含 SQLite，
+      # 所以仍留在挂载上，只用软链接回 datadir——即"只把含 SQLite 的部分搬到本地"。
+      - name: 拉取 Jellyfin 数据到本地
+        run: |
+          set -e
+          # 挂载点 /content/drive/MyDrive/my/j 即 j:，故 datadir 在远端是 j:jellyfin
+          sudo mkdir -p /opt/jellyfin
+          sudo chmod 0777 /opt/jellyfin
+          rclone copy "j:jellyfin" /opt/jellyfin \
+            --exclude "data/jellyfin.db-wal" \
+            --exclude "data/jellyfin.db-shm" \
+            --exclude "data/jellyfin.db-journal" \
+            --exclude "data/metadata/**" \
+            --exclude "data/subtitles/**" \
+            --exclude "data/keyframes/**" \
+            --exclude "cache/**" \
+            --exclude "log/**" \
+            --exclude "transcodes/**"
+          echo "拉取完成: $(find /opt/jellyfin -type f 2>/dev/null | wc -l) 个文件 / $(sudo du -sh /opt/jellyfin 2>/dev/null | cut -f1)"
+
+          # 大体积但不含 SQLite 的目录留在挂载上，软链接回 datadir
+          for d in data/metadata data/subtitles data/keyframes cache log transcodes; do
+            sudo mkdir -p "/content/drive/MyDrive/my/j/jellyfin/$d"
+            sudo mkdir -p "/opt/jellyfin/$(dirname "$d")"
+            sudo ln -sfn "/content/drive/MyDrive/my/j/jellyfin/$d" "/opt/jellyfin/$d"
+          done
+
+          # 指纹供收尾回传比对；回传闸防止"拉取失败却回传"毁掉远端
+          JELLYFIN_DB_MD5_PULL=$(sudo md5sum /opt/jellyfin/data/jellyfin.db 2>/dev/null | awk '{print $1}')
+          JELLYFIN_DB_MD5_PULL="${JELLYFIN_DB_MD5_PULL:-none}"
+          echo "JELLYFIN_DB_MD5_PULL=$JELLYFIN_DB_MD5_PULL" >> "$GITHUB_ENV"
+          echo "db 拉取指纹: $JELLYFIN_DB_MD5_PULL"
+          sudo touch /tmp/JELLYFIN_DATA_PULLED
+
+      - name: install jellyfin
+        run: |
+          # 先下载官方安装脚本到临时文件并校验 SHA256，再执行（原 curl | sudo bash
+          # 为未校验远端脚本直接以 root 运行）。上游脚本更新会使校验失败，
+          # 审阅后更新 .github/scripts/checksums/jellyfin-install-debuntu.sh.sha256。
+          bash "$GITHUB_WORKSPACE/.github/scripts/lib/fetch_verify.sh" \
+            https://repo.jellyfin.org/install-debuntu.sh \
+            "$GITHUB_WORKSPACE/.github/scripts/checksums/jellyfin-install-debuntu.sh.sha256" \
+            jellyfin-install-debuntu.sh /tmp/jellyfin-install-debuntu.sh
+          sudo bash /tmp/jellyfin-install-debuntu.sh
+          rm -f /tmp/jellyfin-install-debuntu.sh
+      - name: run jellyfin
+        run: |
+          sudo nohup /usr/bin/jellyfin -w /usr/share/jellyfin/web --datadir /opt/jellyfin &
+      - name: run cloudflared
+        env:
+          VD: ${{ secrets.VD }}
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/cloudflared/install_cloudflared.sh"
+          sudo mkdir -p ~/.cloudflared/
+          sudo chown -R runner:runner ~/.cloudflared
+          # rclone 以 runner 身份运行（与挂载步骤同）：root 运行会在 token 刷新时回写 rclone.conf 属主
+          source "$GITHUB_WORKSPACE/.github/scripts/lib/require_vd.sh"
+          require_vd jellyfin
+          rclone copy i:SyncBack/${VD}/.cloudflared ~/.cloudflared -vv
+          cloudflared tunnel route dns j j.${VD}.eu.org
+          if [ -f "$GITHUB_WORKSPACE/.github/scripts/tunnels/tunnels.sh" ]; then
+            bash "$GITHUB_WORKSPACE/.github/scripts/tunnels/tunnels.sh" ensure j || true
+          else
+            nohup cloudflared tunnel run --url http://127.0.0.1:8096 j &
+          fi
+      - name: sleep
+        env:
+          JELLYFIN_API_TOKEN: ${{ secrets.JELLYFIN_API_TOKEN }}
+        run: |
+          sleep 340m
+          # 优雅停机；token 失效时退回 pkill，避免把轮换状态绑死在停机步骤上
+          curl -fsS -X POST -H "X-Emby-Token: ${JELLYFIN_API_TOKEN}" http://127.0.0.1:8096/System/Shutdown \
+            || sudo pkill -f /usr/bin/jellyfin || true
+          sleep 10m
+
+      # ===== 数据回传（失败/取消也执行）=====
+      # 停服务（幂等）→ SQLite 干净关闭、-wal/-shm 由 SQLite 自行合并 → sync 回传。
+      # metadata / cache / subtitles 等是挂载上的软链接，本来就在远端，不参与回传。
+      - name: "Persist: Jellyfin 数据回传"
+        if: ${{ always() }}
+        run: |
+          # SIGTERM 让 Jellyfin 优雅停机（幂等；上一步已停过也无害）。
+          # 这里不走 HTTP Shutdown，改用 pkill；避免依赖 API Token。
+          sudo pkill -f /usr/bin/jellyfin 2>/dev/null || true
+          sleep 30
+          if [ ! -f /tmp/JELLYFIN_DATA_PULLED ]; then
+            echo "::error::数据拉取未完成，拒绝回传以保全远端"
+            exit 0
+          fi
+          # jellyfin 以 root 运行，本地副本属 root；回传前放开读权限给 runner 身份的 rclone
+          sudo chmod -R a+rX /opt/jellyfin 2>/dev/null || true
+          echo "回传前 db 指纹: $(sudo md5sum /opt/jellyfin/data/jellyfin.db 2>/dev/null | awk '{print $1}' || echo none)（拉取时 ${JELLYFIN_DB_MD5_PULL:-none}）"
+          rclone sync /opt/jellyfin "j:jellyfin" \
+            --exclude "data/jellyfin.db-wal" \
+            --exclude "data/jellyfin.db-shm" \
+            --exclude "data/jellyfin.db-journal" \
+            --exclude "data/metadata/**" \
+            --exclude "data/subtitles/**" \
+            --exclude "data/keyframes/**" \
+            --exclude "cache/**" \
+            --exclude "log/**" \
+            --exclude "transcodes/**"
+          # sync 的 exclude 不会删远端对应文件，显式清理可能残留的撕裂源
+          rclone delete "j:jellyfin" \
+            --include "data/jellyfin.db-wal" --include "data/jellyfin.db-shm" \
+            --include "data/jellyfin.db-journal" 2>/dev/null || true
+          echo "回传完成"
+
+      # ===== 自续触发（下轮接力）=====
+      # 放在最后一步：数据已回传完才派下一轮，避免下一轮开机时读到半份数据。
+      # 五条判据（开关关闭 / 人工取消 / 失败轮是否接力 / 已有排队 / 连续失败熔断）
+      # 与统一日志都在 .github/scripts/lib/self_retrigger.sh 里，与 emby 同源。
+      - name: 自续触发（下轮接力）
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SR_STATUS: ${{ job.status }}
+          SR_ENABLED: ${{ github.event.inputs.self_retrigger || 'true' }}
+          # 熔断告警接线（self_retrigger_breaker_alert，tier=alert）；凭据缺失时
+          # 发送层留痕跳过，不影响接力判定
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_BOT_TOKEN_ALERT: ${{ secrets.TELEGRAM_BOT_TOKEN_ALERT }}
+          TELEGRAM_CHAT_ID_ALERT: ${{ secrets.TELEGRAM_CHAT_ID_ALERT }}
+          TG_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          source "$GITHUB_WORKSPACE/.github/scripts/lib/self_retrigger.sh"
+          self_retrigger jellyfin.yml || true

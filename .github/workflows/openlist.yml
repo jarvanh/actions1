@@ -1,0 +1,1383 @@
+# 备份文件到 openlist 中的网盘
+# 脚本架构、模块划分、环境变量与命名约定见仓库根 README.md 的「OpenList 同步子系统」
+name: openlist
+
+on:
+  workflow_dispatch:
+    inputs:
+      # ===== 运行模式（单选下拉，互斥）=====
+      # 取代旧的 3 个 boolean（fix_test_mode / restore_fixed / restore_to_source），
+      # 从 UI 上杜绝多开关误组合; 带 ⚠️ 前缀的三项为还原类危险操作，排在选项末尾
+      run_mode:
+        description: "▶️ 运行模式（单选互斥）。⚠️ 标记的三项为危险操作: 会改写目标端或回传/删改源端，运行前请先跑 openlist-restore-tryrun 预演、核对下方 restore_task 任务名，并把预演 run id 填入 verify_run_id（三种还原/恢复模式均强制门禁）"
+        required: true
+        type: choice
+        default: "同步"
+        options:
+          - "同步"
+          - "调试 · 修复管线测试"
+          - "🔧 修复优先 · 全量积压清理（跳过传输）"
+          - "⚠️ 还原 · 修复文件还原为原路径"
+          - "⚠️ 灾难恢复 · 目标端→源端"
+          - "⚠️ 灾难恢复 · 目标端→源端（删除源端多余文件）"
+      # ===== 同步模式选项（force_sync 同时作用于调试·修复管线测试）=====
+      force_sync:
+        description: "同步/调试模式: 强制同步（忽略跳过天数与源端缩小警告，始终执行）"
+        required: false
+        type: boolean
+        default: false
+      force_sync_task:
+        # 单任务粒度强制同步（2026-10-07 加）。force_sync=true 是**全量**开关，
+        # 会放行本轮全部同步对；源端缩小告警往往只涉及其中一个对，为它放行
+        # 全部会白跑其余十几对（每对都要走 marker 检查 + rclone size 列举）。
+        # 这里填告警消息里的「任务键」，格式 <task_name>_<目标端首段>，例:
+        #   task0_wopan176Crypt / backup_aliyundriveCrypt / task5_wopan175
+        # 可逗号分隔填多个。留空 = 不按任务强制（等同于不开启）。
+        # 与 force_sync=true 同时给时以 force_sync=true（全量）为准。
+        description: "同步/调试模式: 单任务强制同步（填任务键，如 task0_wopan176Crypt；逗号分隔可多个。仅放行点名的同步对，粒度细于 force_sync 全量）"
+        required: false
+        type: string
+        default: ""
+      split_on_sync_failure:
+        description: "同步模式: 失败后切割超阈值大文件（默认关闭; 关闭时日志的『跳过切割』提示仅为开关状态通知，不代表同步失败）"
+        required: false
+        type: boolean
+        default: false
+      skip_preview:
+        # 默认 true（2026-12-09 定稿）: 预览是**串行**跑在本 step 里的
+        # （TASK_PREVIEW_ONLY=1 run_all_tasks 在 run_all_tasks 之前），16 对实测
+        # ~36min/轮 ≈ 6h 预算的 11% —— 它确实阻塞同步。
+        # 但这不代表要放弃主指标: 预览已由**独立 workflow** `openlist-preview.yml`
+        # 承担（独立 concurrency 组、只读列举、checkers=2，不与主轮抢带宽），
+        # 结果落 dropbox 的 preview_remaining.json，本 workflow 的
+        # trend_capture_remaining 在无本地预览数据时回退读它。
+        # 所以: 主同步不花一分钱预算，主指标照样有数。
+        # 需要当场看逐对明细时才手动传 skip_preview=false。
+        description: "同步模式: 跳过任务预览（默认 true —— 预览 ~36min/轮会阻塞同步；主指标改由独立 openlist-preview 定期产出）"
+        required: false
+        type: boolean
+        default: true
+        # 默认 6 → **2**、subdir 2 → **1**、pair 2 → **4**（2026-12-05，证据驱动）:
+        #   · 探针 run 47370867811: 同一 3 GiB 文件走 WebDAV 整包 PUT **成功**
+        #     （742s / 826s，后端落盘字节 3221225472 精确一致）⇒ 单文件大小不是墙。
+        #   · 生产 6×2=12 流时 run 47250795798 出现 1415 行 / 606 个文件的
+        #     `unchunked simple update failed: 500`；降到 2×1 的 run 47446647986
+        #     前 2h20m 写入 24 个 marker（21 个 last_success，仅 1 个拒写）。
+        #   ⇒ 500 由并发压力触发。默认降到单后端 2 流；pair 提到 4 是为了
+        #     同时覆盖 4 个后端（同后端仍串行，单后端并发不变），避免某些后端
+        #     整轮零服务（本轮 wopan176Crypt 2h20m 无任何 marker）。
+        #   · 回退方法: 任一项在 workflow_dispatch 里显式指定即可覆盖默认值。
+        # 2 → **6**（2026-12-05 并发探针 run 47473097458）: 12×512MiB 逐档实测
+        #   transfers=2 → 11/12 落地、0×500；4 → 10/12、4×500；**6 → 12/12、0×500**；8 → 12/12、0×500。
+        #   单档 1248/1810/1356/1464s ⇒ 该后端总带宽约 4~5 MiB/s、与流数基本无关；
+        #   生产 6×2=12 流才有 500 爆发 ⇒ 默认取 6×1=6 流（探针验证过的安全档）。
+        # 2 → **6**（2026-12-07 用户指示「把同步并发从 2 提到 6」）:
+        #   2026-12-05 的回归是在**满盘**的 wopan176 上做的——当时 8TiB 已用 100%，
+        #   任何写入都先撞「空间已满」，再叠加 mkdir 失败，于是两分钟被判死。
+        #   满盘不是并发问题，用「降并发」去适配满盘属于误归因。现在容量问题单独处理
+        #   （清理 + rclone 直推），并发回到探针验证过的 6 流安全档（6×1）。
+        #   若某后端在 6 流下 streak 快速累积，优先怀疑容量/凭据，而不是并发。
+        # 6 → **2**（2026-12-05 生产回归）: 6 流与 4 流在生产环境（跨多子目录 + pair 并行）都会让
+        #   wopan176Crypt / wopan175 在两分钟内被判死（streak 9/3、dead_at 覆盖），整段零产出；
+        #   2 流同条件下 4h44m 稳定跑出 60 GiB、500 仅 20 行。⇒ 生产默认回到 2 流；
+        #   探针的 6 流 12/12 只覆盖「同一目录 12 个文件」，不代表跨目录 mkdir 竞争场景。
+      backend_filter:
+        description: "只同步指定后端（逗号分隔，如 openlist:wopan175,openlist:baidupanCrypt；留空=全部）。容量故障时可隔离满盘后端"
+        required: false
+        type: string
+        default: ""
+      transfers:
+        # 默认 1 → 4（2026-09-14 用户批准并发提速 + 诊断给出可行条件）:
+        #   诊断实测（openlist-diag 34814298033，wopan176Crypt/2）:
+        #     · 新目录 × transfers=4 × retries=1 → 失败，`Update mkParentDir failed:
+        #       Locked: 423 Locked`（多个 worker 同时 mkdir 同一个新目录的竞争锁）
+        #     · 已存在目录 × transfers=4 × retries=1 → **通过**
+        #     · 新目录 × transfers=4 × retries=3 → **通过**
+        #   ⇒ 并发本身可用，前提是给足重试（已在 rclone_flags.sh 把
+        #   --retries 1→3、--low-level-retries 3→5 统一抬升）。
+        #   串行基线仅 ≈1.07 文件/s（0.93s/文件），并发上限按 ×4 计。
+        #   历史包袱: run 32749862280 的 wopan176 整批假成功事故是"并发=1"的依据，
+        #   但那次的成因一直未定位；现在有 truth-check（重启取真值）+ F5 全拒熔断
+        #   + F6 跨轮熔断 兜底，假成功会被当场暴露并熔断，不再是静默事故。
+        #   某后端若仍出现假成功，用本入参单独降回 1。
+        # 默认 4 → 6（2026-09-15）: **隔离条件下的吞吐阶梯实测**（diag 64 MiB 载荷、
+        # 无主轮争用，两次运行取同一档位的一致性）:
+        #   transfers: 1→0.51 · 4→1.33 · 8→1.78~2.13 · **12→2.78** · 16→2.78 · 24→3.05 MiB/s
+        # ⇒ 拐点在 **12 流**（4 流的 2.1×）；12→16 零增益、16→24 只 +10%（且 423 碰撞
+        #   风险随并发上升）⇒ 生产把「本项 × subdir_parallel」提到约 12 流即可:
+        #   6 × 2 = 12。再高没有收益，只有碰撞与内存开销。
+        description: "同步模式: OpenList 目标端 rclone 并发上传数（默认 6；与 subdir_parallel 相乘即单后端并发 PUT 数，实测拐点在 12 流。423 只发生在“新目录+重试不足”组合，重试已抬到 retries=3/low-level=5；某后端若现假成功，单独降回 1）"
+        required: false
+        type: choice
+        default: "6"
+        options:
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+          - "5"
+          - "6"
+          - "8"
+          - "12"
+      subdir_parallel:
+        # 默认 1 → 2（2026-09-14 提速）: 单个同步对的一条串行流实测只有
+        # ≈1.07 文件/s（0.93s/文件，与文件大小无关，是往返延迟主导），
+        # 10.1TB 靠一条流要按年算 —— 必须靠并发数把它摊开。
+        # 安全依据（同日诊断）: 并发本身可用，只要重试给足（423 mkdir 竞争靠
+        # --retries 3 兜过，已全局抬升）；且现在有 truth-check + F5 全拒熔断 +
+        # F6 跨轮熔断兜底，假成功会被当场暴露并熔断，不再是静默事故。
+        # 与 transfers 相乘: 2 × 6 = 同一后端 12 个并发 PUT（= 2026-09-15 实测拐点）。
+        # 若某轮出现 object not found / 假成功抬升，把本项降回 1 再看。
+        description: "同步模式: auto-split 子目录并行数（默认 1；与 transfers 相乘即为单后端并发 PUT 数。>=2 时顶层子目录并行同步，递归层始终串行。出现 object not found 或假成功抬升就降回 1）"
+        required: false
+        type: choice
+        default: "1"
+        options:
+          - "1"
+          - "2"
+          - "3"
+      pair_parallel:
+        # 默认 1 → **2**（2026-09-15）。历史沿革（避免以后又按旧结论改回去）:
+        #   · 2026-09-14 曾测出"后端有总量带宽上限"（同目标 transfers 1→4 只 1.67×），
+        #     据此假设"不同后端共享瓶颈"⇒ 默认关闭。**该结论已作废**: 那次测量是在
+        #     **主轮并行**的条件下做的（两个 runner 各起自己的容器、却打同一个网盘账号，
+        #     主轮在传就把各档位压平了）。
+        #   · 2026-09-15 隔离复测（取消在跑轮与排队轮后）: 两侧各 12 流 →
+        #     A(wopan176Crypt)=1.68 + B(wopan175)=1.88 = **合计 3.37 MiB/s**，
+        #     而同轮单后端 12 流只有 1.78（≈1.9×）⇒ **两挂载额度相互独立**。
+        #     出口带宽基准 25.86 MiB/s 也排除"runner 出口是瓶颈"。
+        #   · 验证轮 `34959561878`（显式 =2）: 两对同秒起跑、marker 双挂载并行推进、
+        #     无报错、游标按并行语义推进 ⇒ 才翻的默认值。
+        # 语义: >=2 时按挂载根分组调度 —— **同一后端同一时刻只跑一个同步对**
+        # （不会把单挂载的并发压过其额度），不同后端并行。
+        # 代价: 并行模式下不逐对写游标、attempts 不累计，由 F6 跨轮熔断 + 预算闸兜底。
+        description: "同步模式: 并行同步对上限（默认 4。>=2 时按后端分组，同后端串行、跨后端并行；依据: 隔离实测两挂载额度独立——两侧各 12 流合计 3.37 MiB/s vs 单后端 1.78 ≈1.9×，且已用显式 2 跑过验证轮无异常）"
+        required: false
+        type: choice
+        default: "4"
+        options:
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+      fs_refresh_sleep:
+        # 缓存刷新等待秒数（默认 40；2026-09-14 由 60 调低）。可调是为了**可测量地**
+        # 优化: 60s 时代一轮被调 ~14 次 ⇒ 60s × 14 = 14min，占 72min 短轮的 19%；
+        # 实测 30s 无 stale 症状后取 40 留余量。
+        # ⚠️ 调小前必须对比"缺失文件数 / 修复触发量 / 重传量"——这个 sleep 在赌
+        # "递归刷新 N 秒内完成"，赌错会让 diff 读到 stale 列表、把已落盘文件当缺失
+        # 而白重传。0 = 不等（仅调试）。
+        description: "同步模式: 缓存刷新等待秒数（默认 40；实测 30s 无 stale 症状、取 40 留余量。调到 30 以下需在高写入轮对比缺失数/修复量）"
+        required: false
+        type: number
+        default: 40
+      sync_budget_min:
+        # 唯一影响"一轮跑多久"的旋钮（2026-09-15 加）。
+        # 调短 = 快速迭代: 完整日志/结论从 5.5h 降到 e.g. 30–90min；生产跑量用默认 320。
+        # 代价: setup（等待驱动初始化 ~4min）与收尾（持久化复核/通知/接力 ~8min）的
+        # 固定开销占比升高 —— 60min 轮约 20%，320min 轮约 4%。
+        # ⚠️ 上限 320: 同步 step 的 timeout-minutes 是 330，给更大只会被硬杀（脚本里
+        # 有 clamp + 告警）。
+        # ⚠️ 实际生效值还会被 **job 剩余时间** 二次收敛（2026-11-06 加）: 6h 硬顶
+        # 从 job 开始算，前置步骤（rclone/OpenList/隧道）实测占 ~36min，故同步
+        # 实际拿到约 316min —— 日志会打印「job 已用 Xs，6h 硬顶下同步可用 Ys」。
+        # ⚠️ 派生阈值（批次最小片长 / 尾部预留）会随预算等比缩放，见 task_engine.sh
+        # _budget_scaled —— 否则短预算 + 固定 120min 片长会让批次一个都不开。
+        description: "同步模式: 时间预算（分钟，默认 320）。调短用于快速取日志/结论（如 30/60/90）；上限 320（同步 step 超时 330min），实际值再按 6h job 剩余收敛"
+        required: false
+        type: number
+        default: 320
+      session_hold:
+        # 默认 true（2026-12-07 用户要求，确保网盘令牌持久化）:
+        #   run 47747733192 里用户在容器内重新登录 wopan175，全靠 always() 的 Persist
+        #   才把新令牌回传；但强杀/6h 超时连 Persist 一起丢，下一轮又退回旧库。
+        #   开着本步 = 每 5 分钟在线快照 db，丢失窗口从「整轮」压到 <=5 分钟。
+        #   代价: 同步预算 320min + hold 会撞 6h 上限，所以循环改成「进入即回传一次」，
+        #   被取消时凭据也已落盘；冲刺期若要全窗口给同步，dispatch 时显式传 false。
+        description: "同步模式: 同步完成后保持会话 5 小时并周期热备 db（默认开启: 首次进入立即回传一次，之后每 5 分钟在线快照，防止强杀/超时丢失网盘令牌）"
+        required: false
+        type: boolean
+        default: true
+      self_retrigger:
+        description: "同步模式: 本轮收场后立即自动触发下一轮接力（时间预算优雅到站/正常收摊后触发；人工取消且未到 6h 上限时不接力）"
+        required: false
+        type: boolean
+        default: true
+      # ===== 调试模式选项 =====
+      fix_test_task:
+        description: "调试模式: 要测试的任务 id（如 backup、task0；带后缀的变体如 task0-baidupan，完整清单见 task_engine.sh SYNC_TASK_REGISTRY）"
+        required: false
+        type: string
+        default: "backup"
+      fix_test_max:
+        description: "调试模式: 单次修复数量上限（快速验证用）"
+        required: false
+        type: number
+        default: 5
+      # ===== 还原类模式选项（危险）=====
+      restore_task:
+        description: "⚠️ 还原/灾难恢复模式专用: 任务名（backup/task0-task5，即 marker 文件名前缀）或 all"
+        required: false
+        type: string
+        default: "all"
+      verify_run_id:
+        description: "⚠️ 三种还原/恢复模式共用（必填）: 先跑 openlist-restore-tryrun（只读预演）通过后，把那次的 run id 填在这里。门禁校验它确实是 tryrun workflow 且 conclusion=success；填错/没填则还原/恢复拒绝执行。预演的 ①②③ 备份/原文件/实际落点核对还原模式，④ 源端原路径核对两种灾难恢复"
+        required: false
+        type: string
+        default: ""
+  schedule:
+    # 兜底触发（自续触发是主接力机制，见「自续触发」step）。
+    # GitHub 对高频 cron 限流严重（实测 */5 曾 4.5h 零触发）。
+    # 频率 1h → 3h（2026-10-21 改）: concurrency 单例的真实语义是「组内恒最多
+    #   1 running + 1 pending，新 run 进组即顶掉旧 pending」——1h 一班等于每小时
+    #   把上一个 pending 顶掉一次，run 列表塞满**零产出的 cancelled 空壳**
+    #   （10-18~10-19 的 6 轮里 2 轮如此: 各挂着 2h52m、steps=0、日志 zip 为空，
+    #   死因都是被下一班 cron 顶掉）。而 pending 只要存在就必然接棒（跑完即上），
+    #   高频 cron 对接续零贡献，只是制造空壳。
+    #   3h 折中: 兜底延迟 ≤3h（自续触发断链时的最坏空窗），空壳 run 减少 2/3。
+    #   接力链条正常时轮与轮之间仍然无缝（dispatch 的 run 顶掉/接替 pending）。
+    - cron: "0 */3 * * *"
+  watch:
+    types: started
+
+permissions:
+  contents: read
+  actions: write  # 收尾 gh workflow run 自续触发
+jobs:
+  build:
+    # 安全守卫（2026-09-08）：公开仓库任何人 star 都会触发 watch 事件——仅放行仓库本人，
+    # schedule / workflow_dispatch 等其余触发方式不受影响
+    if: github.event_name != 'watch' || github.actor == 'jarvanh'
+    env:
+      # 红线（2026-12-09）: 切分路径在分片上传成功后会 rclone deletefile 删除**源端原件**
+      # （file_split.sh _delete_original_file，默认 0 = 允许删）。这里把「保留源件」
+      # 固化为生产默认：即使有人把 split_on_sync_failure 打开，源端也不会被写。
+      # 只有显式覆盖成 0 才恢复删除语义，且必须走代码评审。
+      OPENLIST_SPLIT_KEEP_SOURCE: "1"
+      OPENLIST_SPLIT_ON_SYNC_FAILURE: ${{ inputs.split_on_sync_failure || 'false' }}
+      FORCE_SYNC: ${{ inputs.force_sync || 'false' }}
+      # 单任务粒度强制同步（任务键，逗号分隔；留空=不按任务强制）
+      FORCE_SYNC_TASK: ${{ inputs.force_sync_task || '' }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      # 告警档凭据（tier=alert 直达告警 bot @SaberFuckBot，无回落）
+      TELEGRAM_BOT_TOKEN_ALERT: ${{ secrets.TELEGRAM_BOT_TOKEN_ALERT }}
+      TELEGRAM_CHAT_ID_ALERT: ${{ secrets.TELEGRAM_CHAT_ID_ALERT }}
+      # 统一收尾区（tg_add_footer）: 运行日志链接 + 已运行时长（时长走开机时刻兜底）
+      TG_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      # ===== 源端缩小告警 → Telegram 单任务审批通道 =====
+      # 告警本身照旧直连 @SaberFuckBot（留痕不变）；这里额外把审批请求推给
+      # OpenClaw 网关，由网关在主对话发 ✅/❌ 按钮（告警 bot 不在网关里，
+      # 按钮回调没人接，故必须走网关这一跳）。
+      # 未配置时 sync_marker.sh 内 _push_force_sync_approval 静默跳过（fail-open）。
+      OPENCLAW_HOOK_URL: ${{ secrets.OPENCLAW_HOOK_URL }}
+      OPENCLAW_HOOK_TOKEN: ${{ secrets.OPENCLAW_HOOK_TOKEN }}
+      # 审批卡片发往的对话（复用告警 chat，同一主人的私聊，不在仓库明文落 id）
+      OPENCLAW_HOOK_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+
+      # ===== 集中阈值定义（避免魔数散落各处）=====
+      # 字节大小阈值
+      LARGE_FILE_THRESHOLD_BYTES: "4000000000"
+      SYNC_SPLIT_THRESHOLD_BYTES: "20000000000"
+      OPENLIST_SPLIT_PART_BYTES: "1073741824"
+      OPENLIST_MAX_PART_SIZE: "4000000000"
+      OPENLIST_TARGET_PART_SIZE: "3980000000"
+      OPENLIST_7Z_VOLUME_SIZE: "3810m"
+      OPENLIST_MAX_SPLIT_ATTEMPTS: "4"
+      OPENLIST_ERR_LOG_MAX_BYTES: "50000000"
+
+      # 超时时间（秒）
+      OPENLIST_PROBE_TIMEOUT: "15"
+      OPENLIST_CACHE_REFRESH_WAIT: "60"
+      # 注: 驱动初始化等待 120s 硬编码在 openlist_api.sh wait_openlist_ready 阶段3，未参数化
+      # ⚠️ 必须**带单位**: 该值既给 coreutils `timeout`（接受 900s）也给 rclone 的
+      # `--timeout`（**要求带单位**，裸 "900" 会报 `missing unit in duration` 并让调用失败）。
+      # 2026-09-16 实测: 裸数字导致 `_bulk_fold_record_landed` 的落盘列举与延迟复核的列举
+      # **全部静默失败**（stderr 被 2>/dev/null 吞掉）⇒ 折叠成果从未被记账（三轮日志里
+      # `✅ 折叠落盘` 出现 0 次），表现为"幽灵落盘 + 下轮重传"。
+      OPENLIST_RCLONE_LISTING_TIMEOUT: "900s"
+      # F17 预览 listing 短超时: 预览只做粗粒度估算，失败对在 900s 上白等无产出
+      # （预览总耗 30m41s / 占预算 9.6%）。给预览单独一个更短的上限，配合
+      # add_preview_pair 的失败快弃（单次耗时 ≥ 本值即不再重试）。必须带单位。
+      OPENLIST_PREVIEW_LISTING_TIMEOUT: "240s"
+      # F22 写探针周期性重探间隔（秒）: 批次循环每开一批前检查，距上次真探
+      # 超此间隔就清缓存重探。探针的"可写"结论只对 t=0 有效（实测同一路径单文件
+      # 顺序写全过、生产同路径 1034 文件全 405），不重探则一条中途坏窗口沿用到轮末。
+      OPENLIST_WRITE_REPROBE_INTERVAL: "1800"
+      # F10 405 快速失败阈值: 单批日志里 405 Method Not Allowed 计数达此值即判
+      # "该目录本轮写不进"，先于巩固中止剩余批次（历史一个坏目录逐文件烧 115min）。
+      # 20 留足噪声余量（坏目录实测累积上千条，个别长名文件只有几条）。
+      OPENLIST_405_FAST_FAIL_MIN: "20"
+      # F10b 409 死目录闸（2026-11-02 加）: 409 Conflict 计数达此值 **且** 本批
+      # 零字节落盘（无 Transferred、无 Copied）即判"目录名确定性建不出来"，
+      # 与 405 闸同一中止出口。为什么需要: run 41364959191 单目录
+      # `[魔人]euphoria` 5657 次 409、零成功，rclone 的 retries 全打在同一次
+      # MKCOL 上白烧预算，最后仍靠折叠短哈希目录落地。为什么必须带"零落盘"
+      # 条件: 409 有大量可自愈形态（并发 mkdir 竞争/目录已存在），只数计数
+      # 会误杀正常批次（见 _batch_405_flood 头注释同一考量）。
+      OPENLIST_409_FAST_FAIL_MIN: "20"
+      OPENLIST_MKDIR_TIMEOUT: "120"
+      OPENLIST_DOWNLOAD_TIMEOUT: "300"
+      OPENLIST_UPLOAD_TIMEOUT: "300"
+
+      # 重试/轮询
+      # 注: 熔断阈值实际生效变量是 OPENLIST_FIX_CB_FILES（sync_engine.sh，默认3）；
+      #     轮转上限实际生效变量是 ROTATION_MAX_CONSECUTIVE_ATTEMPTS（task_engine.sh，默认8）
+      # 8005（OpenList 把 wopan176 的写失败包装成 HTTP 405 给 rclone）重试次数。
+      # 取 1 而非 3: 405 常常是路径/后端层面的确定性拒写，刷新 token 重跑整批不会
+      # 有第二种结果 —— run 34674196629 实测 3 次重试全是同样的 405，整批 1051 个
+      # 文件每次 ~45-69min，单轮烧掉约 3.5h 而净传输为 0（trend transferred_bytes=0）。
+      # 1 次保留「刷新 token 后补偿一次」的能力；缺失项由 truth-check + 修复管线
+      # 的 diff 兜底，不依赖批量重试成功。
+      OPENLIST_8005_RETRY_ATTEMPTS: "1"
+      OPENLIST_423_RETRY_ATTEMPTS: "3"
+      OPENLIST_423_RETRY_SLEEP_SECONDS: "300"
+      OPENLIST_PERSIST_RETRY_ROUNDS: "11"
+      OPENLIST_RAW_CHECK_BUDGET: "40"
+      OPENLIST_RAW_COUNT_TIMEOUT: "240"
+      # 逐文件修复的单次条数上限（只约束慢路径，批量折叠不占这个额度）。
+      # 400 而非 200: 修复管线现已受 OPENLIST_SYNC_DEADLINE_EPOCH 预算约束（到点停在
+      # 下一个文件前、状态已增量持久化），调大不会再有"撞 330min 被强杀丢 marker"
+      # 的风险；而 200 在 run 34674196629 那种"批量阶段烧光 4h、只剩 50min 修复"
+      # 的局面下反而够用，真正的浪费在批量阶段（已由目录级批量折叠解决）。
+      OPENLIST_MISSING_FIX_MAX: "400"
+      # 修复管线/目录折叠的"能不能开工"阈值（2026-11-18 修，生产实证）
+      # ⚠️ 原先用 OPENLIST_FIX_MIN_SLICE_SECONDS=600 做"是否开工"判据，而修复管线
+      #   被调用在**同步对尾部**（只留 120s）⇒ 剩余恒 < 600s ⇒ 恒收摊 ⇒ 每轮
+      #   21 个修复批次全部 0 处理、方法1 尝试次数恒为 0（run 44207166413 等四轮一致）。
+      #   现改为单文件/单目录起步阈值 90s；到点仍由逐文件截止检查停。
+      #   回退旧行为: 把这里改回 600。
+      OPENLIST_FIX_START_FLOOR_SECONDS: "90"
+      # 计划工作片语义（单个单元最多占多少）保留；不再作为开工判据
+      OPENLIST_FIX_MIN_SLICE_SECONDS: "600"
+      OPENLIST_TOKEN_REFRESH_SECS: "240"
+
+      # 后端级熔断（读预检放行了"写不进"的后端是 5h 零产出的根因，见
+      # openlist_driver.sh _backend_write_probe 与 file_fix.sh _BACKEND_DEAD）
+      OPENLIST_BACKEND_WRITE_PROBE: "1"
+      OPENLIST_BACKEND_WRITE_PROBE_TIMEOUT: "60"
+      OPENLIST_BACKEND_DEAD_THRESHOLD: "5"
+
+      # 目录级批量折叠（快路径，见 file_fix_pipeline.sh _sync_bulk_hash_dir_fold）:
+      # 整目录写不进（加密后路径超长 → 后端 405）时，把整组缺失文件一次
+      # rclone sync 到短哈希目录，替代逐文件修复。逐文件 ~30s/个 ≈ 29 KiB/s，
+      # 批量 2-3 MiB/s —— 差约 100 倍（run 34674196629 实测，该轮 5.5h 只修 73 个）。
+      # 折叠只动"原目录已探明不可写"的目录，且以目标端实际落盘清单为准校验，
+      # 零落盘则退回逐文件修复，不会丢条目。
+      OPENLIST_BULK_HASH_FOLD: "1"
+      # 目录内缺失文件数达到此值才折叠（只有 1 个文件时不值得为它开一次批量 sync）
+      OPENLIST_BULK_FOLD_MIN_FILES: "2"
+      # 单轮最多折叠的目录数。40 而非 8: 按 run 34674196629 的真实分布定 ——
+      # 1050 个缺失文件散在 43 个长路径目录里，取 8 只覆盖 29%、16 覆盖 50%、
+      # 32 覆盖 87%。目录级开销（1 探测 + 1 sync + 1 lsf）远小于文件级，
+      # 上限给足；真正兜底的是时间预算闸，不是这个数。
+      OPENLIST_BULK_FOLD_MAX_DIRS: "40"
+
+      # OpenList 管理面账密（动态登录换取 token，取代静态 config.json token）
+      # 跳过窗口 24h -> 6h（2026-12-05）: 实测 36 分钟只跑 2 个 marker，其余 14 对全被
+      #   「24h 内已成功」跳过 ⇒ 每轮真正干活的只有 2~3 对，大坑长期得不到机会。
+      #   6h 让每对每天至少被服务 4 次；sync_marker.sh 已改为 env 可覆盖（此前无条件赋值）。
+      # 后端过滤（2026-12-05）: 留空=全部；逗号分隔后端根，容量故障时可只跑健康后端。
+      OPENLIST_BACKEND_FILTER: ${{ inputs.backend_filter || '' }}
+      SYNC_SKIP_SECONDS: "21600"
+
+      OPENLIST_ADMIN_PASSWORD: ${{ secrets.OPENLIST_ADMIN_PASSWORD }}
+
+      # 并发参数
+      # 兜底值必须与入参默认一致（6）: schedule 触发时 inputs.transfers 为空串，
+      # 兜底留旧值会让定时轮退回低并发（并发提速只在手动轮生效）。
+      OPENLIST_TRANSFERS: ${{ inputs.transfers || '6' }}
+      OPENLIST_CHECKERS: "8"
+      # auto-split 顶层子目录并行数（1=串行，行为与历史版本一致）
+      # 兜底值必须与入参默认一致（2）: schedule 触发时 inputs.subdir_parallel
+      # 为空串，兜底留 1 会让定时轮退回串行，并发提速只在手动轮生效。
+      OPENLIST_SUBDIR_PARALLEL: ${{ inputs.subdir_parallel || '2' }}
+      OPENLIST_PAIR_PARALLEL: ${{ inputs.pair_parallel || '2' }}
+    concurrency: openlist-singleton
+    runs-on: ubuntu-latest
+    # actions:write 供「自续触发」step 用 GITHUB_TOKEN dispatch 下一轮
+    # （workflow_dispatch 是 GITHUB_TOKEN 触发新 run 的两种例外事件之一）
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      # 检出仓库，使 .github/scripts/openlist/ 下的脚本文件可用
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # 记录 job 起始时刻（2026-11-06 加）: GitHub 的 6h 硬顶是 **job 级**，
+      # 从 job 开始算；而同步预算此前从「同步 step 开始」起算，把前置步骤
+      # （rclone 安装/OpenList 容器/cloudflared 隧道）的耗时算漏了。
+      # run 42142711886 实测: job 06:32 起 → 前置 36min → 同步 322min →
+      # 收尾 5min = 363min，超 6h 三分钟，job 在收尾跑完之后被判 cancelled
+      # （收尾/Persist/自续都 success，属侥幸；前置再慢一点就会砍掉收尾，
+      # 丢掉 marker 打包与 db 回传）。同步 step 据此把预算收到 job 实际剩余。
+      - name: 记录 job 起始时刻
+        run: echo "OL_JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: rclone-install
+        run: |
+          set -e
+          # 安装 rclone：GitHub Releases 直下 .deb，并用同 Release 的 SHA256SUMS 校验（取不到校验和即失败）
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" install
+      - name: rclone-config
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE }}
+        run: |
+          set -e
+          # 写配置 + 持久化：secret 起步 → 掩码 → Dropbox 恢复优先 → 有效性检查 → 同步回 Dropbox
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" config
+      - name: 验证远端连通
+        run: |
+          # 本步骤原先还挂了一个 /dropbox，但实际上后续所有数据操作都直接走
+          # dropbox:/onedrive: 远端（见下一节的 rclone copy），挂载点全程零读写，
+          # 只是白占一个 FUSE 挂载与持续的 token 刷新。已移除。
+          echo "==========onedrive==========="
+          rclone lsf onedrive:
+          echo "==========dropbox==========="
+          rclone lsf dropbox:
+          # gd 同步对恢复（2026-11-06）: 注册表中含 gd: 目标，前置校验必须覆盖，
+          # 否则凭据失效要到轮转到该同步对时才暴露，白白浪费整轮预算。
+          if rclone listremotes 2>/dev/null | grep -qxF 'gd:'; then
+            echo "==========gd==========="
+            rclone lsf gd: || { echo "::error::gd: 远端列举失败"; exit 1; }
+            rclone about gd: || true   # 容量快照只作留痕，不阻断（配额口径含 Other）
+          fi
+
+      - name: 拉起 OpenList 容器（数据库本地化）
+        run: |
+          docker rm -f openlist 2>/dev/null || true
+          # 数据库本地化: SQLite 不能直接运行在 rclone FUSE 上，
+          # 因此启动时先拉取数据库至本地并排除了会导致撕裂快照的文件，
+          # 随后的周期热备及会话结束都会回传同步此数据库。
+          sudo mkdir -p /opt/openlist-data
+          sudo chmod 0777 /opt/openlist-data
+          rclone copy dropbox:self-hosted/openlist/data /opt/openlist-data \
+            --exclude "data.db-wal" --exclude "data.db-shm" --exclude "data.db-journal" \
+            --exclude "log/**" --exclude "temp/**"
+          echo "拉取完成: $(ls -la /opt/openlist-data/ | tail -n +2 | wc -l) 个条目"
+          # 记录拉取时 db 指纹（回传前对比: 未变化则跳过回传，
+          # 避免极端并发场景下用过期副本覆盖远端新配置）
+          OPENLIST_DB_MD5_PULL=$(md5sum /opt/openlist-data/data.db 2>/dev/null | awk '{print $1}')
+          OPENLIST_DB_MD5_PULL="${OPENLIST_DB_MD5_PULL:-none}"
+          echo "OPENLIST_DB_MD5_PULL=$OPENLIST_DB_MD5_PULL" >> "$GITHUB_ENV"
+          echo "db 拉取指纹: $OPENLIST_DB_MD5_PULL"
+          docker run -d --restart=unless-stopped -v /opt/openlist-data:/opt/openlist/data -p 5244:5244 -e PUID=0 -e PGID=0 -e UMASK=022 --name="openlist" openlistteam/openlist:beta
+
+      - name: 校验 OpenList 容器运行状态（失败自动重建，最多 3 次）
+        run: |
+          # 依赖 openlist_api.sh 的 wait_openlist_ready 检查 OpenList 就绪状态；
+          # 走 load_all.sh 统一入口，避免函数库再拆分时此处漏改。
+          # 2026-12-05 加重建重试: 实测一天内 3 次「HTTP 就绪但管理面登录失败」——
+          #   拉 data.db 时撞上上一轮/预览轮的周期热备回传（半写库），admin 校验必失败；
+          #   此前直接 exit 1 ⇒ 同步 step 被 skip、整轮零产出。重建一次只需约 2 分钟。
+          source "$GITHUB_WORKSPACE/.github/scripts/openlist/load_all.sh"
+          for i in 1 2 3; do
+            echo "== 第 $i 次校验 OpenList 就绪 =="
+            if wait_openlist_ready; then
+              echo "✅ OpenList 容器及 HTTP 服务正常就绪"
+              exit 0
+            fi
+            echo "⚠️ 第 $i 次未就绪（多为 data.db 半写快照），重建容器后重试..."
+            docker rm -f openlist 2>/dev/null || true
+            sudo rm -rf /opt/openlist-data; sudo mkdir -p /opt/openlist-data; sudo chmod 0777 /opt/openlist-data
+            rclone copy dropbox:self-hosted/openlist/data /opt/openlist-data \
+              --exclude "data.db-wal" --exclude "data.db-shm" --exclude "data.db-journal" \
+              --exclude "log/**" --exclude "temp/**"
+            docker run -d --restart=unless-stopped -v /opt/openlist-data:/opt/openlist/data \
+              -p 5244:5244 -e PUID=0 -e PGID=0 -e UMASK=022 \
+              --name=openlist openlistteam/openlist:beta
+            sleep 30
+          done
+          echo "❌ 重建 3 次后 OpenList 仍未就绪"
+          exit 1
+
+      # ===== 存储账号失效巡检 → Telegram 告警 =====
+      # 为什么必须放这里（容器就绪之后、任何同步对开跑之前）:
+      #   网盘登录态失效历来只在**同步进行中**才暴露（_pre_webdav_health_check /
+      #   _openlist_api_health_check / 容器日志 8005），三类判据都只让单个同步对
+      #   跳过、不发通知，读者拿不到一份"现在到底哪些存储坏了"的完整清单。
+      #   OpenList 把驱动 Init 的失败原因持久化进 x_storages.status
+      #   （internal/op/storage.go: Init 失败 → SetStatus(err.Error()) 并写库），
+      #   因此开跑前读一次 /api/admin/storage/list 就是全量真值。
+      # 判据与告警实现见 openlist_storage_check.sh；带冷却与首次发现记账
+      #   （storage_alert.json 落在 SYNC_STATE_DIR，随收尾镜像 + 外置打包备份），
+      #   否则每小时 cron + 自续接力会把同一个失效账号刷成一整页。
+      # 本条 step 自身恒不失败（fire-and-forget），不阻断同步。
+      - name: 存储账号失效巡检（Telegram 告警）
+        # 前置步骤失败（容器校验 exit 1 等）时告警同样要发：本步恒不失败，
+        # 缺 always() 会让「存储账号失效」在整轮最需要它的时候静默跳过。
+        if: ${{ always() }}
+        run: |
+          source "$GITHUB_WORKSPACE/.github/scripts/openlist/load_all.sh"
+          # 恒不失败: 告警是附加能力，不能因为它让整轮同步 exit 1
+          check_openlist_storage_health || true
+
+      - name: 安装 cloudflared 并载入隧道凭据
+        run: |
+          sudo mkdir -p ~/.cloudflared
+          sudo chown -R runner:runner ~/.cloudflared
+          # rclone 以 runner 身份运行：root 运行会在 token 刷新时回写 rclone.conf 属主
+          rclone copy dropbox:self-hosted/.cloudflared ~/.cloudflared
+          # 下载加固（2026-11-08，run 42444338186 实证）: 原 `wget -q <latest 直链>`
+          # 静默网络失败（wget rc=4），step 直接 exit 4，同步 step 被 skip、整轮
+          # 零产出（且 pending 接棒轮跟着空转一轮）。现统一走仓库内固定版本 +
+          # SHA256 校验的安装脚本（ACT9a）：校验失败/下载失败都拒绝安装；
+          # 仅当系统已有预装 cloudflared 时告警放行（不执行未校验的新下载物）。
+          if ! bash "$GITHUB_WORKSPACE/.github/scripts/cloudflared/install_cloudflared.sh"; then
+            if command -v cloudflared >/dev/null 2>&1; then
+              echo "::warning::cloudflared 校验安装失败，但系统已预装 cloudflared（$(cloudflared --version 2>/dev/null || echo unknown)），继续用预装版本"
+            else
+              echo "::error::cloudflared 校验安装失败且系统无预装 cloudflared"
+              exit 1
+            fi
+          fi
+
+      # 隧道状态守卫:
+      #   - 隧道不存在        → 终止（需先手动创建: cloudflared tunnel create openlist）
+      #   - 隧道存在但无连接  → 本实例接管，继续执行
+      #   - 隧道已有活跃连接  → 其他实例正在服务，终止本次运行避免两端争写同一份数据
+      - name: 检查 Cloudflare 隧道状态
+        env:
+          TUNNEL_NAME: "openlist"
+        run: |
+          OUTPUT=$(cloudflared tunnel list)
+          TUNNEL_LINE=$(echo "$OUTPUT" | grep -w "$TUNNEL_NAME")
+          if [ -z "$TUNNEL_LINE" ]; then
+            echo "隧道 '${TUNNEL_NAME}' 不存在，请先手动创建（cloudflared tunnel create ${TUNNEL_NAME}），终止本次运行"
+            # 退出码 31: 隧道未初始化（人工前置操作缺失），区别于一般运行失败，
+            # 便于在 Actions 失败列表里一眼分类
+            exit 31
+          fi
+
+          CONNECTIONS=$(echo "$TUNNEL_LINE" | awk '{if (NF>=4) print $4; else print "-"}')
+          if [ "$CONNECTIONS" = "-" ]; then
+            echo "隧道 '$TUNNEL_NAME' 存在但无活跃连接，继续执行"
+          else
+            echo "隧道 '$TUNNEL_NAME' 已有 ${CONNECTIONS} 个活跃连接（其他实例正在服务），终止本次运行"
+            exit 1
+          fi
+
+      - name: 启动 Cloudflare 隧道
+        env:
+          VD: ${{ secrets.VD }}
+        run: |
+          # DNS 路由只需创建一次；检查是否已解析到该隧道，避免重复 API 调用
+          source "$GITHUB_WORKSPACE/.github/scripts/lib/require_vd.sh"
+          require_vd openlist
+          if ! dig +short openlist.${VD}.eu.org | grep -q .; then
+            cloudflared tunnel route dns openlist openlist.${VD}.eu.org
+          else
+            echo "DNS 路由已存在，跳过 cloudflared tunnel route dns"
+          fi
+          # setsid 脱离会话组: 纯 nohup 在 broken session 下有被连带杀死的
+          # 先例；隧道须存活整个 job（~6h），必须最可靠的启动形态
+          if [ -f "$GITHUB_WORKSPACE/.github/scripts/tunnels/tunnels.sh" ]; then
+            bash "$GITHUB_WORKSPACE/.github/scripts/tunnels/tunnels.sh" ensure openlist || true
+          else
+            setsid nohup cloudflared tunnel run --url http://127.0.0.1:5244 openlist &
+          fi
+
+      - name: 安装同步依赖（ffmpeg/jq 等）
+        # 为什么要先 update 且要容错（2026-11-25，run 45651997160 实证）:
+        #   裸 `apt-get install` 用的是 runner 镜像里**预置的包索引**，上游包被替换后
+        #   必然 404（该轮实测 libspa-0.2-modules / libpipewire-0.3-* 全 404，exit 100）
+        #   ⇒ 本 step 失败 ⇒ 后续「加载函数库/同步」全部 skipped ⇒ **整轮零产出**，
+        #   而自续触发也没能补位（该轮之后 8 小时无任何运行，同步停摆）。
+        #   修法三条:
+        #   ① 先 `apt-get update` 刷新索引（消掉「索引过期 → 包已换 → 404」这条路）；
+        #   ② update 失败**不中止**（网络抖动不该让整轮停摆，后续 install 会再报）；
+        #   ③ install 失败后做**能力复核**：只要真正需要的命令都在（jq/7z/ffmpeg），
+        #      就告警放行 —— 备份同步的核心路径不依赖 apt 一定成功。
+        #   ④ 仅当核心命令缺失才 exit 1（真缺依赖时仍要明确失败，不掩盖）。
+        run: |
+          set -u
+          echo "=== 刷新 apt 索引（失败不中止）==="
+          sudo apt-get update -qq || echo "⚠️ apt-get update 失败（继续，install 会再报）"
+          echo "=== 安装依赖 ==="
+          if sudo apt-get install -y ffmpeg jq coreutils bc p7zip-full; then
+            echo "✅ 依赖安装成功"
+          else
+            echo "⚠️ apt-get install 失败（多为上游包 404 / 索引与镜像不同步），转入能力复核"
+          fi
+          # 能力复核: 只认真正会被用到的命令（7z 由 p7zip-full 提供；jq/ffmpeg 同理）
+          _miss=""
+          for c in jq 7z ffmpeg; do
+            command -v "$c" >/dev/null 2>&1 || _miss="${_miss} ${c}"
+          done
+          if [ -n "$_miss" ]; then
+            echo "::error::核心依赖缺失:${_miss} —— 这些命令在同步/修复管线里是必需的"
+            exit 1
+          fi
+          echo "✅ 核心依赖齐备: jq=$(command -v jq) 7z=$(command -v 7z) ffmpeg=$(command -v ffmpeg)"
+
+      # ===== 加载函数库 =====
+      # 所有同步相关函数已提取到 .github/scripts/openlist/ 目录下的脚本文件中。
+      # 修改函数逻辑请编辑对应脚本文件；修改任务定义请编辑 task_engine.sh 的 SYNC_TASK_REGISTRY，rclone 参数请编辑 rclone_flags.sh。
+      - name: 加载同步函数库
+        run: |
+          echo "加载 OpenList 同步函数库..."
+          source "$GITHUB_WORKSPACE/.github/scripts/openlist/load_all.sh"
+          # 将函数库复制到 /tmp 以便后续 step 使用（每个 step 是独立 shell）
+          # *.py: save_sync_marker 的 fallback 扫描（scan_fix_signatures.py）
+          # *.jq: fix_list 序列化的修复方式分类程序（restore_info.jq）
+          cp "$GITHUB_WORKSPACE/.github/scripts/openlist/"*.sh "$GITHUB_WORKSPACE/.github/scripts/openlist/"*.py "$GITHUB_WORKSPACE/.github/scripts/openlist/"*.jq /tmp/
+          # 通知真源（tg_add_* 排版助手 + send_tg 发送层）由 load_all.sh 在 L0 层 source；
+          # 复制到 /tmp/telegram/ 以保持与 workspace 布局一致的路径形态
+          mkdir -p /tmp/telegram
+          cp "$GITHUB_WORKSPACE/.github/scripts/telegram/tg_notify.sh" /tmp/telegram/
+          echo "函数库加载完成"
+          # 环境就绪标记: 供三个 always() step 判定 ——「收尾与清理」「自续触发」
+          #   以及「Notify: 环境未就绪告警」（2026-11-26 加；三者都在前置失败时仍会执行，
+          #   而那时 OL_ENV_READY 为空，正是「本轮没起来」的判据）。
+          # 三者在前置 step 失败时仍会执行，而那时 /tmp/load_all.sh 根本不存在 ——
+          # run 34685067684 就是 rclone-install 挂掉后，收尾 source 不到文件再补一个
+          # exit 1，把真实原因盖掉；自续触发还照常 dispatch 了下一轮，形成空转接力。
+          echo "OL_ENV_READY=1" >> "$GITHUB_ENV"
+
+      # ===== 一键还原修复文件 =====
+      # 把 marker fixed_files 中的替代文件还原为原路径原文件名:
+      #   改名类 → rclone copyto 复制到原路径（**保留备份副本**，2026-09-26 起；
+      #     原 moveto 会搬走副本，副本是短哈希体系下唯一内容载体 —— 详见
+      #     file_restore.sh 内注释）；必须用 copyto/moveto 而非 copy/move，
+      #     后者 dst 会被当目录、建出以目标文件名命名的目录。
+      #     压缩/分卷类 → 下载还原后回传原路径（分卷同样**保留**，不删）；
+      #     成功后从 marker 移除条目（出账）。
+      # 完成后发送 Telegram 汇总。restore_task 指定任务名（backup/task0-5，
+      # 即 marker 文件名前缀）或 all。
+      - name: "🔒 门禁: 校验验证轮（try run）已通过"
+        id: restore_gate
+        # 2026-09-28 起覆盖全部三种还原/恢复模式（此前只挂在一键还原上，
+        # 危险度更高的两种灾难恢复反而裸奔——其中 rebuild 变体会删源端文件，
+        # 保护强度倒挂）。tryrun 预演的 ④ 源端原路径核对正是灾难恢复的落点口径。
+        if: >-
+          ${{ inputs.run_mode == '⚠️ 还原 · 修复文件还原为原路径' ||
+          inputs.run_mode == '⚠️ 灾难恢复 · 目标端→源端' ||
+          inputs.run_mode == '⚠️ 灾难恢复 · 目标端→源端（删除源端多余文件）' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFY_RUN_ID: ${{ inputs.verify_run_id }}
+          RESTORE_TASK: ${{ inputs.restore_task || 'all' }}
+          VERIFY_MAX_AGE_HOURS: ${{ vars.OPENLIST_RESTORE_VERIFY_MAX_AGE_HOURS || '24' }}
+        run: |
+          set -eu
+          if [ -z "${VERIFY_RUN_ID:-}" ]; then
+            echo "::error::还原/恢复被拒绝: 未填 verify_run_id"
+            echo "  gh workflow run openlist-restore-tryrun.yml -f task=${RESTORE_TASK}"
+            exit 1
+          fi
+          info=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${VERIFY_RUN_ID}" \
+                   --jq '.status + "|" + (.conclusion // "") + "|" + (.created_at // "") + "|" + (.path // "")' 2>/dev/null || echo "")
+          if [ -z "$info" ] || printf '%s' "$info" | grep -q 'Not Found\|message.*documentation_url'; then
+            echo "::error::还原/恢复被拒绝: run ${VERIFY_RUN_ID} 取不到"; exit 1
+          fi
+          concl=$(echo "$info" | cut -d'|' -f2)
+          created=$(echo "$info" | cut -d'|' -f3)
+          wpath=$(echo "$info" | cut -d'|' -f4-)
+          case "$wpath" in
+            *openlist-restore-tryrun*) : ;;
+            *) echo "::error::还原/恢复被拒绝: 不是 openlist-restore-tryrun"; exit 1 ;;
+          esac
+          [ "$concl" = "success" ] || { echo "::error::还原/恢复被拒绝: 结论 ${concl:-未完成}"; exit 1; }
+          # ⚠️ created 为空时 `date -u -d ""` 不报错、落到**当天零点** ⇒ age 偏小
+          #   ⇒ **放行**（fail-open）。gh api 恒返回 created_at，正常不可达；但门禁是
+          #   安全部件，空值必须走拒绝而不是放行 ⇒ 显式判空 + 判解析失败。
+          if [ -z "$created" ]; then
+            echo "::error::还原/恢复被拒绝: 验证轮取不到创建时间，无法判时效"
+            exit 1
+          fi
+          created_epoch=$(date -u -d "$created" +%s 2>/dev/null || echo 0)
+          if [ "$created_epoch" -eq 0 ]; then
+            echo "::error::还原/恢复被拒绝: 验证轮创建时间无法解析: ${created}"
+            exit 1
+          fi
+          age_h=$(( ( $(date -u +%s) - created_epoch ) / 3600 ))
+          [ "$age_h" -gt "${VERIFY_MAX_AGE_HOURS}" ] && { echo "::error::还原/恢复被拒绝: 已过 ${age_h}h"; exit 1; }
+          echo "✅ 门禁通过（${age_h}h 内的成功验证轮）"
+      - name: "⚠️ Restore: 一键还原修复文件"
+        if: ${{ inputs.run_mode == '⚠️ 还原 · 修复文件还原为原路径' && steps.restore_gate.outcome != 'failure' && steps.restore_gate.outcome != 'cancelled' }}
+        timeout-minutes: 240
+        env:
+          # 经 env 传参，不经 "${{ }} 直接内插 bash（string input 注入面，
+          # 危险模式更不该留此门；GitHub 官方反模式清单）
+          RESTORE_TASK: ${{ inputs.restore_task || 'all' }}
+        run: |
+          source /tmp/load_all.sh
+          restore_fixed_files "$RESTORE_TASK"
+
+      # ===== 灾难恢复: 目标端 → 源端 =====
+      # 修复文件以替代形态存在正是因为原形态无法在该后端持久化，因此恢复
+      # 不经过"目标端改回原名"，一步直达源端:
+      #   1. 普通文件（crypt 层透明）rclone copy 目标 → 源端，--size-only 幂等
+      #   2. 修复文件: 排除出批量拷贝，逐条下载替代形态 → 本地解码（解压/
+      #      合卷/解 base64/改名类直传）→ 以原路径原文件名上传源端，
+      #      按 marker size_bytes 校验
+      # 全程不删改目标端，可重复执行补齐失败条目。
+      # 依赖 marker（与源端同在 OneDrive；极端情况 OneDrive 整体丢失时
+      # 需外置的 marker 备份才能映射修复条目 —— 收尾每轮打包到
+      # dropbox:self-hosted/openlist/sync_state_backup/，见 §13）。
+      - name: "⚠️ Restore: 灾难恢复 目标端→源端"
+        if: ${{ inputs.run_mode == '⚠️ 灾难恢复 · 目标端→源端' && steps.restore_gate.outcome != 'failure' && steps.restore_gate.outcome != 'cancelled' }}
+        timeout-minutes: 240
+        env:
+          RESTORE_TASK: ${{ inputs.restore_task || 'all' }}
+        run: |
+          source /tmp/load_all.sh
+          restore_source_from_target "$RESTORE_TASK"
+
+      # ===== 镜像灾难恢复: 目标端 → 源端（删除源端多余文件）=====
+      # rebuild_source_from_target（restore_source_from_target 的破坏性变体）:
+      # 批量层用 rclone sync 镜像，
+      # 源端存在但目标端没有的文件会被删除，最终源端内容 = 目标端全部有效内容。
+      # 替代形态与修复条目原路径均排除出 sync（防密文名拷回/防误删待还原路径），
+      # 由逐条还原负责回填并按 marker md5 校验。目标端全程只读，可重复执行。
+      - name: "⚠️ Restore: 镜像灾难恢复 目标端→源端（删除源端多余文件）"
+        if: ${{ inputs.run_mode == '⚠️ 灾难恢复 · 目标端→源端（删除源端多余文件）' && steps.restore_gate.outcome != 'failure' && steps.restore_gate.outcome != 'cancelled' }}
+        timeout-minutes: 240
+        env:
+          RESTORE_TASK: ${{ inputs.restore_task || 'all' }}
+        run: |
+          source /tmp/load_all.sh
+          rebuild_source_from_target "$RESTORE_TASK"
+
+      # ===== 调试: 单任务测试修复管线 =====
+      # 用真实生产代码路径（sync_task → sync_with_logging）按任务清单
+      # （task_engine.sh SYNC_TASK_REGISTRY）查表跑单个任务（id 形如 backup、task0，
+      # 含带后缀的变体 task0-baidupan / task0-wopan175 等，覆盖全部目标后端），
+      # 验证 truth-check（重启取真值） + 缺失文件修复的实际效果。
+      # 与正式流程的区别: 只跑单任务、跳过任务预览、跳过结尾 5h sleep，
+      # 并用 OPENLIST_MISSING_FIX_MAX 限制修复数量快速得到结果。
+      # 注意: --1d-skip 标记仍照常检查（近 1 天已成功同步的任务会跳过），
+      # 需测试这类任务时配合 force_sync=true 强制执行。
+      - name: "Debug: 单任务测试修复管线"
+        if: ${{ inputs.run_mode == '调试 · 修复管线测试' }}
+        timeout-minutes: 120
+        env:
+          # 经 env 传参，不经 "${{ }} 直接内插 bash（string/number input 注入面）
+          FIX_TEST_TASK: ${{ inputs.fix_test_task || 'backup' }}
+          FIX_TEST_MAX: ${{ inputs.fix_test_max || 5 }}
+        run: |
+          source /tmp/load_all.sh
+
+          # ===== 等待 OpenList 就绪 =====
+          echo "等待 OpenList 就绪..."
+          wait_openlist_ready || true
+
+          # ===== 初始化 =====
+          init_sync_state
+
+          # 单次修复数量上限（快速验证用）
+          export OPENLIST_MISSING_FIX_MAX="${FIX_TEST_MAX}"
+          # 跳过 initial sync 实际传输（debug 只验证修复方法: diff → 修复 → 持久化复核）
+          export OPENLIST_FIX_TEST_MODE=1
+
+          # ===== 按 input 从任务清单（task_engine.sh SYNC_TASK_REGISTRY）查表执行 =====
+          echo "=== 修复管线测试任务: ${FIX_TEST_TASK} (修复上限 ${OPENLIST_MISSING_FIX_MAX}) ==="
+          run_task_by_id "$FIX_TEST_TASK"
+          echo "=== 修复管线测试完成 (SYNC_FAILED=${SYNC_FAILED}) ==="
+
+      # ===== 修复优先: 全量积压清理（跳过传输，专攻缺失修复）=====
+      # 立项依据（2026-10-19 两轮生产日志实证）: 正常轮预算被 initial sync 吃掉，
+      #   修复管线排在最后 —— task1 一个任务积压 18121 个缺失，修复只轮到 24min
+      #   （上限 400 实际只跑 30 个），折叠还因临时目录互踩零落盘 3 个目录。
+      #   按正常轮的修复吞吐，积压永远清不完（长尾不收敛）。
+      # 机制: 复用修复管线测试的"跳过实际传输"路径（OPENLIST_FIX_TEST_MODE:
+      #   跳过 rclone sync 传输 → lsf diff 出缺失 → 目录折叠 + 逐文件修复 →
+      #   持久化复核），区别是跑**全量任务清单**（run_all_tasks）而非单任务，
+      #   且修复上限放开到入参 fix_test_max（默认 400/任务）。
+      # 用法: 不搬运新量、只清积压，与正常轮互补。建议积压期每天跑一轮
+      #   （预算 300min 跑满）；1d-skip 仍生效，已成功同步的任务会跳过，
+      #   要连它们一起修就勾 force_sync（注意: force_sync 会无视永久失败台账）。
+      - name: "🔧 修复优先: 全量积压清理（跳过传输）"
+        if: ${{ inputs.run_mode == '🔧 修复优先 · 全量积压清理（跳过传输）' }}
+        timeout-minutes: 330
+        env:
+          # 经 env 传参（string/number input 不内插 bash）
+          FIX_PRIORITY_MAX: ${{ inputs.fix_test_max || 400 }}
+        run: |
+          source /tmp/load_all.sh
+          echo "等待 OpenList 就绪..."
+          wait_openlist_ready || true
+          init_sync_state
+          # 跳过 initial sync 实际传输（只做 diff → 折叠 → 修复 → 持久化复核）
+          export OPENLIST_FIX_TEST_MODE=1
+          export OPENLIST_MISSING_FIX_MAX="${FIX_PRIORITY_MAX}"
+          # 预算锚点与正式同步同款（超时优雅收摊 + 平台硬顶闸），上限 320min
+          # 且同样按 job 剩余收敛（见同步 step 里同一段注释: 6h 是 job 级硬顶，
+          # 前置步骤耗时不算在「本 step 预算」里，需自己扣掉）。
+          _fp_budget=$(( 320 * 60 ))
+          _fp_hard=$(( 330 * 60 ))
+          if [ -n "${OL_JOB_START_EPOCH:-}" ]; then
+            _fp_elapsed=$(( $(date +%s) - OL_JOB_START_EPOCH ))
+            _fp_remain=$(( 360 * 60 - _fp_elapsed - 480 ))
+            [ "$_fp_remain" -lt 600 ] && _fp_remain=600
+            [ "$_fp_budget" -gt "$_fp_remain" ] && _fp_budget=$_fp_remain
+            [ "$_fp_hard" -gt "$_fp_remain" ] && _fp_hard=$_fp_remain
+            echo "修复优先: job 已用 ${_fp_elapsed}s，预算收敛为 $(( _fp_budget / 60 ))min"
+          fi
+          export OPENLIST_SYNC_BUDGET_SECONDS="$_fp_budget"
+          export OPENLIST_SYNC_DEADLINE_EPOCH=$(( $(date +%s) + OPENLIST_SYNC_BUDGET_SECONDS ))
+          export OPENLIST_STEP_HARD_LIMIT_EPOCH=$(( $(date +%s) + _fp_hard ))
+          export OPENLIST_STEP_TAIL_RESERVE_SECONDS="${OPENLIST_STEP_TAIL_RESERVE_SECONDS:-480}"
+          echo "=== 修复优先: 全量积压清理（单任务修复上限 ${OPENLIST_MISSING_FIX_MAX}）==="
+          run_all_tasks
+          echo "=== 修复优先轮修复成效: $(cat /tmp/ol_round_stats.env 2>/dev/null || echo '无统计数据') ==="
+          # 收尾持久化（公共收尾 step 只挂同步模式，修复记录须自行镜像+打包）
+          echo "镜像 sync_state → dropbox..."
+          rclone sync onedrive:/logs/sync_state dropbox:sync_state_mirror --create-empty-src-dirs 2>&1 | tail -2 || true
+          if backup_sync_state_to_dropbox; then
+            echo "marker 打包备份成功"
+          else
+            echo "⚠️ marker 打包备份未成功（不阻断收尾，持续失败需人工介入）"
+          fi
+          echo "=== 修复优先轮完成 (SYNC_FAILED=${SYNC_FAILED:-0}) ==="
+
+      - name: 初始化同步状态
+        if: ${{ inputs.run_mode == '' || inputs.run_mode == '同步' }}
+        run: |
+          source /tmp/load_all.sh
+          init_sync_state
+          # 同步任务在独立的 Actions step 中执行（每个 step 是独立 shell），
+          # 必须写入 GITHUB_ENV 才能在后续 step 中保留；否则 threshold 为空，
+          # 触发 `[: : integer expression expected` 错误。
+          echo "PROCESSED_FILES_LOG=$PROCESSED_FILES_LOG" >> "$GITHUB_ENV"
+          echo "=== 初始化已处理文件日志 ===" > "$PROCESSED_FILES_LOG"
+          echo "开始时间: $(date)" >> "$PROCESSED_FILES_LOG"
+          echo "==========================" >> "$PROCESSED_FILES_LOG"
+
+      # ===== 所有同步任务预览 + 执行 =====
+      # （任务清单/参数维护入口见上方"加载同步函数库"step 注释）
+      - name: 任务预览与全量同步
+        id: sync
+        # P2 优雅到站硬兜底: 预算正常时脚本会先优雅退出（success），
+        # 此超时只防"预算检查本身失效"的极端情况（330min < 6h job 上限，
+        # 给收尾/Persist/接力留出余量）
+        timeout-minutes: 330
+        if: ${{ inputs.run_mode == '' || inputs.run_mode == '同步' }}
+        env:
+          # 取值必须走 github.event.inputs（字符串上下文）: 用 inputs.skip_preview 时
+          # boolean false 会被 `||` 当成假值 → 永远落到兜底值，手动传 false 也会被跳过
+          # （与 session_hold 同一个坑，见其注释）。schedule 触发时为 null → 取兜底。
+          SKIP_PREVIEW: ${{ github.event.inputs.skip_preview || 'true' }}
+          # 预算（分钟）: 调短即可"快速取日志/结论"（完整一轮 5.5h → 如 60min），
+          # 生产跑量仍用默认 320。见下方 clamp 与 _budget_scaled 的说明。
+          SYNC_BUDGET_MIN: ${{ github.event.inputs.sync_budget_min || '320' }}
+          # 缓存刷新等待（默认 40）: 见入参说明
+          FS_REFRESH_SLEEP: ${{ github.event.inputs.fs_refresh_sleep || '40' }}
+        run: |
+          source /tmp/load_all.sh
+          # P0 趋势: 记录同步工作开始时间（收尾时算本轮历时）
+          trend_capture_start
+          # P2 优雅到站: 预算锚点 = 本 step 启动 + BUDGET_MIN
+          # 上限保护: 本 step timeout-minutes 是 330，预算给到 ≥330 会被超时硬杀
+          # （优雅到站就白设计了）⇒ 超过 320 一律按 320 执行并告警。
+          case "${SYNC_BUDGET_MIN}" in
+            ''|*[!0-9]*) echo "⚠️ sync_budget_min=[${SYNC_BUDGET_MIN}] 非正整数，按默认 320 执行"; SYNC_BUDGET_MIN=320 ;;
+          esac
+          if [ "${SYNC_BUDGET_MIN}" -gt 320 ]; then
+            echo "⚠️ sync_budget_min=${SYNC_BUDGET_MIN} 超过上限 320（step 超时 330min），按 320 执行"
+            SYNC_BUDGET_MIN=320
+          fi
+          # ===== 按 job 实际剩余收敛预算（2026-11-06 加）=====
+          # 6h 硬顶是 job 级；预算若从「本 step 开始」算，就把前置步骤耗时算漏了。
+          # run 42142711886 实测: job 06:32 → 前置 36min → 同步 322min → 收尾 5min
+          # = 363min，超出 6h 三分钟，job 在收尾之后被判 cancelled（这次收尾/Persist/
+          # 自续都跑完了，属侥幸；前置再慢 2 分钟就会砍在收尾里，丢 marker 打包与
+          # db 回传）。故取 min(用户预算, 6h − 已用 − 收尾预留)。
+          local_job_remain=""
+          if [ -n "${OL_JOB_START_EPOCH:-}" ]; then
+            _elapsed=$(( $(date +%s) - OL_JOB_START_EPOCH ))
+            # 360min 硬顶 − 8min 收尾预留
+            _job_remain=$(( 360 * 60 - _elapsed - 480 ))
+            [ "$_job_remain" -lt 600 ] && _job_remain=600
+            echo "job 已用 ${_elapsed}s，6h 硬顶下同步可用 ${_job_remain}s（已扣 480s 收尾预留）"
+            if [ $(( SYNC_BUDGET_MIN * 60 )) -gt "$_job_remain" ]; then
+              SYNC_BUDGET_MIN=$(( _job_remain / 60 ))
+              echo "⚠️ 同步预算按 6h job 硬顶收敛为 ${SYNC_BUDGET_MIN}min（前置步骤已占 ${_elapsed}s）"
+            fi
+            local_job_remain="$_job_remain"
+          else
+            echo "⚠️ 未记录 job 起始时刻（OL_JOB_START_EPOCH 为空），预算沿用 ${SYNC_BUDGET_MIN}min"
+          fi
+          export OPENLIST_SYNC_BUDGET_SECONDS=$(( SYNC_BUDGET_MIN * 60 ))
+          # 平台硬顶锚点（2026-09-23 病灶 D）: 本 step 的 timeout-minutes=330 是
+          # GitHub 侧的硬杀线，被杀 = conclusion=failure + 在途持久化复核成果白丢。
+          # 脚本此前只知道"预算 deadline"，而预算闸只拦"新开工作"，已经进入的
+          # 循环（折叠内循环 / 假成功 leftover 清理）在闸外无界 —— 实测两轮各溢出
+          # ~11min 撞硬顶（run 35717590337 / 35773926579）。故把硬顶也下传，
+          # 脚本据此在闸外长循环里做"距硬顶不足预留就强制停"，把收尾时间抢回来。
+          # 留 8min 给收尾（持久化复核 + marker 打包 + 通知 + 接力）。
+          # 同时受 job 剩余约束: 330min 的 step 超时在 6h job 硬顶前本就不可达
+          # （前置已占 36min ⇒ 实际只剩 324min），故取 min(330min, job 剩余)。
+          _hard=$(( 330 * 60 ))
+          if [ -n "$local_job_remain" ] && [ "$local_job_remain" -lt "$_hard" ]; then
+            _hard=$local_job_remain
+          fi
+          export OPENLIST_STEP_HARD_LIMIT_EPOCH=$(( $(date +%s) + _hard ))
+          export OPENLIST_STEP_TAIL_RESERVE_SECONDS="${OPENLIST_STEP_TAIL_RESERVE_SECONDS:-480}"
+          # 缓存刷新等待秒数（默认 40，与 input 默认一致；非正整数回落 40）
+          case "${FS_REFRESH_SLEEP}" in
+            ''|*[!0-9]*) FS_REFRESH_SLEEP=40 ;;
+          esac
+          export OPENLIST_FS_REFRESH_SLEEP="${FS_REFRESH_SLEEP}"
+          export OPENLIST_SYNC_DEADLINE_EPOCH=$(( $(date +%s) + OPENLIST_SYNC_BUDGET_SECONDS ))
+          echo "同步时间预算: ${SYNC_BUDGET_MIN}min（至 $(date -d "@$OPENLIST_SYNC_DEADLINE_EPOCH" '+%H:%M') UTC，超时优雅收摊）"
+
+          # 等待 OpenList 就绪（容器刚启动时如果尚未就绪会导致预览为空及无谓的同步重传）
+          echo "等待 OpenList 就绪..."
+          wait_openlist_ready || true
+
+          # 跳过预览通知（skip_preview=true，仅注册任务队列）:
+          # boolean input 也经 env 传参，与 restore_task 等同一注入面规范
+          if [ "${SKIP_PREVIEW:-false}" = "true" ]; then
+            echo "=== 跳过预览通知（skip_preview=true，仅注册任务队列）==="
+            # 仅注册模式: 不发预览通知，但把全部任务（含源端大小）注册进进度队列，
+            # 否则任务随 progress_task_begin 逐个注册，进度消息的"总任务"会从 3 之类的小数字慢慢涨
+            TASK_REGISTER_ONLY=1 run_all_tasks
+          else
+            echo "=== 发送任务预览通知 ==="
+            TASK_PREVIEW_ONLY=1 run_all_tasks
+            flush_task_preview
+            echo "=== 所有任务预览通知已发送 ==="
+          fi
+          # P0 趋势: 预览完成后把全量"未传量"落文件（收尾趋势通知的剩余口径；
+          # skip_preview=true 时无预览数据，本轮剩余记为未知）
+          trend_capture_remaining
+          # 每轮必报 5 项: 预览 map 只在本 shell 可见，必须此刻落盘
+          round_report_capture
+          # 注册完成后立即刷新，让"总任务"在同步开始前就是全量
+          progress_reload
+
+          echo "=== 开始同步所有任务 ==="
+          run_all_tasks
+          if [ "${SYNC_TIME_EXHAUSTED:-0}" = "1" ]; then
+            echo "=== 时间预算用尽，优雅收摊（剩余任务由下轮接力，marker/游标已持久化）==="
+          else
+            echo "=== 所有任务同步完成 ==="
+          fi
+
+      - name: 收尾与清理
+        # always(): 大任务（如 task0 的 226GiB）常态撞 6h job 上限被取消，
+        # 本 run 已完成的 marker/processed log 收尾不能丢——run 31954162437
+        # 实测取消后 always() step（Persist）仍会执行，此处同理
+        if: ${{ always() && (inputs.run_mode == '' || inputs.run_mode == '同步') }}
+        run: |
+          # 环境未就绪（前置 step 失败，函数库没落到 /tmp）时直接退出: 否则
+          # source 报 "No such file or directory" 并把 step 打成 failure，
+          # 把真正的失败原因压在下面（run 34685067684 已实际发生一次）
+          if [ "${OL_ENV_READY:-0}" != "1" ]; then
+            echo "环境未就绪（OL_ENV_READY!=1），跳过收尾。真实失败原因见上方 step"
+            exit 0
+          fi
+          source /tmp/load_all.sh
+
+          # 本轮修复成效（跨任务累计，见 file_fix_pipeline.sh _ol_round_stats_bump）
+          # 收尾必须自己说出来: run #12616 结论 success，实际 394 次修复全败、
+          # 5 小时零产出 —— 不打印就只能在 5 万行日志里翻。
+          ROUND_FIXED_OK=0
+          ROUND_MISSING=0
+          ROUND_REUSED=0
+          if [ -f /tmp/ol_round_stats.env ]; then . /tmp/ol_round_stats.env; fi
+          [[ "$ROUND_FIXED_OK" =~ ^[0-9]+$ ]] || ROUND_FIXED_OK=0
+          [[ "$ROUND_MISSING" =~ ^[0-9]+$ ]] || ROUND_MISSING=0
+          [[ "$ROUND_REUSED" =~ ^[0-9]+$ ]] || ROUND_REUSED=0
+          # ===== 沿用计数换真源（2026-11-16，run 43774563232 实证）=====
+          # ROUND_FIXED_OK 来自 fix_list 条目数，但 fix_list 同时含「沿用上轮」条目；
+          # 「沿用」原本只有 ROUND_REUSED_TOTAL 这个 shell 变量计数，而并行同步对的
+          # 修复管线在 worker 子 shell 里跑 ⇒ 自增回不到父进程 ⇒ 收尾读到残值。
+          # 现场: 日志「♻ 沿用上轮修复」1049 行，收尾报「沿用上轮 7」⇒
+          # 「新落盘 = 1045 − 7 = 1038」，而同轮「✅ 修复成功 ·」实际 0 行。
+          # 假数把「修复管线零产出」告警顶掉、让复盘误判每轮修好一千个文件。
+          # 修法: 沿用事件已改为同步写事件日志（REUSED|文件|），事件日志 append 到
+          # /tmp 文件、父子进程可见 ⇒ 以事件日志计数为准；变量残值只在事件日志
+          # 缺失（旧版本 run）时兜底。
+          if [ -f /tmp/ol_fix_events.log ]; then
+            # 按**文件名去重**（第二列）: 同一文件可能被多个子目录/重试路径
+            # 重复记 REUSED，未去重会虚高到超过「成功」总数（见下方口径说明）。
+            _round_reused_ev=$(grep '^REUSED|' /tmp/ol_fix_events.log 2>/dev/null \
+              | cut -d'|' -f2 | sort -u | wc -l | tr -d ' ')
+            [[ "$_round_reused_ev" =~ ^[0-9]+$ ]] || _round_reused_ev=0
+            if [ "$_round_reused_ev" -gt 0 ] || [ "$ROUND_REUSED" -eq 0 ]; then
+              ROUND_REUSED=$_round_reused_ev
+            fi
+          fi
+          # 新落盘 = 成功 - 沿用上轮: 沿用条目是上轮成果，不算本轮产出。
+          # 不拆开的话"本轮零产出"永远查不出来 —— run 34752801560 报成功 183，
+          # 其中 183 全是沿用上轮，本轮真实落盘 0，而告警判据被这个数顶掉。
+          # ⚠️ 两侧必须同口径（2026-11-25 修，actions1 run 45284470201 实证）:
+          #   ROUND_FIXED_OK 来自 fix_list 且已 `unique_by(.original)` **按文件去重**，
+          #   而上面的 REUSED 计数原先是 `grep -c '^REUSED|'` **未去重** ⇒ 同一文件
+          #   被多个子目录/重试路径重复记 REUSED 时计数虚高。现场:
+          #   「成功 1189（沿用上轮 1225）」——沿用比成功还大，在
+          #   fix_list = 新落盘 ∪ 沿用 的口径下逻辑上不可能；相减为负被钳成 0，
+          #   于是「新落盘 0」恒成立、真实产出（同轮 `✅ 修复成功` 8 行）被吞掉。
+          #   改为按文件名（第二列）去重后再减。
+          # ⚠️ 口径变更后不得再相减（2026-11-25，run 45623471576 实证）:
+          #   _sync_accumulate_fixed_results 已在入账前**按 original 剔除沿用条目**，
+          #   所以 ROUND_FIXED_OK 现在本身就是「新落盘」口径；再减一次 ROUND_REUSED
+          #   会得到 13−568 → 钳成 0，并让「成功 13（沿用 568）」看起来自相矛盾
+          #   （沿用 568 > 成功 13）。直接取 ROUND_FIXED_OK 即新落盘数。
+          ROUND_FIXED_NEW=$ROUND_FIXED_OK
+          # 缺失数同口径换真源（2026-11-25，run 45473411880 实证「缺失 9」vs 同轮
+          # 修复 1053）: SYNC_MISSING_TOTAL_RUN 是进程内累计，并行 worker 子 shell 的
+          #   值回不到收尾 ⇒ 以事件日志 MISSING 行数（按文件名去重）为准，变量值兜底。
+          if [ -f /tmp/ol_fix_events.log ]; then
+            _round_missing_ev=$(grep '^MISSING|' /tmp/ol_fix_events.log 2>/dev/null               | cut -d'|' -f2 | sort -u | wc -l | tr -d ' ')
+            [[ "$_round_missing_ev" =~ ^[0-9]+$ ]] || _round_missing_ev=0
+            if [ "$_round_missing_ev" -gt 0 ]; then
+              ROUND_MISSING=$_round_missing_ev
+            fi
+          fi
+          ROUND_FAILED=$(( ROUND_MISSING - ROUND_FIXED_OK ))
+          [ "$ROUND_FAILED" -lt 0 ] && ROUND_FAILED=0
+          echo "本轮修复成效: 成功 ${ROUND_FIXED_OK}（新落盘 ${ROUND_FIXED_NEW} · 沿用上轮 ${ROUND_REUSED}） · 缺失 ${ROUND_MISSING} · 未修复 ${ROUND_FAILED}"
+          if [ "$ROUND_MISSING" -gt 0 ] && [ "$ROUND_FIXED_NEW" -eq 0 ]; then
+            # 口径必须写清（2026-09-15 修）: 本判据只看**修复管线**（逐文件 + 目录折叠），
+            # 批次/直传路径的落盘不在统计内。run 34920298417 就出现"告警说没有任何数据
+            # 落盘，而同一轮另有 51 个文件经批次路径真实落盘"的误导 —— 会让接手方
+            # 误判后端已死。故明确口径并指向整轮真值来源。
+            # ★ 再区分「没尝试」与「试了没成」（2026-11-13 加，run 43369585203 实证）:
+            #   该轮 20 分钟预算，收尾打「本轮修复成效: 成功 0 · 缺失 21 · 未修复 21」
+            #   与「修复管线: 尝试 0 · 失败 0」——**一次都没尝试**，是预算在轮初就把
+            #   修复机会让掉了。旧判据只按 MISSING>0 && NEW==0 就报 🚨 并把
+            #   「后端写不进/驱动失效」放最前，把"预算所限"误报成故障。
+            #   现按事件日志的 ATTEMPT 计数分流: 0 次 → 📋 预算/轮次所限（顺延下轮）；
+            #   >0 次 → 才是真的"试过但没修成"，保留 🚨。
+            _fx_att=0
+            if [ -f /tmp/ol_fix_events.log ]; then
+              _fx_att=$(grep -c '^ATTEMPT|' /tmp/ol_fix_events.log || true)
+            fi
+            [[ "$_fx_att" =~ ^[0-9]+$ ]] || _fx_att=0
+            if [ "$_fx_att" -eq 0 ]; then
+              echo "📋 修复管线本轮未尝试: 缺失 ${ROUND_MISSING} 个文件，但修复管线一次也没进入（预算/轮次未让出机会 ⇒ 顺延下轮）—— 非后端故障，不要据此判死"
+            else
+              echo "🚨 修复管线零新增落盘: ${ROUND_MISSING} 个缺失文件本轮未修复成功（成功数 ${ROUND_FIXED_OK} 中 ${ROUND_REUSED} 个是沿用上轮成果）（典型成因: 后端写不进/驱动失效/预算将尽）—— 口径仅覆盖修复管线，批次与直传路径的落盘不计入；整轮是否零落盘请看 trend 与 truth-check"
+            fi
+          fi
+
+          # ===== 修复管线事件统计（2026-09-16 加）: 回答"文件到底修不修得成功" =====
+          # 数据源是修复管线**即时 append** 的事件日志（/tmp/ol_fix_events.log，见
+          # file_fix_pipeline.sh 的 `_fix_event`）。为什么用文件而不是全局计数: 并行模式
+          # （pair_parallel / subdir_parallel）的 worker 是**子 shell**，全局计数的修改
+          # 回不到父进程 —— 那样统计在并行下会静默失真（与 trend_record_transferred 同思路）。
+          # 口径（与文档 §12 一致）:
+          #   成功率 = 新落盘 /(新落盘 + 未修复)，按文件去重、不含"沿用上轮"；
+          #   **方法耗尽单列**（4 种方法 × 原目录与兜底目录全试过仍失败 = 永久性失败，
+          #   这才是"同步永远完不成"的真实风险来源）；DEFERRED 是"轮数/预算耗尽没轮到"，
+          #   语义不同、不与方法耗尽混算。
+          FIX_ATTEMPT=0; FIX_FAIL=0; FIX_EXHAUSTED=0; FIX_DEFERRED=0; FIX_REUSED=0; FIX_OK=0
+          if [ -f /tmp/ol_fix_events.log ]; then
+            FIX_ATTEMPT=$(grep -c '^ATTEMPT|' /tmp/ol_fix_events.log || true)
+            FIX_FAIL=$(grep -c '^FAIL|' /tmp/ol_fix_events.log || true)
+            FIX_EXHAUSTED=$(grep -c '^EXHAUSTED|' /tmp/ol_fix_events.log || true)
+            FIX_DEFERRED=$(grep -c '^DEFERRED|' /tmp/ol_fix_events.log || true)
+            # 沿用按**文件名去重**（同上方收尾口径，2026-11-25 修）:
+            #   未去重时同一文件被多个子目录/重试路径重复记 REUSED ⇒ 虚高。
+            FIX_REUSED=$(grep '^REUSED|' /tmp/ol_fix_events.log 2>/dev/null \
+              | cut -d'|' -f2 | sort -u | wc -l | tr -d ' ')
+            # 本轮**真新落盘**（2026-11-16 加）: 事件日志里 ATTEMPT 成功才算。
+            # ROUND_FIXED_NEW（fix_list 条目 − 沿用）不能当真新落盘用: fix_list
+            # 条目 = 新落盘 + 沿用，而沿用的变量计数在并行下残缺（见上方注释），
+            # 曾把「真新落盘 0」算成「新落盘 1038」（run 43774563232）。
+            FIX_OK=$(( FIX_ATTEMPT - FIX_FAIL ))
+            [ "$FIX_OK" -lt 0 ] && FIX_OK=0
+          fi
+          [[ "$FIX_ATTEMPT" =~ ^[0-9]+$ ]] || FIX_ATTEMPT=0
+          [[ "$FIX_FAIL" =~ ^[0-9]+$ ]] || FIX_FAIL=0
+          [[ "$FIX_EXHAUSTED" =~ ^[0-9]+$ ]] || FIX_EXHAUSTED=0
+          [[ "$FIX_DEFERRED" =~ ^[0-9]+$ ]] || FIX_DEFERRED=0
+          [[ "$FIX_REUSED" =~ ^[0-9]+$ ]] || FIX_REUSED=0
+          [[ "$FIX_OK" =~ ^[0-9]+$ ]] || FIX_OK=0
+          FIX_DENOM=$(( ROUND_FIXED_NEW + ROUND_FAILED ))
+          FIX_RATE=0
+          # 分母为 0 时没有可评估的修复成效，不能默认报 100%（run 41750655316
+          # 实证: 在途 worker 被硬顶截断、修复统计没回传，收尾却打印
+          # 「成功率 100%（新落盘 0/0）」，把零产出轮伪装成全绿）。
+          if [ "$FIX_DENOM" -eq 0 ]; then
+            echo "修复管线: 尝试 ${FIX_ATTEMPT} · 失败 ${FIX_FAIL}（其中方法耗尽 ${FIX_EXHAUSTED} · 顺延下轮 ${FIX_DEFERRED}） · 无可评估成效（新落盘 0/0；本轮未产生修复统计，见上方同步对截断告警）"
+          else
+            FIX_RATE=$(( ROUND_FIXED_NEW * 100 / FIX_DENOM ))
+            echo "修复管线: 尝试 ${FIX_ATTEMPT} · 失败 ${FIX_FAIL}（其中方法耗尽 ${FIX_EXHAUSTED} · 顺延下轮 ${FIX_DEFERRED}） · 成功率 ${FIX_RATE}%（新落盘 ${ROUND_FIXED_NEW}/${FIX_DENOM}；事件口径: 真新落盘 ${FIX_OK} · 沿用 ${FIX_REUSED}）"
+          fi
+          if [ "${FIX_EXHAUSTED:-0}" -gt 0 ]; then
+            echo "🚨 ${FIX_EXHAUSTED} 个文件用尽全部修复方法仍未落盘（永久性失败）—— 这类文件不会被后续轮次自动修好，需人工看 fail_list 的原因（文件路径见 /tmp/ol_fix_events.log 的 EXHAUSTED 行）"
+            grep '^EXHAUSTED|' /tmp/ol_fix_events.log 2>/dev/null | head -5 | cut -c1-200 || true
+          elif [ "$FIX_DENOM" -gt 0 ] && [ "$FIX_RATE" -lt "${OPENLIST_FIX_RATE_WARN_PCT:-50}" ]; then
+            # ⚠️ 口径警示（run 42240519035 实测 16% 误报）: ROUND_FAILED 里混着
+            # **预算耗尽没轮到**的顺延项（同一轮日志有「修复管线预算将尽 → 剩余
+            # 387/395 个文件交下轮接力」），它们不是失败 —— 该轮 方法耗尽=0、
+            # 失败=0、探针反证 4 次全部正确放行。判读顺序: 先看上方「方法耗尽/
+            # 顺延下轮」，只有 方法耗尽>0 或 FIX_FAIL 高才代表后端拒收；
+            # 低成功率 + 零方法耗尽 = 大概率只是没轮到，勿按后端故障排查。
+            echo "⚠️ 修复成功率偏低（${FIX_RATE}% < ${OPENLIST_FIX_RATE_WARN_PCT:-50}%）: 本轮新落盘 ${ROUND_FIXED_NEW} / 需修 ${FIX_DENOM} —— 注意: 分母含预算耗尽顺延项（见上方「交下轮接力」行数），零方法耗尽时勿判后端故障；真失败看 fail_list 原因分布（可用 openlist-diag 的 big_mb 阶梯排查落盘形态）"
+          fi
+
+          actual_entries=0
+          total_lines=0
+
+          # 标记全局进度通知为最终完成状态
+          progress_finalize
+
+          if [ -f "processed_videos.log" ]; then
+            total_lines=$(wc -l < "processed_videos.log" 2>/dev/null || echo 0)
+            actual_entries=$((total_lines - 3))
+            echo "==========================" >> "processed_videos.log"
+            echo "结束时间: $(date)" >> "processed_videos.log"
+            echo "=== 所有同步任务完成 ===" >> "processed_videos.log"
+
+            if [ "$actual_entries" -gt 0 ]; then
+              REMOTE_PROC_LOG="onedrive:/logs/processed/processed_videos_$(date +%Y%m%d_%H%M%S).log"
+              timeout 180 rclone copyto "processed_videos.log" "$REMOTE_PROC_LOG" || true
+            fi
+
+            rm -f "processed_videos.log" 2>/dev/null || true
+          fi
+
+          # 镜像同步状态标记到 Dropbox（marker 是修复文件还原链路的唯一索引，
+          # 与源端同在 OneDrive —— OneDrive 整体故障时灾难恢复需要外置副本）
+          # ⚠️ 必须带 timeout（2026-11-13 加，run 43267803971 实证）:
+          #   本 step 是 always()，一旦某次网络调用无限挂起，**后面的 Persist（DB
+          #   回传）与「自续触发」都不会执行**。该轮就是这样死的: step 22 在 00:17
+          #   正常结束（279min，预算内），step 23 却从 00:17 挂到 01:40 被平台 6h
+          #   硬杀 —— Persist 与接力全丢，只能等 3h cron 补位。
+          #   注意 `|| true` 只能挡"失败"，挡不住"卡住"。
+          echo "镜像 sync_state → dropbox..."
+          timeout 600 rclone sync onedrive:/logs/sync_state dropbox:sync_state_mirror --create-empty-src-dirs 2>&1 | tail -2 || echo "⚠️ sync_state 镜像超时/失败（不阻断收尾）"
+          # 计数必须标明是否被截断（2026-11-25 修）: 原先直接 `timeout 120 rclone lsf | wc -l`
+          #   —— 超时时 lsf 被 kill，wc 照样输出**部分**行数且无任何提示。实测该行报
+          #   「851 个文件」而两侧全量实为 852，读日志的人会误判镜像丢了几百个 marker
+          #   （marker 是还原链路的唯一索引，这种误判代价很高）。改为先判 rc=124。
+          # 不能用 "$(timeout ... | wc -l)" 后看 PIPESTATUS：命令替换里那是赋值语句的 0，
+          # 124 分支永远不命中（实测 ps0=[0]），截断计数被当精确值打印。
+          timeout 120 rclone lsf dropbox:sync_state_mirror > /tmp/ss_mirror_list.txt 2>/dev/null || _ss_rc=$?
+          _ss_rc=${_ss_rc:-0}
+          _ss_cnt=$(wc -l < /tmp/ss_mirror_list.txt 2>/dev/null | tr -d ' ')
+          rm -f /tmp/ss_mirror_list.txt
+          if [ "$_ss_rc" = "124" ]; then
+            echo "sync_state 镜像完成: ≥${_ss_cnt} 个文件（列举超时 120s 被截断，非全量计数；镜像本身由上面的 sync 决定）"
+          else
+            echo "sync_state 镜像完成: ${_ss_cnt} 个文件"
+          fi
+
+          # ⚠️ 镜像是 sync（**删除会传播**），源端 marker 被删/被清空时副本会一起没，
+          # 挡不住"OneDrive 上的数据没了" ⇒ 另做一份**打包归档**（只增不删、带保留期）。
+          # 短哈希不可逆 ⇒ 丢 marker = 短哈希目录里的文件只剩密文名、无法自愈回原路径，
+          # 这是这条兜底链路唯一无法自愈的单点（详见 §13）。
+          echo "打包备份 sync_state → dropbox..."
+          # 有界执行（2026-11-13 加）: 这些是 shell 函数，`timeout` 只能包外部命令，
+          #   故用「后台 + 轮询 + 超时 kill」。收尾 step 是 always()，这里一旦挂住，
+          #   Persist 与自续触发都不会跑（run 43267803971 就是这么丢掉接力的）。
+          _run_bounded() {  # $1=秒数 $2=标签，其余=要执行的命令
+            local _secs="$1" _label="$2"; shift 2
+            ( "$@" ) & local _pid=$!
+            local _i=0
+            while kill -0 "$_pid" 2>/dev/null; do
+              if [ "$_i" -ge "$_secs" ]; then
+                kill -9 "$_pid" 2>/dev/null || true
+                echo "⚠️ ${_label} 超过 ${_secs}s → 强制终止（不阻断收尾）"
+                return 124
+              fi
+              sleep 2; _i=$((_i + 2))
+            done
+            wait "$_pid"
+          }
+          if _run_bounded 900 "marker 打包备份" backup_sync_state_to_dropbox; then
+            echo "marker 打包备份成功"
+          else
+            echo "⚠️ marker 打包备份未成功/超时（不阻断收尾，见上方原因；持续失败需人工介入）"
+          fi
+
+          # P0 趋势: 追加本轮 {历时/净传/剩余} 到 trend.jsonl 并回传，
+          # 发送 "📈 同步趋势" 通知（近 5 轮速率 + 剩余 + 预计清零时间）。
+          # 放在 always() 收尾里: 被 6h 上限取消的 run 也计入趋势，不丢样本
+          # 同样加界: 趋势要读远端 trend.jsonl + 发 Telegram，任一卡住都会拖死收尾
+          # 每轮必报 5 项: 先归类当轮错误，再汇总五段（只读，不写源端）
+          round_report_classify_errors _sync_*.log 2>/dev/null || true
+          round_report_collect 2>/dev/null || true
+          _run_bounded 600 "趋势记录与通知" trend_record_and_notify "${{ github.run_id }}" "${{ github.event_name }}" \
+            || echo "⚠️ 趋势记录/通知超时或失败（不阻断收尾）"
+
+          rm -f /tmp/*.sh /tmp/*.py /tmp/*.jq 2>/dev/null || true
+          # P4: 按同步 step 实际结论分流收场消息——旧版无条件打印
+          # "所有同步任务完成！"，被取消/失败的 run 也这么报，误导排查
+          if [ "${{ steps.sync.conclusion }}" = "success" ]; then
+            echo "所有同步任务完成！"
+          else
+            echo "本轮同步未完整收场（conclusion=${{ steps.sync.conclusion }}），状态已持久化，下轮接力继续"
+          fi
+
+      # ===== 会话保持 + 数据库周期热备回传 =====
+      # 原为纯 sleep 300m；runner 被强杀（VM 销毁/取消超时）时 Finalize 的
+      # 回传来不及执行，改为每 5 分钟做一次一致性快照并回传变化的 db，
+      # 强杀丢失窗口从 5 小时压缩到 ≤5 分钟。
+      # 快照用 SQLite backup API（在线、逻辑一致），不直接拷 data.db 文件
+      # （容器运行中直接拷可能捕获到撕裂状态）。
+      # session_hold=false（全量冲刺期）时整个 step 跳过: 同步结束立即走
+      # Persist 回传收摊，6h 窗口全部让给同步；代价是强杀丢失窗口回到
+      # "自上次 Persist 起"（冲刺期通常 ≤6h，可接受）
+      - name: 会话保持与数据库周期热备
+        # 注意: 开关判断不能用 `inputs.session_hold != false` —— schedule 触发时
+        # inputs.* 为空串，GitHub 松比较下 '' == false 成立，该条件恒为 false，
+        # 本 step 在所有定时运行里都是 skipped（run #12613~#12618 已确认）。
+        # 改用 github.event.inputs（字符串上下文，未触发时为 null）经 env 取默认
+        # 值，再由 bash 字符串比较决定是否执行。
+        if: ${{ inputs.run_mode == '' || inputs.run_mode == '同步' }}
+        env:
+          # 兜底值必须与输入默认（false）一致: schedule 触发时 inputs.* 为空串，
+          # 这里取 'true' 会让所有定时轮在同步 step 一旦以 success 收场时真去
+          # hold 5h（冲刺期窗口应全给同步）——冲刺期结束、需要会话保持时再手动开。
+          SESSION_HOLD: ${{ github.event.inputs.session_hold || 'false' }}
+        run: |
+          if [ "${SESSION_HOLD:-true}" != "true" ]; then
+            echo "session_hold=false，跳过会话保持（同步结束立即回传收摊，6h 窗口全部让给同步）"
+            exit 0
+          fi
+          LAST_MD5="${OPENLIST_DB_MD5_PULL:-none}"
+          # 先立即回传一次再进入周期循环: 6h 上限会在 sleep 期间取消本 step，
+          # 若把首次快照放在 sleep 之后，凭据就永远等不到落盘（run 47747733192 即此情形）。
+          _hold_round() {
+            # 只做快照与回传，不 sleep —— 首次调用必须立刻落盘
+            # 容器运行中的在线一致性快照（root 属主，用 sudo 读）
+            if sudo python3 -c "import sqlite3; src=sqlite3.connect('file:/opt/openlist-data/data.db?mode=ro', uri=True); dst=sqlite3.connect('/tmp/data.db.snapshot'); src.backup(dst); dst.close(); src.close()" 2>/dev/null; then
+              # 快照是 root 产出、随后由 runner 身份的 rclone 上传，显式放开读权限
+              sudo chmod 644 /tmp/data.db.snapshot 2>/dev/null || true
+              NEW_MD5=$(md5sum /tmp/data.db.snapshot 2>/dev/null | awk '{print $1}' || echo "")
+              if [ -n "$NEW_MD5" ] && [ "$NEW_MD5" != "$LAST_MD5" ]; then
+                if rclone copyto /tmp/data.db.snapshot dropbox:self-hosted/openlist/data/data.db; then
+                  LAST_MD5="$NEW_MD5"
+                  echo "[$(date -u +'%H:%M:%SZ')] db 已变化，热备回传完成 ($NEW_MD5)"
+                else
+                  echo "[$(date -u +'%H:%M:%SZ')] ⚠️ 热备回传失败，下轮重试"
+                fi
+              fi
+            fi
+          }
+          _hold_round
+          for _ in $(seq 1 59); do
+            sleep 300
+            _hold_round
+          done
+          docker stop openlist
+
+      # ===== 数据库回传（所有模式 + 失败/取消也执行）=====
+      # 停容器（幂等）→ SQLite 干净关闭、-wal/-shm 由 SQLite 自行清理/合并
+      # → 整目录 rclone sync 镜像回传（未变化的 db 跳过，防止并发场景覆盖）。
+      # if: always() 保证同步步骤失败/手动取消时，会话内的配置变更也能回传
+      # （runner 被强杀除外——该场景由上一步的周期热备兜底）。
+      - name: "Persist: openlist 数据库回传"
+        if: ${{ always() }}
+        run: |
+          docker stop openlist 2>/dev/null || true
+          CUR_MD5=$(md5sum /opt/openlist-data/data.db 2>/dev/null | awk '{print $1}')
+          CUR_MD5="${CUR_MD5:-none}"
+          if [ "$CUR_MD5" = "${OPENLIST_DB_MD5_PULL:-none}" ]; then
+            echo "db 未变化（${CUR_MD5}），跳过回传"
+          else
+            echo "db 已变化（${OPENLIST_DB_MD5_PULL:-none} → ${CUR_MD5}），sync 回传..."
+            # 排除 -wal/-shm/-journal 后 sync 镜像（本地为权威副本）
+            rclone sync /opt/openlist-data dropbox:self-hosted/openlist/data \
+              --exclude "data.db-wal" --exclude "data.db-shm" --exclude "data.db-journal" \
+              --exclude "log/**" --exclude "temp/**"
+            # sync 的 exclude 不会删远端对应文件，显式清理可能残留的撕裂源
+            rclone delete dropbox:self-hosted/openlist/data \
+              --include "data.db-wal" --include "data.db-shm" --include "data.db-journal" 2>/dev/null || true
+            echo "回传完成: $(rclone lsl dropbox:self-hosted/openlist/data 2>/dev/null | grep -c .) 个文件"
+          fi
+
+      # ===== 自续触发（P2 接力机制）=====
+      # 背景: GitHub 对高频 cron 限流严重（*/5 实测曾 4.5h 零触发），"常驻
+      # 队列"假设不成立 → 改为本轮收场后立即 dispatch 下一轮，cron 只做兜底。
+      # workflow_dispatch 是 GITHUB_TOKEN 能触发新 run 的两种例外事件之一，
+      # 已在 job permissions 里给 actions:write。
+      # 三道护栏:
+      #   1. 仅同步模式且 self_retrigger 开启（调试/还原/关闭即完全静止）
+      #   2. 人工取消不打架: 同步 step 被 cancel 且 job 未到 6h 上限
+      #      （<5h50m）→ 判定为人工取消，不接力
+      #   3. 防堆积: 已有排队/等待中的运行则不重复触发
+      # ===== 基础设施失败告警（2026-11-26 加）=====
+      # 为什么必须有（run 45651997160 / 45727347379 实证）:
+      #   apt 安装步骤 404 失败 ⇒ 「加载函数库/同步」全部 skipped ⇒ 整轮零产出。
+      #   而「自续触发」在 OL_ENV_READY!=1 时**按设计不接力**（防「失败→接力→再失败」
+      #   空转），cron 兜底也迟迟没补上 —— 结果**停摆 8 小时无人知晓**
+      #   （marker 从 02:19 一直停到 10:39 人工发现）。
+      #   静默失败是最贵的一类故障: 系统看起来「没在跑」和「跑挂了」在通知上没区别。
+      # 判据: OL_ENV_READY != 1（前置步骤没跑到「加载同步函数库」）⇒ 环境根本没起来，
+      #   这不是业务失败、而是基础设施失败，必须让人知道，否则接力链断了没人补。
+      # 档位: alert（需人工处理，无回落）；与环境就绪时的正常收尾通知互斥，不会重复。
+      - name: "Notify: 环境未就绪告警"
+        if: ${{ always() && (inputs.run_mode == '' || inputs.run_mode == '同步') }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_BOT_TOKEN_ALERT: ${{ secrets.TELEGRAM_BOT_TOKEN_ALERT }}
+          TELEGRAM_CHAT_ID_ALERT: ${{ secrets.TELEGRAM_CHAT_ID_ALERT }}
+          TG_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "${OL_ENV_READY:-0}" = "1" ]; then
+            echo "环境就绪（OL_ENV_READY=1），无需告警"
+            exit 0
+          fi
+          if [ -z "${TELEGRAM_BOT_TOKEN_ALERT:-}" ] || [ -z "${TELEGRAM_CHAT_ID_ALERT:-}" ]; then
+            echo "::warning::未配置告警 bot 凭据，跳过环境未就绪告警"
+            exit 0
+          fi
+          source "$GITHUB_WORKSPACE/.github/scripts/telegram/tg_notify.sh"
+          msg=""
+          tg_add_title msg "🚨 同步环境未就绪"
+          tg_add_kv msg "结论" "前置步骤失败，本轮同步未启动、零产出；且按设计不自续接力，需人工处理"
+          tg_add_kv msg "影响" "本轮没有任何文件被同步；接力链已停，直到下一次 cron 或人工触发"
+          tg_add_kv msg "常见成因" "apt 安装 404 / 容器未就绪 / 隧道异常 / 凭据缺失"
+          tg_add_note msg "处理完前置失败后手动触发一轮即可恢复；若反复出现请检查 runner 镜像与上游仓库同步状态"
+          tg_add_footer msg
+          send_tg "$msg" alert || echo "::warning::环境未就绪告警发送失败"
+
+      - name: 自续触发（下轮接力）
+        # 同「会话保持」step: 开关判断从 `inputs.self_retrigger != false`
+        # （schedule 下恒 false → 定时运行从未接接过力）改为 env 默认值 +
+        # bash 字符串比较。
+        if: ${{ always() && (inputs.run_mode == '' || inputs.run_mode == '同步') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SELF_RETRIGGER: ${{ github.event.inputs.self_retrigger || 'true' }}
+          # 不注入 TG_RUN_STARTED_AT：平台无 github.run_started_at 上下文，注入恒为空串；
+          # run_elapsed_seconds 直接走 /proc/1 兜底（见 .github/scripts/lib/run_elapsed.sh）
+        run: |
+          set -e
+          source "$GITHUB_WORKSPACE/.github/scripts/lib/run_elapsed.sh"
+          # 环境未就绪时不接力: 否则基础设施一挂，就会以「失败 → 接力 → 再失败」
+          # 的节奏持续空转（run 34685067684 在 install 步骤已失败，本 step 仍
+          # dispatch 了下一轮）。先修前置 step，再让接力恢复。
+          if [ "${OL_ENV_READY:-0}" != "1" ]; then
+            echo "环境未就绪（OL_ENV_READY!=1），不接力。请先修复前置 step 的失败"
+            exit 0
+          fi
+          if [ "${SELF_RETRIGGER:-true}" != "true" ]; then
+            echo "self_retrigger=false，不接力（完全静止）"
+            exit 0
+          fi
+          REPO="${{ github.repository }}"
+          SYNC_CONCLUSION="${{ steps.sync.conclusion }}"
+          # ⚠️ 不要用 ${{ github.run_started_at }} 做算术：该表达式上下文已被平台移除
+          # （展开成空串 → date -d "" 退化成"北京时间当天零点"），下面这道护栏会变成
+          # "现在是不是 05:50 之前"而不是"本轮跑了多久"。
+          ELAPSED=$(run_elapsed_seconds)
+
+          # 护栏2: 人工取消不接力（6h 上限的取消表现为 elapsed ≈ 21600s）
+          if [ "$SYNC_CONCLUSION" = "cancelled" ] && [ "$ELAPSED" -lt 21000 ]; then
+            echo "同步 step 被取消且运行仅 $((ELAPSED / 60))min，判定为人工取消，不接力"
+            exit 0
+          fi
+
+          # 护栏3: 已有排队/等待中的运行则不重复触发（cron 仍会创建排队）。
+          # 语义辨析（2026-10-21）: 这不是 bug —— concurrency 单例组内恒最多
+          # 1 running + 1 pending，pending 存在 = 跑完必然无缝接棒，此时再 dispatch
+          # 只是顶掉那个 pending（无增益）。接力真正的价值是 cron 失灵时补位，
+          # 那时没有 pending，本护栏自然放行。
+          PENDING=$(gh run list -R "$REPO" --workflow=openlist.yml --limit 30 --json status \
+            | jq '[.[] | select(.status == "queued" or .status == "waiting" or .status == "pending")] | length')
+          if [ "${PENDING:-0}" -gt 0 ]; then
+            echo "已有 ${PENDING} 个排队/等待中的运行（concurrency 组内 pending 必然接棒），跳过接力"
+            exit 0
+          fi
+
+          gh workflow run openlist.yml -R "$REPO"
+          echo "✅ 已触发下一轮接力（本轮 conclusion=${SYNC_CONCLUSION:-unknown}，运行 $((ELAPSED / 60))min）"

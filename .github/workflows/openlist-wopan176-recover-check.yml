@@ -1,0 +1,86 @@
+# wopan176 恢复验证（2026-12-08）
+#
+# 背景: wopan176 曾 100% 满导致 wopan176Crypt 7 对被熔断；用户已清理出容量。
+# 本 workflow 只做**只读 + 1 MiB 探针**，验证三件事，不碰生产同步:
+#   1. wopan176 的 access_token 是否还能用（失效时 OpenList 会用 refresh_token 自动刷新并持久化）；
+#   2. 云端配额是否真的腾出空间；
+#   3. wopan176Crypt 是否真的能写入（1 MiB 探针 + 落盘字节精确比对）。
+#
+# 为什么独立: 用户要求测试验证不得直接改生产端；探针写的是 _recover_probe/ 专用前缀，
+# 跑完立即删除，不与注册对的目标路径重叠。
+name: openlist-wopan176-recover-check
+on:
+  workflow_dispatch:
+    inputs:
+      probe_kib:
+        description: "探针大小(KiB)，默认 1024"
+        required: false
+        type: string
+        default: "1024"
+concurrency: openlist-wopan176-recover-check
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      OPENLIST_ADMIN_PASSWORD: ${{ secrets.OPENLIST_ADMIN_PASSWORD }}
+      PROBE_KIB: ${{ inputs.probe_kib }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: rclone-install
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" install
+      - name: rclone-config
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE }}
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" config
+      - name: 拉起 OpenList 副本
+        run: |
+          set -e
+          docker rm -f openlist-recover 2>/dev/null || true
+          sudo mkdir -p /opt/openlist-data
+          sudo chmod 0777 /opt/openlist-data
+          rclone copy dropbox:self-hosted/openlist/data /opt/openlist-data \
+            --exclude "data.db-wal" --exclude "data.db-shm" --exclude "data.db-journal" \
+            --exclude "log/**" --exclude "temp/**"
+          docker run -d --restart=no -v /opt/openlist-data:/opt/openlist/data \
+            -p 5244:5244 -e PUID=0 -e PGID=0 -e UMASK=022 \
+            --name=openlist-recover openlistteam/openlist:beta
+          for i in $(seq 1 40); do
+            curl -fsS -m 3 http://127.0.0.1:5244/ping >/dev/null 2>&1 && { echo ready; break; }
+            sleep 3
+          done
+          P=$(rclone obscure "$OPENLIST_ADMIN_PASSWORD")
+          printf '[olt]\ntype = webdav\nurl = http://127.0.0.1:5244/dav\nvendor = other\nuser = admin\npass = %s\n' "$P" > /tmp/olt.conf
+          chmod 600 /tmp/olt.conf
+      - name: 1) wopan176 可列举性（触发 refresh_token 自愈）
+        run: |
+          set -uo pipefail
+          echo '=== wopan176 根目录 ==='
+          rclone --config /tmp/olt.conf lsf 'olt:/wopan176' --dirs-only 2>&1 | head -10 || echo '列举失败'
+          echo '=== wopan176Crypt 根目录 ==='
+          rclone --config /tmp/olt.conf lsf 'olt:/wopan176Crypt' --dirs-only 2>&1 | head -12 || echo '列举失败'
+      - name: 2) 配额读数
+        run: |
+          set -uo pipefail
+          for m in wopan176 wopan176Crypt; do
+            echo "--- $m about ---"
+            rclone --config /tmp/olt.conf about "olt:/$m" 2>&1 | grep -iE 'Total|Used|Free' | head -4 || echo 'about 不可用'
+          done
+      - name: 3) 1 MiB 探针写入 + 字节校验
+        run: |
+          set -uo pipefail
+          head -c $(( PROBE_KIB * 1024 )) /dev/urandom > /tmp/probe.bin
+          SRC=$(stat -c %s /tmp/probe.bin)
+          echo "探针大小 $SRC 字节"
+          rclone --config /tmp/olt.conf copy /tmp/probe.bin 'olt:/wopan176Crypt/_recover_probe' --transfers 1 --retries 2 2>&1 | tail -3
+          DST=$(rclone --config /tmp/olt.conf size 'olt:/wopan176Crypt/_recover_probe' --json 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin).get("bytes",-1))' 2>/dev/null || echo -1)
+          echo "落盘 $DST 字节"
+          if [ "$SRC" = "$DST" ]; then echo 'VERDICT: WRITE_OK 字节一致'; else echo "VERDICT: WRITE_FAIL src=$SRC dst=$DST"; fi
+          echo '--- 清理探针 ---'
+          rclone --config /tmp/olt.conf purge 'olt:/wopan176Crypt/_recover_probe' 2>&1 | tail -1 || true
+      - name: 收尾
+        if: always()
+        run: docker rm -f openlist-recover 2>/dev/null || true

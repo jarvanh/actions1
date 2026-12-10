@@ -1,0 +1,257 @@
+name: p
+
+# 自续触发（收尾用 gh workflow run 起下一轮）需要 actions:write，其余只读
+permissions:
+  contents: read
+  actions: write
+
+on:
+  schedule:
+    # 兜底触发（自续触发是主接力机制，见收尾「自续触发（下轮接力）」步骤）。
+    # 频率取 1h 而非 */5：高频 cron 会被 GitHub 限流（实测 */5 曾 4.5h 零触发），
+    # 且每 5 分钟造一个被单例挡掉的排队运行、把 run 列表塞满。1h 兜底延迟 ≤1h，
+    # 而交接本身由"队列里 pending 运行在上一轮结束瞬间接管"完成——零空档不靠频率。
+    - cron: "0 * * * *"
+  workflow_dispatch:
+    inputs:
+      self_retrigger:
+        description: "收尾是否自动起下一轮（关掉则本轮结束后静止）"
+        type: boolean
+        default: true
+  watch:
+    # types: started
+
+jobs:
+  build:
+    # 安全守卫（2026-09-08）：公开仓库任何人 star 都会触发 watch 事件——仅放行仓库本人，
+    # schedule / workflow_dispatch 等其余触发方式不受影响
+    if: github.event_name != 'watch' || github.actor == 'jarvanh'
+    concurrency: p-singleton
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      # - name: Check Workflow Status
+      #   run: |
+      #     workflow_runs=$(curl -s -X GET \
+      #       -H "Accept: application/vnd.github.v3+json" \
+      #       -H "Authorization: Bearer ${{ secrets.PAT }}" \
+      #       "https://api.github.com/repos/${{ github.repository }}/actions/runs")
+          
+      #     isRunning=$(echo "$workflow_runs" | jq '.workflow_runs[] | select(.name == "p" and .status == "in_progress")')
+          
+      #     if [[ -n $isRunning ]]; then
+      #       echo "Another workflow is already running. Aborting current workflow."
+      #       exit 0
+      #     else
+      #       echo "No running workflows found. Continuing with the workflow execution."
+      #     fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: rclone-install
+        run: |
+          set -e
+          # 安装 rclone：GitHub Releases 直下 .deb，并用同 Release 的 SHA256SUMS 校验（取不到校验和即失败）
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" install
+      - name: rclone-config
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE }}
+        run: |
+          set -e
+          # 写配置 + 持久化：secret 起步 → 掩码 → Dropbox 恢复优先 → 有效性检查 → 同步回 Dropbox
+          bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" config
+      - name: rclone-run
+        run: |
+          # 本工作流不使用挂载：/dropbox 只是普通本地目录。
+          # Dropbox 上的 self-hosted/bitwarden/ 整个目录（bitwarden-data 主数据 +
+          # 其他配置/目录）在启动前拉取到 /dropbox/self-hosted/bitwarden/（见下方
+          # "Restore bitwarden data from Dropbox" 步骤），停止后 sync 回 Dropbox——SQLite 不能跑在 FUSE 上，必须本地化。
+          echo "==========onedrive==========="
+          rclone lsf onedrive:
+          echo "==========dropbox==========="
+          rclone lsf dropbox:
+      - name: Check if the tunnel is running
+        env:
+          TUNNEL_NAME: "p" # cloudflared 隧道名
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/cloudflared/install_cloudflared.sh"
+          sudo mkdir -p ~/.cloudflared/
+          sudo chown -R runner:runner ~/.cloudflared
+          # rclone 以 runner 身份运行：root 运行会在 token 刷新时回写 rclone.conf 属主
+          rclone copy dropbox:self-hosted/.cloudflared ~/.cloudflared -vv
+
+          # 获取隧道列表
+          OUTPUT=$(cloudflared tunnel list)
+          
+          # 查找目标隧道的行
+          TUNNEL_LINE=$(echo "$OUTPUT" | grep -w "$TUNNEL_NAME")
+          if [ -z "$TUNNEL_LINE" ]; then
+            echo "The tunnel '$TUNNEL_NAME' does not exist. Proceeding."
+            exit 31
+          fi
+  
+          # 提取 CONNECTIONS 列并检查是否为空
+          CONNECTIONS=$(echo "$TUNNEL_LINE" | awk '{if (NF>=4) print $4; else print "-"}')
+          if [ "$CONNECTIONS" == "-" ]; then
+            echo "The tunnel '$TUNNEL_NAME' exists but has no active connections. Proceeding."
+          else
+            echo "The tunnel '$TUNNEL_NAME' is running with connections: $CONNECTIONS. Stopping actions."
+            exit 0
+          fi
+      # ===== 数据拉取（容器启动前）=====
+      # 把 Dropbox 上的 self-hosted/bitwarden/ 整个目录拉到本地真实目录（路径与旧
+      # FUSE 挂载一致，VAULTWARDEN secret 里的 -v /dropbox/self-hosted/bitwarden/
+      # bitwarden-data:/data 无需修改；目录下其他配置/文件一并拉取、一并回传）。
+      # bitwarden-data/ 下找不到 db.sqlite3 说明远端数据异常：直接报错终止——宁可不开
+      # 服务，也绝不启动空库（老账号全部失效），更不会在后续步骤回传空数据覆盖远端。
+      - name: Restore bitwarden data from Dropbox
+        env:
+          # 数据异常告警（tier=alert 直达告警 bot，P0 加固 2026-10-11）
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_BOT_TOKEN_ALERT: ${{ secrets.TELEGRAM_BOT_TOKEN_ALERT }}
+          TELEGRAM_CHAT_ID_ALERT: ${{ secrets.TELEGRAM_CHAT_ID_ALERT }}
+          TG_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          VW_DIR=/dropbox/self-hosted/bitwarden
+          sudo mkdir -p "$VW_DIR"
+          sudo chown -R runner:runner /dropbox
+
+          # 通知真源在 step 顶层 source 一次（规范 · 通知函数的正确接法）：
+          # 放进函数体时，函数若在 $( )/管道里跑就是子 shell，source 只改子 shell
+          # 的函数表，调用点对 send_tg 的覆写会被静默还原。
+          # shellcheck disable=SC1090
+          if source "${GITHUB_WORKSPACE}/.github/scripts/telegram/tg_notify.sh" 2>/dev/null; then
+            TG_READY=1
+          else
+            TG_READY=0
+            echo "::warning::tg_notify.sh 不可用，数据异常告警将只写日志"
+          fi
+
+          # 数据异常告警：拉取失败与空库是两个独立故障，都要炸响。这类终止以前只有
+          # 日志没人看，接力每 2 分钟空转一轮直到人工撞见。告警失败不改变终止语义。
+          notify_restore_failed() {
+            local reason="$1"
+            [ "${TG_READY:-0}" = "1" ] || return 0
+            msg=""
+            tg_add_title msg "🚨 vaultwarden 数据恢复失败"
+            # 现象句首段是机器值路径 → 等宽（规范 · 取值行口径/机器值）；句子其余部分保持裸文本。
+            # tg_add_kv 对整个值 escape_html（<code> 会被转义吃掉），故路径类 reason 手工拼：
+            # 路径包 <code>、其余段 escape_html；非路径 reason（如兜底的「恢复步骤异常退出…」）
+            # 仍走 tg_add_kv 原路，不被误包。
+            case "$reason" in
+              dropbox:self-hosted/bitwarden*|/dropbox/self-hosted/bitwarden*)
+                tg_append msg "现象：<code>$(escape_html "${reason%% *}")</code> $(escape_html "${reason#* }")"$'\n' ;;
+              *)
+                tg_add_kv msg "现象" "$reason" ;;
+            esac
+            tg_add_kv msg "处置" "本轮终止：不启动空库、不回传（防覆盖远端）"
+            tg_add_note msg "OneDrive backup/bitwarden_latest.tar.gz 可作恢复素材；修复远端后手动 dispatch"
+            tg_add_footer msg
+            _VW_NOTIFIED=1
+            send_tg "$msg" alert || true
+          }
+
+          # 已知失败路径会显式调用上面的函数；这里再兜一层，保证 sudo/chown/md5sum
+          # 这类未预期早退也留痕（规范 · 接线：兜底分支必须留痕）。_VW_NOTIFIED
+          # 防止已知路径重复发第二条。
+          _VW_NOTIFIED=0
+          trap '_rc=$?; if [ "$_rc" -ne 0 ] && [ "${_VW_NOTIFIED:-0}" = "0" ]; then notify_restore_failed "恢复步骤异常退出（退出码 $_rc）"; fi' EXIT
+
+          # rclone 失败时 set -e 会直接退出，走不到后面的空库检查——必须先接住，
+          # 否则「拉取失败」这条最需要告警的路径反而静默（规范 · 接线）。
+          if ! rclone copy "dropbox:self-hosted/bitwarden" "$VW_DIR" -P --retries 5 --retries-sleep 10s --low-level-retries 20; then
+            echo "::error::dropbox:self-hosted/bitwarden 拉取失败（rclone 非零退出），终止运行"
+            notify_restore_failed "dropbox:self-hosted/bitwarden 拉取失败（rclone 非零退出）"
+            exit 1
+          fi
+
+          if [ ! -s "$VW_DIR/bitwarden-data/db.sqlite3" ]; then
+            echo "::error::远端 dropbox:self-hosted/bitwarden/bitwarden-data 未找到 db.sqlite3，数据拉取异常，终止运行（不启动空库、不回传）"
+            notify_restore_failed "dropbox:self-hosted/bitwarden/bitwarden-data 缺 db.sqlite3"
+            exit 1
+          fi
+          touch /tmp/VW_DATA_PULLED
+          db_md5=$(md5sum "$VW_DIR/bitwarden-data/db.sqlite3" | awk '{print $1}')
+          echo "数据拉取完成，db.sqlite3 拉取时指纹: $db_md5"
+          echo "VW_DB_MD5_PULL=$db_md5" >> "$GITHUB_ENV"
+          ls -la "$VW_DIR" "$VW_DIR/bitwarden-data"
+      - name: Run vaultwarden container
+        # 设计如此：直接把 secret 作为 run 脚本体执行。
+        run: ${{ secrets.VAULTWARDEN }}
+      - name: Verify container is running
+        run: docker ps    
+      - name: run cloudflared
+        env:
+          VD: ${{ secrets.VD }}
+        run: |
+          source "$GITHUB_WORKSPACE/.github/scripts/lib/require_vd.sh"
+          require_vd p
+          cloudflared tunnel route dns p p.${VD}.eu.org
+          if [ -f "$GITHUB_WORKSPACE/.github/scripts/tunnels/tunnels.sh" ]; then
+            bash "$GITHUB_WORKSPACE/.github/scripts/tunnels/tunnels.sh" ensure p || true
+          else
+            nohup cloudflared tunnel run --url http://127.0.0.1:5600 p &
+          fi
+      - name: sleep
+        run: |
+          sleep 350m          
+      - name: Stop
+        run: |
+          docker stop vaultwarden
+          sleep 1m 
+          echo "Stopping GitHub Actions"
+      # ===== 数据回传（失败/取消也执行）=====
+      # docker stop（SIGTERM）让 vaultwarden 优雅停机，SQLite 干净关闭、-wal/-shm 合并。
+      # 仅在"数据拉取完成"时回传：拉取失败/未执行时绝不 sync，防止空目录覆盖远端。
+      - name: "Persist: vaultwarden 数据回传"
+        if: ${{ always() }}
+        run: |
+          set -uo pipefail
+          VW_DIR=/dropbox/self-hosted/bitwarden
+          if [ ! -f /tmp/VW_DATA_PULLED ]; then
+            echo "::warning::数据拉取未完成（/tmp/VW_DATA_PULLED 不存在），跳过回传以保全远端"
+            exit 0
+          fi
+          # 幂等停容器：前面步骤失败时容器可能仍在运行，先停掉再回传
+          docker stop -t 60 vaultwarden 2>/dev/null || true
+          sleep 10
+          # vaultwarden 容器以 root 写数据，回传前放开读权限给 runner 身份的 rclone
+          sudo chmod -R a+rX "$VW_DIR" 2>/dev/null || true
+          echo "回传前 db 指纹: $(md5sum "$VW_DIR/bitwarden-data/db.sqlite3" 2>/dev/null | awk '{print $1}' || echo none)（拉取时 ${VW_DB_MD5_PULL:-none}）"
+          rclone sync "$VW_DIR" "dropbox:self-hosted/bitwarden" -P --retries 3
+          echo "bitwarden 整个目录已回传 dropbox:self-hosted/bitwarden"
+          # ===== 压缩备份到 OneDrive =====
+          # 风格与 self-hosted_backup.yml 一致：固定文件名直接覆盖 onedrive:backup/ 下旧包
+          ARCHIVE="/tmp/bitwarden_latest.tar.gz"
+          rm -f "$ARCHIVE"
+          tar -czf "$ARCHIVE" -C / "dropbox/self-hosted/bitwarden"
+          archive_bytes=$(stat -c%s "$ARCHIVE")
+          if [ -z "$archive_bytes" ] || [ "$archive_bytes" -le 0 ]; then
+            echo "::error::压缩包异常（空文件），跳过上传 OneDrive"
+            exit 0
+          fi
+          tar -tzf "$ARCHIVE" >/dev/null
+          archive_human=$(numfmt --to=iec-i --suffix=B "$archive_bytes" 2>/dev/null || echo "${archive_bytes}B")
+          echo "压缩包校验通过: bitwarden_latest.tar.gz (${archive_human})"
+          rclone copy "$ARCHIVE" "onedrive:backup/" -P --retries 3
+          rm -f "$ARCHIVE"
+          echo "已上传 onedrive:backup/bitwarden_latest.tar.gz"
+      # ===== 自续触发（下轮接力）=====
+      # 放在最后一步：数据已回传完才派下一轮，避免下一轮开机时读到半份数据。
+      # 五条判据（开关关闭 / 人工取消 / 失败轮是否接力 / 已有排队 / 连续失败熔断）
+      # 与统一日志都在 .github/scripts/lib/self_retrigger.sh 里，emby 同源。
+      - name: 自续触发（下轮接力）
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SR_STATUS: ${{ job.status }}
+          SR_ENABLED: ${{ github.event.inputs.self_retrigger || 'true' }}
+          # 熔断告警接线（tier=alert）；凭据缺失时发送层留痕跳过，不影响接力判定
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_BOT_TOKEN_ALERT: ${{ secrets.TELEGRAM_BOT_TOKEN_ALERT }}
+          TELEGRAM_CHAT_ID_ALERT: ${{ secrets.TELEGRAM_CHAT_ID_ALERT }}
+          TG_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          source "$GITHUB_WORKSPACE/.github/scripts/lib/self_retrigger.sh"
+          self_retrigger p.yml || true

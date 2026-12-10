@@ -1,0 +1,398 @@
+name: proxy-speedtest-taier
+
+# 订阅节点三网测速：逐个节点用 MiaM1ku/taierspeedtest（全球网测 / 泰尔测速，
+# 协议还原自 com.cnspeedtest.globalspeed）测「节点 → 国内电信/联通/移动测速点」
+# 的延迟与单/多线程上下行，结果推送 Telegram。
+#
+# 与 proxy-speedtest 系列同族（同一订阅源 PROXY_SPEEDTEST_SUB_URLS、同一 mihomo 内核），
+# 只是测速引擎换成泰尔测速：它给的是三网测速点口径的延迟/带宽，而 proxy-speedtest
+# 给的是延迟 + 镜像站下载 + Gitee 上行的综合口径。
+#
+# 链路说明（2026-10-07 弃 TUN 定案）：引擎 v1.0.4-jh.1 数据面已全走 http.Client，
+# 经 mihomo mixed-port 的标准反压代理接入节点（TAIER_SOCKS5 隧道 + HTTP(S)_PROXY）。
+# 旧 TUN 方案的 gvisor 用户态栈贪婪收包并本地回 ACK，客户端 Write() 几乎不阻塞，
+# 盲写计数实测虚高 756 倍（↓4618兆 假读数来源）—— 已废除，不再需要 CAP_NET_ADMIN/sudo。
+# bypass 校验保留：测速出口 IP 若等于 runner 直连出口 = 代理未生效，判失败。
+on:
+  schedule:
+    # 每天 4 次、间隔 4 小时：UTC 23:00, 03:00, 07:00, 11:00（北京 07:00, 11:00, 15:00, 19:00）。
+    # 与 gitee（京 05/09/13/17）、cdn（京 06/10/14/18）各错开 1 小时，避免共用订阅源互相抢带宽；
+    # 全部落在北京时间 05:00–21:00（夜间不测：runner 排队 + 出口拥塞会让读数失真）。
+    # 本套耗时最长（测速点多时尤甚），4 小时间隔若撞车由 concurrency singleton 排队，不会并发。
+    - cron: "0 23,3,7,11 * * *"
+  workflow_dispatch:
+    inputs:
+      points:
+        description: '测速点（省份/城市 + 运营商；每多一个点单节点耗时翻倍）'
+        required: false
+        type: choice
+        default: '广东联通'
+        options:
+          - '广东联通'
+          - '广东电信'
+          - '广东移动'
+          - '北京电信'
+          - '北京联通'
+          - '北京移动'
+          - '上海电信'
+          - '上海联通'
+          - '上海移动'
+          - '浙江电信'
+          - '江苏电信'
+          - '四川电信'
+          - '湖北电信'
+      mode:
+        description: '测速模式：single = 下行单连接；上行仍是引擎双槽流水线（2 个在途 8MiB POST，jh.13 起，非严格单流）（默认）；multi = 下8+上4 连接聚合（speedtest 式满血口径）；both = 两者对照（耗时翻倍）'
+        required: false
+        type: choice
+        default: 'single'
+        options:
+          - 'single'
+          - 'multi'
+          - 'both'
+      duration:
+        description: '每个方向测速秒数（上游二进制硬钳制 5-13，>13 会被压到 13）'
+        required: false
+        default: '13'
+      alive_probe:
+        description: '测活开关（on = 默认，跳过连不上的节点省下 ≈31 秒窗口 / off = 关闭，直接测速）'
+        required: false
+        type: choice
+        default: 'on'
+        options:
+          - 'on'
+          - 'off'
+  # 被 proxy-speedtest-gistnodes 当子流程复用（gist 抓来的节点当订阅源）。
+  # 入参是 workflow_dispatch 那套的超集：不传就走与定时运行完全一样的默认值。
+  workflow_call:
+    inputs:
+      sub_urls:
+        description: '订阅源覆盖（逗号分隔 URL）；留空用仓库 secret PROXY_SPEEDTEST_SUB_URLS'
+        required: false
+        type: string
+      source_gist_id:
+        # 与 sub_urls 二选一：编排层（proxy-speedtest-gistnodes）用这条把「抓来的节点」
+        # 当订阅源。为什么不直接传 raw URL——URL 里含 gist id，而 gist id 是注册过的
+        # secret，含它的 job output 会被 GitHub 整个丢掉（详见「Resolve source
+        # subscription」步骤的注释）。传 id、本工作流自己现取 raw URL。
+        #
+        # 注意：编排层**不会**设这个值（`secrets` 上下文在 job 级 `with:` 里不可用，
+        # 会报 `Unrecognized named-value: 'secrets'`）。它只用来给手动 dispatch 留个
+        # 覆盖口子；编排层走下面的 `use_gistnodes_source` 开关。
+        description: '源订阅 Gist 的 id（手动覆盖用）；设了它就由本工作流解析 raw URL'
+        required: false
+        type: string
+      source_gist_filename:
+        description: '源订阅在 Gist 里的文件名（与 source_gist_id 配对）'
+        required: false
+        type: string
+      use_gistnodes_source:
+        # 编排层（proxy-speedtest-gistnodes）专用开关：置 '1' 表示「把 gistnodes 抓来的
+        # 节点当订阅源」，此时本工作流从**自己的** secrets 里读
+        # `PROXY_SPEEDTEST_GISTNODES_GIST_ID` 并解析它的 raw URL。
+        # 为什么不直接把 id 传进来：见上面 `source_gist_id` 的注释。
+        description: '置 1 = 用 gistnodes 抓来的节点当订阅源（从本工作流 secrets 取 Gist id）'
+        required: false
+        type: string
+      result_gist_id_from_gistnodes:
+        # 同理：结果 Gist 也改从本工作流的 secrets 取 `PROXY_SPEEDTEST_GISTNODES_GIST_ID`，
+        # 因为编排层传不进来（`secrets` 在 job 级 `with:` 里不可用）。
+        description: '置 1 = 结果写进 secrets.PROXY_SPEEDTEST_GISTNODES_GIST_ID（而非本工作流自己的）'
+        required: false
+        type: string
+      points:
+        description: '测速点（与 workflow_dispatch 同名入参同义）'
+        required: false
+        type: string
+      mode:
+        description: '测速模式 single|multi|both'
+        required: false
+        type: string
+      duration:
+        description: '每个方向测速秒数'
+        required: false
+        type: string
+      alive_probe:
+        description: '测活覆盖（on|off）；留空走默认值 on'
+        required: false
+        type: string
+      include_regex:
+        # 节点名 include 正则（不区分大小写）：命中者保留、未命中者**丢弃**——与
+        # TAIER_PRIORITY_REGEX（只排序、不丢弃）互补，是真正能缩短运行时长的那个。
+        # 为什么做成 workflow_call 入参而不是写死 env：**只有编排轮（gistnodes）该过滤**，
+        # 它交接的池子上万、远超 5 小时预算（2026-09-22 实测 15793 个只测完 1905 个）；
+        # 本工作流的定时轮吃的是用户自己的机场订阅，不该被正则砍。默认空 = 不过滤，
+        # 定时轮与手动 dispatch 行为不变；dispatch 也不设同名入参，防止误开。
+        description: '节点名 include 正则（命中保留、未命中丢弃；空 = 不过滤，编排轮专用）'
+        required: false
+        type: string
+      # 下面四个供编排层（proxy-speedtest-gistnodes）覆盖：让同一套测速既能写自己的 Gist，
+      # 也能把结果写进调用方指定的 Gist，并让通知标题带上来源标签
+      gist_id:
+        description: '结果 Gist 的 id 覆盖；留空用本工作流自己的 secret'
+        required: false
+        type: string
+      gist_filename:
+        description: '结果 Gist 的文件名覆盖'
+        required: false
+        type: string
+      gist_description:
+        description: '结果 Gist 的描述覆盖'
+        required: false
+        type: string
+      label:
+        description: '通知标题前缀，用于区分同一套测速的不同来源（留空则不显示）'
+        required: false
+        type: string
+    # ⚠️ 编排层（proxy-speedtest-gistnodes）自 2026-11-13 起改为**显式传 secrets**
+    # （不再 inherit）。显式传入的每个名字都必须在这里声明，否则整个 run 在启动阶段
+    # 直接失败（startup_failure、jobs 为空）—— 实测 run 43457889463 / 43561712476
+    # 连续两轮。声明列表必须与 gistnodes 里 speedtest-taier job 的 secrets 映射逐名
+    # 对齐；改任一侧都要回看另一侧。
+    # ⚠️ 不要在这里声明 `GITHUB_TOKEN`：它是 GitHub 的**系统保留名**，声明会让
+    # `workflow_call` 解析直接失败（422: "secret name GITHUB_TOKEN ... would collide
+    # with system reserved name"）。被调 workflow 会自动拿到 `secrets.GITHUB_TOKEN`。
+    secrets:
+      PAT:
+        description: 'gist 读写 PAT（结果订阅上传 / 源订阅 raw URL 解析）'
+        required: false
+      PROXY_SPEEDTEST_GISTNODES_GIST_ID:
+        description: '编排层的源订阅/结果 Gist id（编排触发时使用）'
+        required: false
+      PROXY_SPEEDTEST_SUB_URLS:
+        description: '默认订阅源（编排层不传 sub_urls 时的兜底）'
+        required: false
+      PROXY_SPEEDTEST_TAIER_GIST_ID:
+        description: '本工作流自己的结果 Gist id（表达式兜底分支仍会读）'
+        required: false
+      TELEGRAM_BOT_TOKEN:
+        description: '普通通知 bot'
+        required: false
+      TELEGRAM_BOT_TOKEN_ALERT:
+        description: '告警通知 bot（熔断/异常兜底，无回落）'
+        required: false
+      TELEGRAM_CHAT_ID:
+        description: '普通通知会话'
+        required: false
+      TELEGRAM_CHAT_ID_ALERT:
+        description: '告警通知会话'
+        required: false
+
+permissions:
+  contents: read
+jobs:
+  speedtest:
+    concurrency: proxy-speedtest-taier-singleton
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    # **刻意不设 `timeout-minutes`**，与 gitee / cdn 两套一致（走 GitHub 的 job 默认 360 分钟）。
+    # 原先写死 45 分钟，等于把「无界的串行测速」交给一个拍出来的天花板，必撞硬取消：
+    # 测速是逐节点串行的、每节点 ≈ `2 × duration + 5` = 31 秒（duration 默认 13，见
+    # taier_speedtest.py 里 `TAIER_DURATION` 的注释），**45 分钟只够约 87 个节点**；而
+    # proxy-speedtest-gistnodes 一次会交接几千个（实测 2026-09-16 run 35116972319 交接
+    # 8326 个 ≈ 71.7 小时），于是整轮白烧。
+    # ⚠️ 不设 ≠ 没有上限，默认 360 分钟。**要让长轮真正跑完，靠的是脚本自己的墙钟预算
+    # 到点收摊、拿已测节点出订阅，而不是靠抬天花板**（2026-09-14 已实现：
+    # `TAIER_BUDGET_SECONDS`，默认 18000 秒 = 5 小时，比 360 分钟少 1 小时留给前置准备
+    # 与收尾/**Gist 提交**）。改了 `TAIER_BUDGET_SECONDS` 或将来加回 `timeout-minutes`，
+    # 都要回头确认「预算 + 收尾余量 < 硬上限」这个关系没被破。
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install pyyaml
+
+      - name: Resolve source subscription
+        # 为什么要有这一步：gistnodes 编排把「源节点订阅」传给本工作流，但那个订阅的 raw URL
+        # 里含 gist id —— gist id 本身是注册过的 secret，GitHub 会把含它的 job output
+        # **整个丢掉**（`Skip output 'sub_url' since it may contain secret.`）。下游拿到空值
+        # 就 fallback 到仓库 secret：实测 run 34956069334 因此测的是用户自己的机场订阅、
+        # 结果还写进了另一个泰尔 Gist，且零报错。所以改由本步骤按 id 现取 raw URL。
+        #
+        # id 从**本工作流的 secrets** 取，而不是从编排层传入——`secrets` 上下文在 job 级
+        # `with:` 里不可用（报 `Unrecognized named-value: 'secrets'`），编排层只能传布尔开关。
+        #
+        # 两种触发都走这里，统一把最终订阅地址写进 $GITHUB_ENV，下一步只读不覆盖：
+        #   - 编排层（use_gistnodes_source='1'）或手动给了 id → 现取源 Gist 的 raw URL
+        #   - 其余（定时轮 / 普通手动轮）→ 原样透传 inputs.sub_urls / 仓库 secret
+        env:
+          USE_GISTNODES: ${{ inputs.use_gistnodes_source }}
+          SOURCE_GIST_ID_IN: ${{ inputs.source_gist_id }}
+          SOURCE_GIST_ID_SECRET: ${{ secrets.PROXY_SPEEDTEST_GISTNODES_GIST_ID }}
+          SOURCE_GIST_FILENAME: ${{ inputs.source_gist_filename || 'proxy_speedtest_gistnodes_providers.yaml' }}
+          SUB_URLS_IN: ${{ inputs.sub_urls }}
+          SUB_URLS_SECRET: ${{ secrets.PROXY_SPEEDTEST_SUB_URLS }}
+          GH_TOKEN: ${{ secrets.PAT }}
+        run: |
+          set -euo pipefail
+          want_gist=0
+          [ "$USE_GISTNODES" = "1" ] && want_gist=1
+          [ -n "$SOURCE_GIST_ID_IN" ] && want_gist=1
+
+          if [ "$want_gist" = "1" ]; then
+            # 手动给了 id 就优先用它，否则用仓库 secret 里那个（编排层的常规路径）
+            export SOURCE_GIST_ID="${SOURCE_GIST_ID_IN:-$SOURCE_GIST_ID_SECRET}"
+            # 只认哨兵那一行拿 URL。**不能**直接 `url=$(python -c 'print(resolve...)')`：
+            # `resolve_gist_raw_url` 失败时会 `log_progress` 往 stdout 写一行 JSON，而
+            # `$( )` 把 stdout 整段当值 ⇒ 取不到时 `$url` 是那行 JSON 而不是空串，
+            # 下面的判空失效、畸形值被写进 $GITHUB_ENV，错误被推迟到下一步且完全变形
+            # （实测 2026-09-16 run 35082354560：`bootstrap_failed: unknown url type: {"kind"`）
+            # —— 本该「响亮地报解析失败」，变成了「拿到了一个畸形 URL」。
+            url=$(python -c "
+          import os, sys
+          sys.path.insert(0, '.github/scripts/proxy-speedtest')
+          from speedtest_common import resolve_gist_raw_url_cli
+          sys.exit(resolve_gist_raw_url_cli())
+          " | sed -n 's/^__GIST_RAW_URL__//p')
+            if [ -z "$url" ]; then
+              echo "::error::按 gist id 解析源订阅 raw URL 失败（文件=$SOURCE_GIST_FILENAME）"
+              exit 1
+            fi
+            echo "已解析源订阅 raw URL（长度 ${#url}）"
+          else
+            url="${SUB_URLS_IN:-$SUB_URLS_SECRET}"
+            echo "未走 gistnodes 源，沿用既有订阅源配置（长度 ${#url}）"
+          fi
+          if [ -z "$url" ]; then
+            echo "::error::订阅源为空：既没解析出源 Gist raw URL，inputs.sub_urls 与仓库 secret 也都是空"
+            exit 1
+          fi
+          # 同 job 内用 $GITHUB_ENV 交给下一步——不经 job output，所以不会被
+          # 「疑似含 secret」那条规则丢掉。
+          echo "PROXY_SPEEDTEST_SUB_URLS=$url" >> "$GITHUB_ENV"
+
+      - name: Run taier speedtest
+        # 订阅源**不在 env 里设**：上面那步已经把最终值写进 $GITHUB_ENV，这里再设一次会
+        # 把它覆盖掉（步骤级 env 优先级高于 GITHUB_ENV）。脚本自己从环境读。
+        env:
+          # 测速参数（workflow_call 入参 > workflow_dispatch 入参 > 默认值；定时运行走默认值）
+          TAIER_POINTS: ${{ inputs.points || github.event.inputs.points || '广东联通' }}
+          # 默认 single（2026-10-11 定案）：单流读数贴近真实体验（本机直连实测
+          # single 117~156Mbps vs multi×8 887~1143Mbps，前者才是「用起来」的口径）。
+          # multi/both 可显式选（dispatch 下拉或 workflow_call 传参）。
+          # ⚠️ single 的「单流」只指**下行**；上行仍是引擎双槽流水线（2 个在途 8MiB
+          # POST，jh.13 起），是 2 流聚合而非严格单流。要严格单流上行须由引擎侧设
+          # TAIER_UPLOAD_PIPELINE=0（跨洋链路会系统性低估，不建议 schedule 用）。
+          TAIER_MODE: ${{ inputs.mode || github.event.inputs.mode || 'single' }}
+          # 默认 13（上游硬钳上限）：每方向采样 13 秒、单节点 ≈31 秒，读数最稳。
+          # 2026-09-24 从 5 上调——此前压到 5 是为了「同等预算多覆盖节点」，而真正的耗时
+          # 大头（死节点各吃一个测速窗口）已由测活层筛掉，不再需要拿 duration 换覆盖数。
+          TAIER_DURATION: ${{ inputs.duration || github.event.inputs.duration || '13' }}
+          # ⚠️ TAIER_MAX_NODES 与 TAIER_PRIORITY_REGEX 已于 2026-09-24 删除（脚本不再读）：
+          # max_nodes 是「按 provider 原序砍尾巴」，会砍掉还没测过的节点、与「到点收摊」
+          # 语义重复且更易误伤；priority 只排顺序、不减量，测活能真筛死节点后已无收益。
+          # 池子大小交给 TAIER_INCLUDE_REGEX，跑不完交给 TAIER_BUDGET_SECONDS 到点收摊。
+          # include 过滤正则：workflow_call 入参透传（只有编排轮传，定时轮/手动 dispatch 为
+          # 空 = 不过滤）。命中保留、未命中丢弃；正则非法或过滤后为空时脚本 fail-open 原样放行。
+          TAIER_INCLUDE_REGEX: ${{ inputs.include_regex || '' }}
+          # 测活开关：默认**开**（跳过连不上泰尔控制面的死节点，省下每个测速窗口）。
+          # 判据是开测前一次批量拿整组延迟表：拿不到表 ⇒ 探测层整体关闭、全量放行；
+          # 拿到了 ⇒ 「表里没有」是真判死（2026-09-24 改，旧逐个探测路径恒 404）。
+          # 不接仓库 Variables（排查现场的开关，不适合当成长期仓库配置）。
+          TAIER_ALIVE_PROBE: ${{ (inputs.alive_probe || github.event.inputs.alive_probe) == 'off' && '0' || '1' }}
+          # 墙钟预算（秒，0 = 不限）：到点不再开下一个节点，拿已测节点照常出订阅（退出码 0），
+          # 目的是**不撞 job 的 360 分钟硬取消**（撞上则整轮白烧、订阅来不及提交 Gist）。
+          # 默认 18000 秒 = 5 小时，比硬上限少 1 小时留给前置准备与收尾。**与 job 的
+          # timeout-minutes 成对，改一个要回看另一个。**
+          TAIER_BUDGET_SECONDS: '18000'
+          # ── 弃 TUN · 代理链路（2026-10-07 定案）──
+          # 背景：mihomo TUN 的 gvisor 用户态栈贪婪收包并本地回 ACK，客户端 Write()
+          # 几乎不阻塞，盲写计数实测虚高 756 倍（↓4618兆 假读数来源）。引擎 v1.0.4-jh.1
+          # 数据面全走 http.Client，经 mixed-port 标准反压代理后读数回落真实值（实测 0.8x）。
+          # 引擎二进制改从 jarvanh/taierspeedtest 拉（脚本 TAIER_REPO 开关，现有逻辑）。
+          TAIER_REPO: 'jarvanh/taierspeedtest'
+          # 数据面 SOCKS5 隧道：留空则脚本回落 127.0.0.1:17892（mixed-port）
+          TAIER_SOCKS5: '127.0.0.1:17892'
+          # ── 上行：留空 = 引擎默认（8MB 双槽流水线 + 确认对账 + 8s 滑动窗口估值，
+          #     verdict 见 v1.0.4-jh.15）──
+          # ⚠️ 这里**刻意不设** TAIER_UPLOAD_LEN / TAIER_UPLOAD_SUSTAINED /
+          #    TAIER_UPLOAD_PARALLEL（后者引擎里从不存在，纯防误配占位）。
+          #
+          # 实际生效的引擎行为（与引擎 measure.go 对码，勿凭记忆改）：
+          #   - 8MB/请求 + keepAlive 连接复用 + **双槽流水线**（jh.13 起默认）：
+          #     维持 2 个在途 POST（槽 B 延后半个采样格错峰启动），槽 A 等确认的
+          #     空转期由槽 B 的传输填满 → 计数连续，读数 = 链路持续满窗吞吐
+          #     （单逻辑流容量口径，实测确认字节较单槽翻倍）。
+          #   - 确认对账（jh.12）：失败请求（非 2xx/3xx / 连接断）的已计字节从
+          #     共享计数器**精确扣回**；窗口结束时的在途字节不扣（反压驱动、真实
+          #     流出）。[debug-ul-ack] sent/confirmed/clawed/ratio/pipeline 台账。
+          #   - **滑动窗口估值**（jh.15，2026-10-19）：采样循环只记累计总量，结束后以
+          #     「累计字节差 ÷ 真实经过时长」取 median。修的是估值端最后的量化残余——
+          #     双槽流水线消了「等确认空转」，消不掉「请求完成周期 × 500ms 采样格」
+          #     的相位锁：旧每格增量会锁在 67.11/100.66/134.22，最坏（周期=2×格）
+          #     直接把好链路读成 0。jh.15 后实测最坏 12.5%（13s 档典型 0~6.3%）。
+          #     可用 TAIER_SAMPLE_WINDOW_MS 覆盖窗口（默认 8000ms，排查用）。
+          #
+          # 67.11 台阶定案（2026-10-11，jh.13/jh.15 的共同动因）：单槽同步循环
+          #   「发满→干等 1 RTT→再发」的请求完成周期与 500ms 采样格整数倍锁定时，
+          #   读数量化到 calc(8MiB, {1s,0.75s,0.5s}) = 67.11/100.66/134.22。实验链：
+          #   非 CF 裸 socks5 节点同样撞档（与 Cloudflare 无关）；CF Workers 官方无
+          #   带宽限速、edgetunnel 代码无节流；直连（周期 0.62s 失锁）读数连续。
+          #   ⚠️ 已证伪删除的旧说法：「机场 ~8MiB/s 配额档」（T6 反例）、「RTT 停摆
+          #   占比 ≤20%」（跨太平洋实测 30-50%）。
+          #   ⚠️ jh.15 前只剩一条已知残留（两槽循环周期恰为采样格整数倍时读数仍锁
+          #   calc 值）；jh.15 换滑动窗口估值后该路径不再锁值，最坏误差见上一段。
+          #
+          # 历史教训（为什么默认不是别的模式）：
+          #   - 定长 1MB 小包循环（jh.6 前）：读数恒为 8.39Mbps 的整数倍——数包非测速。
+          #   - 900MB 谎言持续供给（jh.6~jh.8 默认）：经节点 100% 秒断 RST（网关大
+          #     POST 阈值 16MB~128MB / CF 免费版 100MB 请求体上限）⇒ 上行恒 0。
+          #     现仅作对照模式：TAIER_UPLOAD_SUSTAINED=1。
+          #
+          # 人工排查开关（都测不出真实带宽，仅诊断用）：
+          #   TAIER_UPLOAD_LEN: '1048576'       → 定长 1MB 循环（台阶值）
+          #   TAIER_UPLOAD_SUSTAINED: '1'       → 900MB 持续供给（节点上恒 RST）
+          #   TAIER_UPLOAD_PIPELINE: '0'        → 回退单槽同步循环（台阶复现用）
+          # 节点间隔（秒，0=不间隔）：摊薄对测速服务器的请求密度，压降下载端点
+          # File(1G).dl 的累计限频 403（实测序列越往后 403 越多，具累计特征）。
+          # 代价：单轮耗时 = 节点数 × (≈31 秒 + 间隔)，覆盖节点数相应下降。
+          TAIER_NODE_INTERVAL_SECONDS: '5'
+          # 订阅导出策略（四套共用，脚本默认值；各脚本消费）：阈值（兆，默认 10）、
+          # 判定指标 upload|download（默认 upload 按上行判定；主指标凑不够一份订阅时，
+          # 若另一指标能凑够就改用另一指标。上传端点偶发 403/断流读数为 0 时自动落到下行）、
+          # 最少节点数（默认 10，不足则不上传）。**该值同时充当判定指标的回退门槛**
+          # （2026-11-12 合并；旧的 PROXY_SPEEDTEST_METRIC_FALLBACK_MIN_NODES 已废弃）。
+          # ⚠️ 10 是主人 2026-10-19 定的口径：源枯竭时曾出现 qualified=1 也照旧上传订阅，
+          # 订阅里孤零零一个节点不如不更新（保留上一份多节点订阅更可用）。
+          PROXY_SPEEDTEST_MIN_MEGABIT: '10'
+          PROXY_SPEEDTEST_SPEED_METRIC: 'upload'
+          PROXY_SPEEDTEST_MIN_NODES: '10'
+          # GitHub API 匿名调用在共享出口 IP 上 60 次/h 限流时的认证回退
+          GH_TOKEN: ${{ secrets.PAT }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 订阅导出：本工作流专属 Gist（三个测速工作流各用各的，互不覆盖）。
+          # 留空则首次运行自动新建，TG 通知会给链接；拿到 id 后回填此 secret 避免每轮新建。
+          # 编排层（gistnodes）触发时改成写进 gistnodes 的 Gist —— id 从本工作流 secrets 取，
+          # 因为编排层传不进来（`secrets` 上下文在 job 级 `with:` 里不可用）。
+          PROXY_SPEEDTEST_GIST_ID: ${{ (inputs.result_gist_id_from_gistnodes == '1' && secrets.PROXY_SPEEDTEST_GISTNODES_GIST_ID) || inputs.gist_id || secrets.PROXY_SPEEDTEST_TAIER_GIST_ID }}
+          # 新建 gist 后自动把 id 回填到哪个 secret（治「每轮新建 ⇒ 旧链接 404」的自续循环，
+          # 见 speedtest_common._backfill_gist_secret）。**只在写自己的 Gist 时回填**:
+          # 编排层（gistnodes）/ 手动 gist_id 时写的是别人的 Gist，回填会污染对方的 secret。
+          PROXY_SPEEDTEST_GIST_SECRET_NAME: ${{ (inputs.result_gist_id_from_gistnodes == '1' || inputs.gist_id) && '' || 'PROXY_SPEEDTEST_TAIER_GIST_ID' }}
+          PROXY_SPEEDTEST_GIST_FILENAME: ${{ inputs.gist_filename || 'proxy_speedtest_taier_subscription.yaml' }}
+          PROXY_SPEEDTEST_GIST_DESCRIPTION: ${{ inputs.gist_description || 'proxy speedtest subscription (taier 三网)' }}
+          # 通知标题前缀：编排层传入时标题变成「gist 节点 · 泰尔三网测速」，便于分辨来源
+          PROXY_SPEEDTEST_LABEL: ${{ inputs.label }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # 熔断/异常兜底走 alert 档（send_telegram … 'alert'）；无回落，凭据缺失留痕
+          TELEGRAM_BOT_TOKEN_ALERT: ${{ secrets.TELEGRAM_BOT_TOKEN_ALERT }}
+          TELEGRAM_CHAT_ID_ALERT: ${{ secrets.TELEGRAM_CHAT_ID_ALERT }}
+          # 统一收尾区（footer）: 运行日志链接 + 已运行时长
+          TG_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python .github/scripts/proxy-speedtest/taier_speedtest.py
+
+      # 兜底收尾：mihomo 内核残留会占住 17892 端口、下一轮起不来
+      # runner 无法把日志/状态回传 GitHub（表现为所有 step 已完成但 run 卡在
+      # in_progress、连取消都执行不了）。脚本正常路径会自己关，这里防异常/超时。
+      - name: Cleanup mihomo TUN
+        if: ${{ always() }}
+        run: |
+          sudo -n pkill -f "mihomo -d" || true
+          sleep 2
+          echo "mihomo 残留进程：$(pgrep -cf 'mihomo -d' || true)"

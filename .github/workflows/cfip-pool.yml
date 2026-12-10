@@ -1,0 +1,112 @@
+name: cfip-pool
+
+# 为什么要有它（2026-10-26）：proxyip.881288.xyz 的 D1 免费额度超限时会把错误文本
+# 混进列表，订阅侧拿到非 IP 行就整段解析失败（10-21 因此被禁用，可用节点随之变少）。
+# 这里每 6 小时重建一次优选 IP 池：镜像 881288 六地区 + 公共源 + 自扫（CloudflareSpeedTest），
+# 逐行校验后发布到 secret gist，供订阅侧直接引用。
+#
+# 自扫跑在哪（2026-10-26）：优先 SSH 到 tailnet 里的 autoclaw（阿里云北京），测出来是
+# 国内真实链路；SSH 不可用时退回 runner 本机直连（弗吉尼亚机房，只代表回源速度）。
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+
+concurrency: cfip-pool
+
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 抓取并校验 IP 源
+        run: python3 .github/scripts/cfip/build_pool.py --out out
+
+      - name: 加入 Tailscale（用于 SSH 到 autoclaw）
+        id: ts
+        continue-on-error: true
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_CLIENT_SECRET }}
+          tags: tag:ci
+
+      - name: 在 autoclaw 上自扫（国内真实链路）
+        if: ${{ steps.ts.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          # 可选的固定主机公钥（`ssh-keyscan` 一行，secret 名 CFIP_SSH_HOST_KEY）。
+          # 配了就用 StrictHostKeyChecking=yes 严格校验；没配退回 accept-new ——
+          # 它仍然拒绝「已记录后又被换掉」的密钥，比原来的 no 强，且不需要新增必填项。
+          CFIP_SSH_HOST_KEY: ${{ secrets.CFIP_SSH_HOST_KEY }}
+        run: |
+          set -e
+          # 主机密钥校验：no → accept-new（或 yes + 预置 known_hosts）。
+          # 原写法 StrictHostKeyChecking=no 等于放弃中间人防护，tailnet 内也不该裸奔。
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          if [ -n "${CFIP_SSH_HOST_KEY:-}" ]; then
+            printf '%s\n' "$CFIP_SSH_HOST_KEY" > ~/.ssh/known_hosts
+            SSH_STRICT=yes
+            echo "🔐 使用预置主机公钥做严格校验"
+          else
+            SSH_STRICT=accept-new
+            echo "::warning::未配置 CFIP_SSH_HOST_KEY，改用 accept-new（首次信任、变更拒绝）"
+          fi
+          ssh -o BatchMode=yes -o StrictHostKeyChecking="$SSH_STRICT" root@100.90.2.41 '
+            set -e
+            cd /tmp
+            if [ ! -x cfst ]; then
+              # autoclaw 在国内，GitHub 直连慢，走镜像；只用一次，后续复用
+              curl -sSL --max-time 180 -o cfst.tar.gz \
+                https://ghfast.top/https://github.com/XIU2/CloudflareSpeedTest/releases/latest/download/cfst_linux_amd64.tar.gz
+              tar -xzf cfst.tar.gz
+            fi
+            cd /tmp/cfst_linux_amd64
+            chmod +x cfst
+            # 不给 -f：用 CFST 自带的 ip.txt（Cloudflare 网段）自己生成并全量测速；
+            # 不压时间，扫得越全越好（2026-10-26 主人明确：不用压时间）
+            ./cfst -o /tmp/out.csv -p 443 -t 20 -n 20 \
+              -url "https://speed.cloudflare.com/__down?bytes=10000000" || true
+          '
+          scp -o BatchMode=yes -o StrictHostKeyChecking="$SSH_STRICT" -q root@100.90.2.41:/tmp/out.csv cfst.csv
+          echo "CFST_LABEL=cfst-aliyun" >> "$GITHUB_ENV"
+          head -3 cfst.csv
+
+      - name: 本机自扫（autoclaw 不可用时的兜底）
+        if: ${{ !hashFiles('cfst.csv') }}
+        run: |
+          set -e
+          curl -sSL --retry 3 -o cfst.tar.gz \
+            https://github.com/XIU2/CloudflareSpeedTest/releases/latest/download/cfst_linux_amd64.tar.gz
+          tar -xzf cfst.tar.gz
+          BIN=$(find . -maxdepth 2 -type f -name cfst | head -1)
+          chmod +x "$BIN"
+          (cd "$(dirname "$BIN")" && ./cfst -o "$OLDPWD/cfst.csv" -p 443 -t 20 -n 20 \
+            -url 'https://speed.cloudflare.com/__down?bytes=10000000') || true
+          echo "CFST_LABEL=cfst-azure" >> "$GITHUB_ENV"
+          if [ -f cfst.csv ]; then head -3 cfst.csv; else echo "cfst 未产出结果，跳过自扫合并"; fi
+
+      - name: 合并并上传 Gist
+        env:
+          GH_TOKEN: ${{ secrets.PAT }}
+          GIST_ID: ${{ vars.CFIP_GIST_ID }}
+        run: |
+          set -e
+          python3 .github/scripts/cfip/build_pool.py --out out --cfst cfst.csv --cfst-label "${CFST_LABEL:-cfst-local}"
+          test "$(wc -l < out/cfip-all.txt)" -ge 20 || { echo "::error::池子条目过少"; exit 1; }
+          for f in out/cfip-*.txt; do
+            name=$(basename "$f")
+            if [ ! -s "$f" ]; then echo "空文件跳过 $name"; continue; fi
+            cur=$(gh api "gists/$GIST_ID" --jq ".files[\"$name\"].content" 2>/dev/null || true)
+            if [ "$cur" = "$(cat "$f")" ]; then
+              echo "未变化 $name"
+              continue
+            fi
+            jq -n --arg n "$name" --arg c "$(cat "$f")" '{files:{($n):{content:$c}}}' > payload.json
+            gh api -X PATCH "gists/$GIST_ID" --input payload.json >/dev/null
+            echo "已更新 $name"
+          done

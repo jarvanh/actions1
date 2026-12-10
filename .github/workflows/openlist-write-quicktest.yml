@@ -1,0 +1,57 @@
+# 快速写测试：直接验证 wopan175 的剩余空间能否接收新文件（2026-12-05）
+# 不写源端；只在 openlist:wopan175/wopan176Crypt/_write_test/ 写 1 个 1MiB 文件并删除。
+name: openlist-write-quicktest
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "写测试目标目录"
+        required: false
+        type: string
+        default: "openlist:wopan175/wopan176Crypt/_write_test"
+concurrency: openlist-write-quicktest
+permissions:
+  contents: read
+jobs:
+  write:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      OPENLIST_ADMIN_PASSWORD: ${{ secrets.OPENLIST_ADMIN_PASSWORD }}
+      TARGET: ${{ inputs.target }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: rclone-install
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" install
+      - name: rclone-config
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE }}
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" config
+      - name: 拉起 OpenList
+        run: |
+          set -e
+          docker rm -f openlist-wt 2>/dev/null || true
+          sudo mkdir -p /opt/openlist-data; sudo chmod 0777 /opt/openlist-data
+          rclone copy dropbox:self-hosted/openlist/data /opt/openlist-data \
+            --exclude 'data.db-wal' --exclude 'data.db-shm' --exclude 'data.db-journal' \
+            --exclude 'log/**' --exclude 'temp/**'
+          docker run -d --restart=no -v /opt/openlist-data:/opt/openlist/data \
+            -p 5244:5244 -e PUID=0 -e PGID=0 -e UMASK=022 \
+            --name=openlist-wt openlistteam/openlist:beta
+      - name: 就绪 + 写测试
+        run: |
+          set -uo pipefail
+          source "$GITHUB_WORKSPACE/.github/scripts/openlist/load_all.sh"
+          for i in 1 2 3; do wait_openlist_ready && break || { docker rm -f openlist-wt 2>/dev/null || true; sudo rm -rf /opt/openlist-data; sudo mkdir -p /opt/openlist-data; sudo chmod 0777 /opt/openlist-data; rclone copy dropbox:self-hosted/openlist/data /opt/openlist-data --exclude 'data.db-wal' --exclude 'data.db-shm' --exclude 'data.db-journal' --exclude 'log/**' --exclude 'temp/**'; docker run -d --restart=no -v /opt/openlist-data:/opt/openlist/data -p 5244:5244 -e PUID=0 -e PGID=0 -e UMASK=022 --name=openlist-wt openlistteam/openlist:beta; sleep 30; }; done
+          wait_openlist_ready || { echo '容器未就绪'; exit 1; }
+          head -c 1048576 /dev/urandom > /tmp/wt.bin
+          echo "== 写入 $TARGET/1m.bin =="
+          rclone copyto /tmp/wt.bin "$TARGET/1m.bin" --retries 1 2>&1 | tail -8
+          echo "== 回读 =="
+          rclone lsl "$TARGET" 2>&1 | tail -5
+          echo "== 清理 =="
+          rclone deletefile "$TARGET/1m.bin" 2>&1 | tail -3 || true
+      - name: 收尾
+        if: always()
+        run: docker rm -f openlist-wt 2>/dev/null || true
