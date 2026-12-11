@@ -33,11 +33,22 @@ HANDOFF_AI_REMOTE="$HANDOFF_REMOTE_DIR/ai.json"
 HANDOFF_STATE_DIR="/tmp/openclaw-handoff"
 HANDOFF_RSYNC_PORT="${HANDOFF_RSYNC_PORT:-8730}"
 HANDOFF_PROTOCOL=1
+# GitHub API 是保活循环里的外部依赖；没有超时会把一次 tick 的延迟累积进
+# 固定计数器，最终把交接推过 Actions 的 6h 硬上限。
+HANDOFF_GH_TIMEOUT_SEC="${HANDOFF_GH_TIMEOUT_SEC:-15}"
+case "$HANDOFF_GH_TIMEOUT_SEC" in
+  ''|*[!0-9]*) HANDOFF_GH_TIMEOUT_SEC=15 ;;
+esac
+HANDOFF_RCLONE_TIMEOUT_SEC="${HANDOFF_RCLONE_TIMEOUT_SEC:-30}"
+case "$HANDOFF_RCLONE_TIMEOUT_SEC" in
+  ''|*[!0-9]*) HANDOFF_RCLONE_TIMEOUT_SEC=30 ;;
+esac
 # 预算（分钟）：T-12min 触发继任者 → T-4min 就绪看门狗 → 死线交出
 HANDOFF_TRIGGER_BEFORE_MIN="${HANDOFF_TRIGGER_BEFORE_MIN:-12}"
-HANDOFF_READY_DEADLINE_MIN="${HANDOFF_READY_DEADLINE_MIN:-7}"
-# 继任者等 CUTOVER 上限；旧轮等 serving 上限（两者错开，旧轮先行超时回退）
-HANDOFF_CUTOVER_WAIT_SEC="${HANDOFF_CUTOVER_WAIT_SEC:-1500}"
+HANDOFF_READY_DEADLINE_MIN="${HANDOFF_READY_DEADLINE_MIN:-4}"
+# 继任者等 CUTOVER 上限；旧轮等 serving 上限（两者错开，旧轮先行超时回退）。
+# 继任者最多等 12 分钟，避免旧轮已经失联后继任者空占 runner 25 分钟。
+HANDOFF_CUTOVER_WAIT_SEC="${HANDOFF_CUTOVER_WAIT_SEC:-720}"
 # 2026-11-14 复核：收尾预算 26min = serving 等待 + 归档等固定步骤。
 # serving 正常 200-300s 到达；900s 的旧上限在最坏情况下把收尾挤超预算
 #（实测 11-14：双重等待 35min 撞 360min 硬上限被杀）。改为 600s：
@@ -52,15 +63,20 @@ handoff_init() { mkdir -p "$HANDOFF_STATE_DIR" 2>/dev/null || true; }
 # serve 轮=false，交接继任轮=true（HANDOFF_OF 由 job env 注入）
 handoff_is_successor() { [ -n "${HANDOFF_OF:-}" ]; }
 
+# 所有交接脚本共用有界 GitHub API 调用，避免单次网络卡顿拖长保活循环。
+handoff_gh() {
+  timeout "${HANDOFF_GH_TIMEOUT_SEC}s" gh "$@"
+}
+
 # handoff_put <remote> <json 字符串>：rcat 单对象覆盖写
 handoff_put() {
-  printf '%s' "$2" | rclone rcat "$1" >/dev/null 2>&1
+  printf '%s' "$2" | timeout "${HANDOFF_RCLONE_TIMEOUT_SEC}s" rclone rcat "$1" >/dev/null 2>&1
 }
 
 # handoff_get <remote> <jq 表达式>：读不到/解析失败一律输出空串，绝不上抛
 handoff_get() {
   local out=""
-  out="$(rclone cat "$1" 2>/dev/null | jq -r "$2 // empty" 2>/dev/null | head -n 1 || true)"
+  out="$(timeout "${HANDOFF_RCLONE_TIMEOUT_SEC}s" rclone cat "$1" 2>/dev/null | jq -r "$2 // empty" 2>/dev/null | head -n 1 || true)"
   printf '%s' "${out:-}"
 }
 
@@ -92,7 +108,7 @@ handoff_new_state() { # <successor_run 期望值>
 }
 
 handoff_run_status() { # <run_id> → queued|in_progress|completed|unknown
-  gh api "repos/${GITHUB_REPOSITORY}/actions/runs/$1" --jq '.status' 2>/dev/null || echo "unknown"
+  handoff_gh api "repos/${GITHUB_REPOSITORY}/actions/runs/$1" --jq '.status' 2>/dev/null || echo "unknown"
 }
 
 # 手写 JSON 免转义坑：字段全是受控值（数字/枚举/IP），不拼接用户输入

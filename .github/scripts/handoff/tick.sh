@@ -16,10 +16,12 @@ fi
 REMAIN="${1:-0}"
 case "$REMAIN" in ''|*[!0-9]*) REMAIN=0 ;; esac
 TRIGGER_AT=$(( ${HANDOFF_TRIGGER_BEFORE_MIN:-12} * 60 ))
-READY_AT=$(( ${HANDOFF_READY_DEADLINE_MIN:-4} * 60 ))
+READY_AT=$(( ${HANDOFF_READY_DEADLINE_MIN} * 60 ))
 SID_FILE="$HANDOFF_STATE_DIR/successor-run-id"
 ENABLED="$HANDOFF_STATE_DIR/enabled"
 READY_OK="$HANDOFF_STATE_DIR/ready-ok"
+DISPATCH_MARKER="$HANDOFF_STATE_DIR/dispatching"
+DISPATCH_GIVEUP="$HANDOFF_STATE_DIR/dispatch-giveup"
 
 # ── 手动交接开关（2026-11-11）──
 # 用法：ssh runner@openclaw 'touch /tmp/openclaw-handoff-request'
@@ -31,8 +33,25 @@ FORCE_FILE="${HANDOFF_FORCE_FILE:-/tmp/openclaw-handoff-request}"
 FORCE=0
 if [ -f "$FORCE_FILE" ]; then FORCE=1; fi
 
+# workflow_dispatch 成功但 run 列表暂时不可读时，保留 marker，后续 tick 只查找
+# 已派发的 run，不重复派发继任者。
+find_successor_run() {
+  local t0="$1"
+  local sid="" deadline
+  deadline=$((t0 + 300))
+  for _i in $(seq 1 30); do
+    [ "$(date +%s)" -lt "$deadline" ] || break
+    sid="$(handoff_gh run list --repo "${GITHUB_REPOSITORY}" --workflow openclaw.yml \
+      --limit 100 --json databaseId,event,createdAt --jq \
+      "[.[] | select(.event==\"workflow_dispatch\" and .databaseId != ${GITHUB_RUN_ID} and .createdAt >= \"$(date -u -d \"@${t0}\" '+%Y-%m-%dT%H:%M:%SZ')\")] | sort_by(.createdAt) | reverse | .[0].databaseId" 2>/dev/null | head -n 1 || true)"
+    case "${sid:-}" in ''|*[!0-9]*) sid="" ;; *) printf '%s\n' "$sid"; return 0 ;; esac
+    sleep 2
+  done
+  return 1
+}
+
 # ── 1. 触发继任者（T-12min 或手动请求，一次性）──
-if [ ! -f "$SID_FILE" ] && [ "$REMAIN" -gt 0 ] && { [ "$FORCE" = 1 ] || [ "$REMAIN" -le "$TRIGGER_AT" ]; }; then
+if [ ! -f "$SID_FILE" ] && [ ! -f "$DISPATCH_GIVEUP" ] && [ "$REMAIN" -gt 0 ] && { [ "$FORCE" = 1 ] || [ "$REMAIN" -le "$TRIGGER_AT" ]; }; then
   # 2026-12-03（主人拍板）：只传「偏好」，绝不传 pin。
   # 旧逻辑把上一轮 ACTIVE_BACKEND 当 ai_backend 传给继任轮，而 ai_backend 非 auto
   # 就是 pinned（不降级、不重试主用）——一次瞬时降级被永久继承，OmniRoute 再也
@@ -56,25 +75,30 @@ if [ ! -f "$SID_FILE" ] && [ "$REMAIN" -gt 0 ] && { [ "$FORCE" = 1 ] || [ "$REMA
       *) echo "[handoff-tick] ⚠️ 忽略非法交接后端：${_req}" ;;
     esac
   fi
-  _t0=$(date +%s)
+  if [ -s "$DISPATCH_MARKER" ]; then
+    _t0="$(cat "$DISPATCH_MARKER" 2>/dev/null | tr -dc '0-9')"
+    [ -n "${_t0:-}" ] || _t0="$(date +%s)"
+    echo "[handoff-tick] ⏳ 已派发继任者，等待 GitHub 返回 run id（不重复派发）"
+  else
+    _t0=$(date +%s)
+    printf '%s\n' "$_t0" > "$DISPATCH_MARKER"
+    if ! handoff_gh workflow run openclaw.yml --repo "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF_NAME:-main}" \
+        -f handoff_of="$GITHUB_RUN_ID" -f preferred_backend="$_backend" 2>/dev/null; then
+      # 请求超时不等于 GitHub 没有接受 dispatch；保留 marker，先查找已创建的
+      # run，避免网络抖动导致重复派发两个继任者。
+      echo "[handoff-tick] ⚠️ gh workflow run 返回失败/超时，保留 marker 继续查找已接受的 dispatch"
+    fi
+  fi
   if [ "$FORCE" = 1 ]; then
     echo "[handoff-tick] 🖐 手动交接请求：立即派发继任者（不等 T-${TRIGGER_AT}s，剩余 ${REMAIN}s）"
   else
     echo "[handoff-tick] T-${REMAIN}s：触发继任者（handoff_of=$GITHUB_RUN_ID preferred_backend=${_backend:-none}）"
   fi
-  if gh workflow run openclaw.yml --repo "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF_NAME:-main}" \
-      -f handoff_of="$GITHUB_RUN_ID" -f preferred_backend="$_backend" 2>/dev/null; then
-    # 拿新 run id：workflow_dispatch 里 createdAt 晚于触发瞬间、且非本 run 的最新一个。
-    # 手动 dispatch 撞车的概率 = 用户恰在这 2s 内手动跑（可忽略），createdAt 过滤兜一层。
-    _sid=""
-    for _i in $(seq 1 30); do
-      _sid="$(gh run list --repo "${GITHUB_REPOSITORY}" --workflow openclaw.yml \
-        --json databaseId,event,createdAt --jq \
-        "[.[] | select(.event==\"workflow_dispatch\" and .databaseId != ${GITHUB_RUN_ID} and .createdAt >= \"$(date -u -d "@$_t0" '+%Y-%m-%dT%H:%M:%SZ')\")] | sort_by(.createdAt) | reverse | .[0].databaseId" 2>/dev/null | head -n 1 || true)"
-      case "${_sid:-}" in ''|*[!0-9]*) _sid="" ;; *) break ;; esac
-      sleep 2
-    done
+  # 拿新 run id：workflow_dispatch 的 createdAt 晚于触发瞬间，marker 让重复 tick
+  # 在 API 延迟期间只查找，不会再产生第二个继任者。
+  if _sid="$(find_successor_run "$_t0")"; then
     if [ -n "$_sid" ]; then
+      rm -f "$DISPATCH_MARKER"
       echo "$_sid" > "$SID_FILE"
       : > "$ENABLED"
       # 2026-11-17：把「已武装」写到 Dropbox，供额度看板显示交接状态
@@ -101,11 +125,14 @@ if [ ! -f "$SID_FILE" ] && [ "$REMAIN" -gt 0 ] && { [ "$FORCE" = 1 ] || [ "$REMA
       if [ "$FORCE" = 1 ]; then
         echo "[handoff-tick] 🖐 手动模式：等继任者 ready 后立即请求交出（不做 T-4min 取消）"
       fi
-    else
-      echo "[handoff-tick] ⚠️ 触发成功但 60s 内拿不到新 run id，交接放弃 → 死线走传统收尾"
-    fi
   else
-    echo "[handoff-tick] ⚠️ gh workflow run 失败，交接放弃 → 死线走传统收尾"
+    if [ "$(date +%s)" -ge $((_t0 + 300)) ]; then
+      : > "$DISPATCH_GIVEUP"
+      echo "[handoff-tick] ⚠️ 继任者已派发但 5min 内仍未出现在 run 列表，放弃交接并走传统收尾"
+    else
+      echo "[handoff-tick] ⏳ 继任者已派发但暂未出现在 run 列表，保留 marker 等下一次 tick"
+    fi
+    fi
   fi
 fi
 
@@ -136,7 +163,7 @@ if [ -f "$ENABLED" ] && [ -f "$SID_FILE" ] && [ ! -f "$READY_OK" ] && [ "$REMAIN
       echo "[handoff-tick] ✅ 继任者就绪（state=$_st），交接继续"
       ;;
     *)
-      gh run cancel "$_sid" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || true
+      handoff_gh run cancel "$_sid" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || true
       rm -f "$ENABLED"
       echo "[handoff-tick] ⛔ 继任者 T-4min 未就绪（state=${_st:-<无标记>}），已取消 → 死线走传统收尾"
       ;;

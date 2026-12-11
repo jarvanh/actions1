@@ -8,9 +8,15 @@
 # 这是 GitHub Actions 里唯一能从一个 step 干净终止整个 job 的手段。
 set -uo pipefail
 
-others="$(gh run list --repo "${GITHUB_REPOSITORY}" --workflow openclaw.yml \
+_gh_timeout="${HANDOFF_GH_TIMEOUT_SEC:-15}"
+case "$_gh_timeout" in ''|*[!0-9]*) _gh_timeout=15 ;; esac
+if ! others="$(timeout "${_gh_timeout}s" gh run list --repo "${GITHUB_REPOSITORY}" \
+  --workflow openclaw.yml --limit 100 \
   --json databaseId,status \
-  --jq "[.[] | select(.databaseId != ${GITHUB_RUN_ID} and .status != \"completed\")] | length" 2>/dev/null || echo 0)"
+  --jq "[.[] | select(.databaseId != ${GITHUB_RUN_ID} and .status != \"completed\")] | length" 2>/dev/null)"; then
+  echo "❌ [handoff-guard] GitHub API 查询超时/失败，拒绝启动本轮（等待恢复看门狗重试）"
+  exit 1
+fi
 case "${others:-0}" in ''|*[!0-9]*) others=0 ;; esac
 
 if [ "$others" -gt 0 ]; then
@@ -19,7 +25,7 @@ if [ "$others" -gt 0 ]; then
   # 于是会在一台从未部署任何服务的 VM 上执行最终归档，四个对象全「未初始化」
   # 并刷三条失败告警（run 42950865534 实测）。标记让收尾静默跳过。
   : > /tmp/openclaw-guard-declined
-  gh run cancel "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || true
+  timeout "${_gh_timeout}s" gh run cancel "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || true
   # 给取消传播留时间：若 20s 后仍没被取消，走 exit 1 兜底
   #（后续步骤多数带 !cancelled()，取消落地后照常跳过；个别 continue-on-error
   #  步骤即便抢跑，也只会在 ~20s 后随 job 死掉，无落盘副作用）

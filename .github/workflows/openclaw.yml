@@ -4883,18 +4883,24 @@ jobs:
             # 时间戳缺失（理论兜底）：按已耗 32 分钟计，睡到死线，宁可少保活不越线
             JOB_START_EPOCH=$((NOW_EPOCH - 32*60))
           fi
+          # 2026-12-11：保活必须以绝对 epoch 为准。旧实现用 `_waited += 15`，
+          # 但每次 tick 还会执行 GitHub API / rclone，命令耗时未计入计数，
+          # 交接逐轮漂移，最终撞上 Actions 6h 硬上限（run 48668075281 实锤）。
+          DEADLINE_EPOCH=$((JOB_START_EPOCH + DEADLINE_MINUTES*60))
           ELAPSED_SECONDS=$((NOW_EPOCH - JOB_START_EPOCH))
-          SLEEP_SECONDS=$((DEADLINE_MINUTES*60 - ELAPSED_SECONDS))
-          if [ "${SLEEP_SECONDS}" -lt 60 ]; then SLEEP_SECONDS=60; fi
-          echo "Keep alive: job 已运行 $((ELAPSED_SECONDS/60))m$((ELAPSED_SECONDS%60))s，睡 $((SLEEP_SECONDS/60))m$((SLEEP_SECONDS%60))s 后进入最终归档（死线=job 起 ${DEADLINE_MINUTES}m）"
+          SLEEP_SECONDS=$((DEADLINE_EPOCH - NOW_EPOCH))
+          if [ "${SLEEP_SECONDS}" -lt 0 ]; then SLEEP_SECONDS=0; fi
+          echo "Keep alive: job 已运行 $((ELAPSED_SECONDS/60))m$((ELAPSED_SECONDS%60))s，距绝对死线剩 $((SLEEP_SECONDS/60))m$((SLEEP_SECONDS%60))s（死线=job 起 ${DEADLINE_MINUTES}m）"
           FINAL_ARCHIVE_WARNING_BEFORE_MINUTES=15
-          WARNING_DELAY_SECONDS=$((SLEEP_SECONDS - FINAL_ARCHIVE_WARNING_BEFORE_MINUTES*60))
+          WARNING_EPOCH=$((DEADLINE_EPOCH - FINAL_ARCHIVE_WARNING_BEFORE_MINUTES*60))
+          WARNING_DELAY_SECONDS=$((WARNING_EPOCH - NOW_EPOCH))
           if [ "${WARNING_DELAY_SECONDS}" -lt 0 ]; then WARNING_DELAY_SECONDS=0; fi
           # ── 2026-11-02（C，两段式告警）：T-15 预告 + T-2 真停机倒计时 ──
           # 旧单段告警让人从 T-15 就不敢用（白等 13 分钟）。A1 反转后数据安全边界 =
           # 2.5 停网关瞬间（归档启动后 ~2min 内发生），真正该停手的是 T-2。
           SHUTDOWN_WARNING_BEFORE_MINUTES=2
-          SHUTDOWN_DELAY_SECONDS=$((SLEEP_SECONDS - SHUTDOWN_WARNING_BEFORE_MINUTES*60))
+          SHUTDOWN_EPOCH=$((DEADLINE_EPOCH - SHUTDOWN_WARNING_BEFORE_MINUTES*60))
+          SHUTDOWN_DELAY_SECONDS=$((SHUTDOWN_EPOCH - NOW_EPOCH))
           if [ "${SHUTDOWN_DELAY_SECONDS}" -lt 0 ]; then SHUTDOWN_DELAY_SECONDS=0; fi
 
           # 真源只在 step 顶层 source 一次（规范 · 通知函数的正确接法）：本函数会以 `&` 后台执行，
@@ -4902,18 +4908,27 @@ jobs:
           # 覆写会被静默还原成真发，且子 shell 里看不出任何异常。
           source "${GITHUB_WORKSPACE}/.github/scripts/telegram/tg_notify.sh"
 
+          # 绝对 epoch 休眠：tick/API 延迟不会把告警继续推迟。
+          sleep_until_epoch() {
+            local target="$1" now remaining
+            while :; do
+              now="$(date +%s)"
+              remaining=$((target - now))
+              [ "$remaining" -gt 0 ] || return 0
+              [ "$remaining" -le 15 ] || remaining=15
+              sleep "$remaining"
+            done
+          }
+
           send_final_archive_warning() {
-            sleep "${WARNING_DELAY_SECONDS}"
+            sleep_until_epoch "$WARNING_EPOCH"
             if [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_CHAT_ID:-}" ]; then
-              # 统一 HTML 版式 + 统一收尾区（真源已在 step 顶层 source，规范 · 通知函数的正确接法）
               msg=""
               tg_add_title msg "ℹ️ OpenClaw 约 ${FINAL_ARCHIVE_WARNING_BEFORE_MINUTES} 分钟后进入收尾"
-              # A1 反转：真正停手点是 T-2 停机倒计时，本条只是预告——收尾前仍可正常使用
               tg_add_kv msg "随后执行" "收尾流程启动（服务仍在线）"
               tg_add_kv msg "停机倒计时" "约 $((FINAL_ARCHIVE_WARNING_BEFORE_MINUTES - SHUTDOWN_WARNING_BEFORE_MINUTES)) 分钟后另发，届时请停手"
               tg_add_note msg "本次为预告；可继续正常使用，停机前另有倒计时通知。"
               tg_add_footer msg
-              # 统一走发送层（退化/429 重试内置）
               send_tg "$msg" || true
             else
               echo "⚠️ Telegram secrets missing, skip final archive warning."
@@ -4921,11 +4936,9 @@ jobs:
           }
 
           send_shutdown_warning() {
-            sleep "${SHUTDOWN_DELAY_SECONDS}"
-            # alert 档不加凭据静默守卫：凭据缺失由发送层失败留痕（规范 · 接线）
+            sleep_until_epoch "$SHUTDOWN_EPOCH"
             msg=""
             tg_add_title msg "⛔ OpenClaw 约 ${SHUTDOWN_WARNING_BEFORE_MINUTES} 分钟后停机"
-            # A1 反转后的真停机口径：停机瞬间 = 数据安全边界，停机前写入都安全
             tg_add_kv msg "随后执行" "停 OpenClaw（落定数据）→ 归档 → 停 AI 栈"
             tg_add_note msg "请在此 ${SHUTDOWN_WARNING_BEFORE_MINUTES} 分钟内保存状态或完成当前操作；停机后写入不再入档。"
             tg_add_footer msg
@@ -4954,8 +4967,7 @@ jobs:
           # 手动交接（tick.sh 检测到继任者 ready 后写同一文件）也走这里：
           # 提前结束保活 → 收尾步骤里的 cutover.sh 等 serving。
           REQUEST_FILE="${HANDOFF_RESTART_REQUEST:-/tmp/openclaw-restart-request}"
-          _waited=0
-          while [ "$_waited" -lt "$SLEEP_SECONDS" ]; do
+          while :; do
             if [ -f "$REQUEST_FILE" ]; then
               echo "🔄 收到重启请求（$(cat "$REQUEST_FILE" 2>/dev/null || echo 'no detail')），提前结束保活，进入最终归档"
               # 预告/倒计时后台任务按原 SLEEP_SECONDS 计时，早退后会在归档中途
@@ -4964,12 +4976,22 @@ jobs:
               kill "$(cat /tmp/openclaw-shutdown-warning.pid 2>/dev/null)" 2>/dev/null || true
               break
             fi
+            _now="$(date +%s)"
+            _remain=$((DEADLINE_EPOCH - _now))
+            if [ "$_remain" -le 0 ]; then
+              echo "⏰ Keep alive 到达绝对死线，进入最终归档"
+              break
+            fi
             # 2026-11-10 Phase 1：交接 tick —— T-12min 触发继任者、T-4min 就绪看门狗。
-            # 幂等（tick.sh 内部状态文件），失败只告警不掀保活（死线照常走传统收尾）。
-            bash "$GITHUB_WORKSPACE/.github/scripts/handoff/tick.sh" "$((SLEEP_SECONDS - _waited))" \
+            # 失败只告警；下一轮按绝对 epoch 重新计算，tick/API 耗时不会漂移死线。
+            timeout 90 bash "$GITHUB_WORKSPACE/.github/scripts/handoff/tick.sh" "$_remain" \
               || echo "::warning::[handoff-tick] tick 失败（忽略，传统收尾兜底）"
-            sleep 15
-            _waited=$((_waited + 15))
+            _now="$(date +%s)"
+            _remain=$((DEADLINE_EPOCH - _now))
+            [ "$_remain" -gt 0 ] || break
+            _sleep=15
+            [ "$_remain" -lt "$_sleep" ] && _sleep="$_remain"
+            sleep "$_sleep"
           done
 
       - name: Notify AI gateway usage report
@@ -6353,7 +6375,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "Triggering next openclaw.yml run. GitHub Actions concurrency will keep it singleton."
-          gh workflow run openclaw.yml \
+          timeout 30 gh workflow run openclaw.yml \
             --repo "${{ github.repository }}" \
             --ref "${{ github.ref_name }}"
           # 2026-11-09：把新 run 链接发出来。优雅重启路径下本 VM 即将销毁，
@@ -6362,7 +6384,7 @@ jobs:
           # 刻意不 set -e 语义：发不出链不阻挡接力。
           _new=""
           for _i in $(seq 1 15); do
-            _new="$(gh run list --repo "${{ github.repository }}" --workflow openclaw.yml --limit 1 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)"
+            _new="$(timeout 15 gh run list --repo "${{ github.repository }}" --workflow openclaw.yml --limit 1 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)"
             [ -n "$_new" ] && break
             sleep 2
           done

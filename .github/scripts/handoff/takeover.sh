@@ -66,7 +66,7 @@ abort_takeover() { # <原因>
   echo "⛔ [takeover] 接管失败：$1 → 自我取消（数据由旧轮传统收尾兜底，零丢失）"
   handoff_put "$HANDOFF_NEW_REMOTE" "$(handoff_new_json aborted)"
   : > "$HANDOFF_STATE_DIR/aborted"
-  gh run cancel "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || true
+  handoff_gh run cancel "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || true
   sleep 30   # 给取消传播留时间；若仍在跑，后续 gate 会再垫 45s
   exit 1
 }

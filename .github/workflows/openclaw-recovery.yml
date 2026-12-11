@@ -1,0 +1,74 @@
+name: openclaw orphan recovery
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: openclaw-orphan-recovery
+  cancel-in-progress: true
+
+jobs:
+  recover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check for an active service run
+        id: active
+        shell: bash
+        run: |
+          set -euo pipefail
+          # API 查询失败时 fail-closed，避免误派第二个服务 VM。
+          active="$(timeout 20 gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/openclaw.yml/runs?per_page=100" \
+            --jq '[.workflow_runs[] | select(.status != "completed")] | length')"
+          case "$active" in
+            ''|*[!0-9]*)
+              echo "❌ 无法可靠解析活动 run 数量，停止恢复"
+              exit 1
+              ;;
+          esac
+          echo "active_runs=$active"
+          if [ "$active" -gt 0 ]; then
+            echo "recover=false" >> "$GITHUB_OUTPUT"
+            echo "✅ 检测到 ${active} 个未完成服务 run，不派发恢复轮"
+          else
+            latest="$(timeout 20 gh api \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/openclaw.yml/runs?per_page=1" \
+              --jq '.workflow_runs[0] | [.conclusion // "", .updated_at // ""] | @tsv')"
+            latest_conclusion="${latest%%$'\t'*}"
+            latest_updated="${latest#*$'\t'}"
+            latest_epoch=0
+            if [ -n "$latest_updated" ]; then
+              latest_epoch="$(date -u -d "$latest_updated" +%s 2>/dev/null || echo 0)"
+            fi
+            now_epoch="$(date +%s)"
+            # 被取消的旧 VM 可能还没从服务端完全退场；留 15 分钟缓冲，
+            # 避免恢复轮与取消传播中的残留服务双跑。
+            if [ "$latest_conclusion" = "cancelled" ] && [ "$latest_epoch" -gt 0 ] \
+              && [ $((now_epoch - latest_epoch)) -lt 900 ]; then
+              echo "recover=false" >> "$GITHUB_OUTPUT"
+              echo "⏳ 最近服务 run 刚被取消，先等待 15min 让旧 runner 完成退场"
+            else
+              echo "recover=true" >> "$GITHUB_OUTPUT"
+              echo "⚠️ 没有未完成服务 run，进入孤儿恢复"
+            fi
+          fi
+
+      - name: Dispatch a traditional recovery run
+        if: steps.active.outputs.recover == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # traditional 绕过残留 handoff 标记，先恢复可用服务；下一轮再回到 warm standby。
+          timeout 30 gh workflow run openclaw.yml \
+            --repo "$GITHUB_REPOSITORY" --ref main \
+            -f startup_mode=traditional
+          echo "✅ 已派发 openclaw traditional recovery run"
