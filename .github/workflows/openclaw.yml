@@ -3185,19 +3185,13 @@ jobs:
             esac
           }
 
-          # 2026-12-10 空间闸门：主包单轮峰值 ≈ staging 16.7G + 压缩包 8.1G ≈ 25G。
-          # 开局可用不足时直接在 rsync 前跳过（exit 28 与 pigz ENOSPC 同一退出码，
-          # 但日志明确写出 skip，避免半程烧掉 1 小时后才失败）。流式模式输出走 stdout，
-          # 不落本地文件，不适用本闸门。
+          # 2026-12-11：空间闸门移到派生副本清理之后。
+          # 旧顺序先判 25GiB、再剪 *.convergence，导致「正是旧副本把空间吃掉」时
+          # 永远进不了清理分支，连续报 rc=28。流式模式本身不落压缩包，不受此闸门影响；
+          # 文件模式仍保留闸门，避免 pigz 在磁盘写满后白烧一小时。
           if [ "$OUTPUT_TAR" != "-" ]; then
-            _avail_kb=$(df -Pk /tmp | awk 'NR==2 {print $4+0}')
-            if [ "$_avail_kb" -lt $((25 * 1024 * 1024)) ]; then
-              echo "openclaw_archive_skip_low_disk avail_kb=$_avail_kb need_kb=$((25*1024*1024))" >&2
-              exit 28
-            fi
+            rm -f -- "$OUTPUT_TAR"
           fi
-
-          rm -f "$OUTPUT_TAR"
 
           if [ ! -d "$SRC_DIR" ]; then
             echo "openclaw_dir_missing"
@@ -3273,7 +3267,7 @@ jobs:
             # 每次 doctor/升级迁移都会生成一批新版，旧的永不自动清，实测积压 20 个 / 6.68GB，
             # 占 agents/ 12G 的大头、主包 8.1G 的根因。与迁移 bak 同口径 24h 后剪：
             # 活跃库健康 + 云端主包可回滚，保留 24h 足够应对本轮升级回滚。
-            find "$SRC_DIR/agents" -name '*.convergence' -type f -mmin +"$PRUNE_MIGRATION_BAK_MINS" -print0 2>/dev/null
+            find "$SRC_DIR" -name '*.convergence' -type f -mmin +"$PRUNE_MIGRATION_BAK_MINS" -print0 2>/dev/null
           } > "$prune_victims" || true
           prune_bytes=0
           prune_count=0
@@ -3287,6 +3281,16 @@ jobs:
           rm -f "$prune_victims"
           if [ "$prune_count" -gt 0 ]; then
             echo "openclaw_pruned_derived_copies count=$prune_count bytes=$prune_bytes days=$PRUNE_DAYS"
+          fi
+
+          # 主包单轮峰值约为 staging 16.7GiB + 压缩包 8.1GiB ≈ 25GiB。
+          # 派生副本已先按龄清理，文件模式此时再判空间；流式模式不落本地压缩包。
+          if [ "$OUTPUT_TAR" != "-" ]; then
+            _avail_kb=$(df -Pk /tmp | awk 'NR==2 {print $4+0}')
+            if [ "$_avail_kb" -lt $((25 * 1024 * 1024)) ]; then
+              echo "openclaw_archive_skip_low_disk avail_kb=$_avail_kb need_kb=$((25*1024*1024))" >&2
+              exit 28
+            fi
           fi
 
           # 2026-11-19 主人拍板：备份副本与项目工作区不进主包。
@@ -3321,6 +3325,7 @@ jobs:
             --exclude '/logs/**' \
             --exclude '/cache/**' \
             --exclude '/backups/**' \
+            --exclude '*.convergence' \
             --exclude 'workspace/MinOrder/node_modules' \
             --exclude 'workspace/MinOrder/**/node_modules' \
             --exclude 'workspace/MinOrder/target' \
@@ -4451,7 +4456,38 @@ jobs:
               rm -rf /tmp/zcode2api-data-archive-stage.* 2>/dev/null || true
             ) 9>>"$LOCK_Z2A" 2>/dev/null || echo "⚠️ zcode2api 归档锁被持有，跳过其 staging 清理" >&2
           }
+
+          # 2026-12-11：update/doctor recovery capture 可能长期留在
+          # ~/.openclaw.update-captures。只回收已完成、带完整 manifest、
+          # 没有 partial seal、且超过保留期的旧 capture；始终保留最新两份。
+          prune_update_captures() {
+            local root="$HOME/.openclaw.update-captures"
+            local keep1="" keep2="" path bytes count=0 total=0
+            local days="${OPENCLAW_UPDATE_CAPTURE_PRUNE_DAYS:-2}"
+            local mins=$(( days * 1440 ))
+            [ -d "$root" ] || return 0
+            keep1="$(find "$root" -mindepth 1 -maxdepth 1 -type d -name 'doctor-*' -printf '%T@ %p\n' 2>/dev/null | sort -nr | sed -n '1s/^[^ ]* //p')"
+            keep2="$(find "$root" -mindepth 1 -maxdepth 1 -type d -name 'doctor-*' -printf '%T@ %p\n' 2>/dev/null | sort -nr | sed -n '2s/^[^ ]* //p')"
+            while IFS= read -r -d '' path; do
+              [ -n "$path" ] || continue
+              if [ "$path" = "$keep1" ] || [ "$path" = "$keep2" ]; then
+                continue
+              fi
+              [ -f "$path/manifest.json" ] || continue
+              [ ! -e "$path/manifest.json.partial" ] || continue
+              find "$path" -maxdepth 0 -mmin "+$mins" -print -quit 2>/dev/null | grep -q . || continue
+              bytes=$(du -sb -- "$path" 2>/dev/null | awk '{print $1+0}')
+              rm -rf -- "$path" 2>/dev/null || continue
+              total=$(( total + ${bytes:-0} ))
+              count=$(( count + 1 ))
+            done < <(find "$root" -mindepth 1 -maxdepth 1 -type d -name 'doctor-*' -print0 2>/dev/null)
+            if [ "$count" -gt 0 ]; then
+              echo "openclaw_pruned_update_captures count=$count bytes=$total keep_days=$days"
+            fi
+          }
+
           cleanup_archive_outputs
+          prune_update_captures
           PID_FILE="/tmp/openclaw-archive.pid"
 
           # 真源只在 step 顶层 source 一次（规范 · 通知函数的正确接法）：本 step 的归档循环会 fork
@@ -4571,6 +4607,9 @@ jobs:
           fi
 
           while true; do
+            # 必须在空间闸门之前清理：旧 recovery capture / convergence 正是低磁盘时
+            # 最需要回收的对象；先判空间会把清理逻辑永久短路。
+            prune_update_captures
             # 2026-11-17 配额闸门：workflow 起跑时只查一次，而本地循环一轮要写
             # 3.5GB 主包 —— 起跑时余量够，不代表循环期间够。每轮再查一次：
             #   < 1GiB：本轮整体跳过（传不上去，失败分支还会把 /tmp 大包留着，
@@ -4629,40 +4668,119 @@ jobs:
               : # 未到主包周期，跳过（上方已记录原因）
             elif [ "$UNHEALTHY_RUN" = "1" ]; then
               echo "[$(date '+%F %T')] ⏭️ unhealthy run, skip openclaw package archive (main package keeps last healthy state)"
-            # 2026-10-02：归档全程套 timeout —— 循环曾在一个悬挂的归档/上传迭代里卡死
-            # 8 小时（无 timeout 的 rclone/网络调用），期间不归档、不告警、整条归档链静音。
-            # timeout 杀掉后 flock 随之释放、rc=124 走失败分支照常告警，循环得以自愈。
-            elif openclaw_archive_output=$(flock -E 200 -n "$LOCK_OPENCLAW" timeout 40m bash /tmp/create-openclaw-archive.sh "$TMP_OPENCLAW_TAR" 2>&1); then
-              echo "[$(date '+%F %T')] openclaw archive ok, uploading... ${openclaw_archive_output}"
-              # 2026-10-22：为「体积骤降只记录不拦截」而做的 rclone ls 已移除 ——
-              # 该信息不参与任何判定，却给每轮循环加一次最长 5m 的远端往返；
-              # 完整性由归档脚本的关键文件校验把关（体积本就不是「状态全不全」
-              # 的判据，2026-09-12 起「缩水」即不再拦截）。
-              openclaw_upload_output=""
-              if openclaw_upload_output=$(nice -n 19 ionice -c3 timeout 30m rclone copyto "$TMP_OPENCLAW_TAR" "$ARCHIVE_DEST" --dropbox-chunk-size 128M 2>&1); then
-                echo "[$(date '+%F %T')] openclaw upload ok"
-                # 2026-11-10 Phase 0：只有「已落到 Dropbox 的那份包」才配当交接基座，
-                # 故 marker 在上传成功后写（失败/被锁跳过都不写，宁可让收尾那边报
-                # 「无 marker」而不是拿一个不存在的基座算增量）。
-                echo "${_oc_arch_start:-0}" > /tmp/openclaw-archive-marker.openclaw
-                rm -f "$TMP_OPENCLAW_TAR"
-              else
-                rc=$?
-                echo "[$(date '+%F %T')] ⚠️ openclaw.tar.gz upload failed (rc=$rc): ${openclaw_upload_output}"
-                send_telegram_alert "openclaw.tar.gz" "上传失败 · 退出码 $rc" "rclone 上传失败" "${openclaw_upload_output:-无输出}"
-              fi
             else
-              rc=$?
-              if [ "$rc" -eq 200 ]; then
-                echo "[$(date '+%F %T')] ⏭️ previous archive still running, skip this round"
-                sleep 1200
-                continue
+              # 2026-12-11：周期主包与最终收尾统一走流式路径。
+              # 旧路径先落地完整压缩包，再 copyto 上传，峰值 = staging + 压缩包，
+              # 触发 25GiB 闸门；这里 tar|pigz 直接 rclone rcat 到临时对象，
+              # 只保留 staging，校验通过后 moveto 覆盖正式主包。
+              OC_STREAM_DEST="dropbox:self-hosted/.openclaw-periodic-streaming-$(date +%s%N)-$$.tar.gz"
+              OC_STREAM_ERR="/tmp/openclaw-periodic-stream.err"
+              OC_STREAM_UPLOAD_ERR="/tmp/openclaw-periodic-stream-upload.err"
+              OC_STREAM_MOVE_LOG="/tmp/openclaw-periodic-stream-move.log"
+              OC_STREAM_CHECK_STAMP="/tmp/openclaw-periodic-gzip-check.stamp"
+              OC_STREAM_RC=1
+              OC_SRC_KB=$(du -sk "$HOME/.openclaw" 2>/dev/null | awk '{print $1+0}')
+              OC_FREE_KB=$(df -Pk /tmp | awk 'NR==2 {print $4+0}')
+              case "${OC_SRC_KB:-}" in ''|*[!0-9]*) OC_SRC_KB=0 ;; esac
+              case "${OC_FREE_KB:-}" in ''|*[!0-9]*) OC_FREE_KB=0 ;; esac
+              OC_STREAM_NEED_KB=$(( OC_SRC_KB + 8 * 1024 * 1024 ))
+              [ "$OC_STREAM_NEED_KB" -lt $((20 * 1024 * 1024)) ] && OC_STREAM_NEED_KB=$((20 * 1024 * 1024))
+              # staging 需要完整源树及约 8GiB 工作余量；最低保留 20GiB。
+              if [ "$OC_FREE_KB" -lt "$OC_STREAM_NEED_KB" ]; then
+                OC_STREAM_RC=28
+                echo "[$(date '+%F %T')] ⚠️ openclaw stream skipped: avail_kb=$OC_FREE_KB need_kb=$OC_STREAM_NEED_KB"
               else
-                echo "[$(date '+%F %T')] ⚠️ openclaw.tar.gz archive failed in periodic archive (rc=$rc): ${openclaw_archive_output}"
-                send_telegram_alert "openclaw.tar.gz" "归档失败 · 退出码 $rc" "归档脚本执行失败，详见原始输出" "${openclaw_archive_output:-归档脚本无输出}"
+                rclone deletefile "$OC_STREAM_DEST" >/dev/null 2>&1 || true
+                if (
+                  exec 200>>"$LOCK_OPENCLAW"
+                  flock -n 200 || exit 200
+                  timeout 40m bash /tmp/create-openclaw-archive.sh - 2>"$OC_STREAM_ERR" \
+                    | nice -n 19 ionice -c3 rclone rcat --dropbox-chunk-size 128M "$OC_STREAM_DEST" 2>"$OC_STREAM_UPLOAD_ERR"
+                ); then
+                  OC_STREAM_BYTES=$(rclone size --json "$OC_STREAM_DEST" 2>/dev/null | jq -r '.bytes // 0' 2>/dev/null || echo 0)
+                  case "${OC_STREAM_BYTES:-}" in ''|*[!0-9]*) OC_STREAM_BYTES=0 ;; esac
+                  OC_STREAM_MAGIC=$(rclone cat --head 2 "$OC_STREAM_DEST" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+                  OC_STREAM_GOOD=1
+                  if [ "$OC_STREAM_BYTES" -le 0 ] || { [ "$OC_SRC_KB" -gt 0 ] && [ "$OC_STREAM_BYTES" -lt $((OC_SRC_KB * 1024 * 30 / 100)) ]; }; then
+                    OC_STREAM_GOOD=0
+                    echo "⚠️ 流式主包体积异常（${OC_STREAM_BYTES}B，门基准 ${OC_SRC_KB}KB），保留云端旧包"
+                  elif [ "$OC_STREAM_MAGIC" != "1f8b" ]; then
+                    OC_STREAM_GOOD=0
+                    echo "⚠️ 流式主包不是 gzip（${OC_STREAM_MAGIC:-empty}），保留云端旧包"
+                  fi
+                  # 首次运行或每 6 小时做一次完整远端 gzip 校验；每轮仍保留
+                  # 退出码、体积门和 gzip 魔数三道快速校验。
+                  OC_STREAM_STAMP_DATA=$(cat "$OC_STREAM_CHECK_STAMP" 2>/dev/null || true)
+                  OC_STREAM_LAST_TS=${OC_STREAM_STAMP_DATA%% *}
+                  OC_STREAM_LAST_BYTES=${OC_STREAM_STAMP_DATA#* }
+                  case "${OC_STREAM_LAST_TS:-}" in ''|*[!0-9]*) OC_STREAM_LAST_TS=0 ;; esac
+                  OC_STREAM_NOW=$(date +%s)
+                  if [ "$OC_STREAM_GOOD" = "1" ] && { [ $((OC_STREAM_NOW - OC_STREAM_LAST_TS)) -ge 21600 ] || [ "$OC_STREAM_LAST_BYTES" != "$OC_STREAM_BYTES" ]; }; then
+                    if timeout 20m rclone cat "$OC_STREAM_DEST" | timeout 20m gzip -t; then
+                      printf '%s %s\n' "$OC_STREAM_NOW" "$OC_STREAM_BYTES" > "$OC_STREAM_CHECK_STAMP"
+                      echo "✅ 周期流式主包远端 gzip 校验通过"
+                    else
+                      OC_STREAM_GOOD=0
+                      echo "⚠️ 周期流式主包远端 gzip 校验失败，保留云端旧包"
+                    fi
+                  fi
+                  if [ "$OC_STREAM_GOOD" = "1" ] && rclone moveto "$OC_STREAM_DEST" "$ARCHIVE_DEST" >"$OC_STREAM_MOVE_LOG" 2>&1; then
+                    echo "[$(date '+%F %T')] openclaw stream upload ok bytes=$OC_STREAM_BYTES"
+                    echo "${_oc_arch_start:-0}" > /tmp/openclaw-archive-marker.openclaw
+                    OC_STREAM_RC=0
+                  else
+                    echo "⚠️ 流式主包上传完成但校验或原子提升失败：$(tail -n 5 "$OC_STREAM_MOVE_LOG" "$OC_STREAM_ERR" "$OC_STREAM_UPLOAD_ERR" 2>/dev/null)"
+                  fi
+                else
+                  OC_STREAM_RC=$?
+                  if [ "$OC_STREAM_RC" -eq 200 ]; then
+                    echo "[$(date '+%F %T')] ⏭️ previous archive still running, skip this round"
+                  else
+                    echo "⚠️ 流式主包打包/上传失败（rc=$OC_STREAM_RC）：$(tail -n 5 "$OC_STREAM_ERR" "$OC_STREAM_UPLOAD_ERR" 2>/dev/null)"
+                  fi
+                fi
+                rclone deletefile "$OC_STREAM_DEST" >/dev/null 2>&1 || true
+              fi
+
+              # 网络/流式异常时保留旧文件模式作为兜底，但只有剩余空间重新
+              # 达到 25GiB 才允许落地完整压缩包，避免兜底本身重演 ENOSPC。
+              if [ "$OC_STREAM_RC" != "0" ] && [ "$OC_STREAM_RC" != "200" ]; then
+                OC_FALLBACK_FREE_KB=$(df -Pk /tmp | awk 'NR==2 {print $4+0}')
+                case "${OC_FALLBACK_FREE_KB:-}" in ''|*[!0-9]*) OC_FALLBACK_FREE_KB=0 ;; esac
+                if [ "$OC_FALLBACK_FREE_KB" -ge $((25 * 1024 * 1024)) ]; then
+                  echo "4a-fallback. 流式未成功，回退文件模式（当前可用 ${OC_FALLBACK_FREE_KB}KB）..."
+                  if OC_FALLBACK_OUTPUT=$(flock -E 200 -n "$LOCK_OPENCLAW" timeout 40m bash /tmp/create-openclaw-archive.sh "$TMP_OPENCLAW_TAR" 2>&1); then
+                    if OC_FALLBACK_UPLOAD=$(nice -n 19 ionice -c3 timeout 30m rclone copyto "$TMP_OPENCLAW_TAR" "$ARCHIVE_DEST" --dropbox-chunk-size 128M 2>&1); then
+                      echo "[$(date '+%F %T')] openclaw fallback upload ok"
+                      echo "${_oc_arch_start:-0}" > /tmp/openclaw-archive-marker.openclaw
+                      rm -f "$TMP_OPENCLAW_TAR"
+                      OC_STREAM_RC=0
+                    else
+                      echo "⚠️ openclaw fallback upload failed: ${OC_FALLBACK_UPLOAD:-无输出}"
+                    fi
+                  else
+                    echo "⚠️ openclaw fallback archive failed: ${OC_FALLBACK_OUTPUT:-无输出}"
+                  fi
+                else
+                  echo "⚠️ 流式失败且空间不足以安全回退文件模式（avail_kb=$OC_FALLBACK_FREE_KB need_kb=$((25*1024*1024))）"
+                fi
+                rm -f "$TMP_OPENCLAW_TAR" 2>/dev/null || true
+                if [ "$OC_STREAM_RC" != "0" ]; then
+                  OC_ALERT_STAMP="/tmp/openclaw-archive-low-disk-alert.stamp"
+                  OC_ALERT_NOW=$(date +%s)
+                  OC_ALERT_LAST=$(cat "$OC_ALERT_STAMP" 2>/dev/null || echo 0)
+                  case "$OC_ALERT_LAST" in ''|*[!0-9]*) OC_ALERT_LAST=0 ;; esac
+                  if [ "$OC_STREAM_RC" = "28" ] && [ $((OC_ALERT_NOW - OC_ALERT_LAST)) -lt 21600 ]; then
+                    echo "[$(date '+%F %T')] ⏭️ low-disk alert throttled (last=${OC_ALERT_LAST})"
+                  elif [ "$OC_STREAM_RC" = "28" ]; then
+                    echo "$OC_ALERT_NOW" > "$OC_ALERT_STAMP"
+                    send_telegram_alert "openclaw.tar.gz" "归档跳过 · 退出码 28" "可用空间不足，流式归档未覆盖云端旧包" "$(tail -n 8 "$OC_STREAM_ERR" "$OC_STREAM_UPLOAD_ERR" 2>/dev/null)"
+                  else
+                    send_telegram_alert "openclaw.tar.gz" "归档失败 · 退出码 $OC_STREAM_RC" "流式主包未通过校验/上传，未覆盖云端旧包" "$(tail -n 8 "$OC_STREAM_ERR" "$OC_STREAM_UPLOAD_ERR" 2>/dev/null)"
+                  fi
+                fi
               fi
             fi
-
             # AI 网关归档三选一（2026-10-11 恢复自动降级）：按当前生效后端选择归档脚本
             # omni→OmniRoute.tar.gz；clirelay→CliRelay.tar.gz；cliproxyapi→CLIProxyAPI.tar.gz
             # 只刷生效后端的包：降级态下 OmniRoute 卷可能是空库，绝不能盖掉云端好包；
@@ -5345,6 +5463,7 @@ jobs:
               nice -n 19 ionice -c3 rsync -a --dry-run --stats --delete \
                 --exclude '/logs/**' \
                 --exclude '/cache/**' \
+                --exclude '*.convergence' \
                 --exclude 'browser/*/Crashpad/**' \
                 --exclude 'browser/*/GPUCache/**' \
                 --exclude 'browser/*/Code Cache/**' \
