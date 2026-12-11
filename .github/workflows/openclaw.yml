@@ -4679,7 +4679,7 @@ jobs:
               OC_STREAM_MOVE_LOG="/tmp/openclaw-periodic-stream-move.log"
               OC_STREAM_CHECK_STAMP="/tmp/openclaw-periodic-gzip-check.stamp"
               OC_STREAM_RC=1
-              OC_SRC_KB=$(du -sk "$HOME/.openclaw" 2>/dev/null | awk '{print $1+0}')
+              OC_SRC_KB=$(du -sk "$HOME/.openclaw" 2>/dev/null | awk 'NF{print $1+0; exit}') || OC_SRC_KB=0
               OC_FREE_KB=$(df -Pk /tmp | awk 'NR==2 {print $4+0}')
               case "${OC_SRC_KB:-}" in ''|*[!0-9]*) OC_SRC_KB=0 ;; esac
               case "${OC_FREE_KB:-}" in ''|*[!0-9]*) OC_FREE_KB=0 ;; esac
