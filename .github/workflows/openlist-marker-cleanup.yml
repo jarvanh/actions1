@@ -2,8 +2,8 @@ name: openlist-marker-cleanup
 
 # V1 改版（§15.4，2026-09-22 用户决策）: 旧格式 marker 条目一次性清理。
 # 与主轮互斥 —— 人工取消主轮后跑本 workflow；apply 完成再重新 dispatch openlist.yml。
-# 只动 onedrive:/logs/sync_state 记账文件，不碰媒体数据；apply 前先把原目录
-# 完整备份到 onedrive:/logs/sync_state_backup/legacy-cleanup-<UTC 时间戳>/（可回滚）。
+# 只动 Dropbox 状态面记账文件，不碰媒体数据；apply 前先把原目录
+# 完整备份到 Dropbox 的 legacy-cleanup-<UTC 时间戳>/（可回滚）。
 
 on:
   workflow_dispatch:
@@ -45,10 +45,10 @@ jobs:
         run: |
           set -e
           mkdir -p /tmp/ss
-          rclone copy "${SYNC_STATE_DIR:-onedrive:/logs/sync_state}" /tmp/ss --files-only --retries 2
+          rclone copy "${SYNC_STATE_DIR:-dropbox:self-hosted/openlist/sync_state}" /tmp/ss --files-only --retries 2
           echo "下载 marker 文件数: $(find /tmp/ss -name '*.json' -not -path '*/_legacy_evidence/*' | wc -l | tr -d ' ')"
         env:
-          SYNC_STATE_DIR: onedrive:/logs/sync_state
+          SYNC_STATE_DIR: dropbox:self-hosted/openlist/sync_state
 
       - name: 清理（mode=${{ inputs.mode }}）
         run: |
@@ -60,14 +60,14 @@ jobs:
         run: |
           set -e
           TS=$(date -u +%Y%m%dT%H%M%SZ)
-          BK="onedrive:/logs/sync_state_backup/legacy-cleanup-$TS"
-          rclone copy "onedrive:/logs/sync_state" "$BK" --files-only --retries 2
+          BK="dropbox:self-hosted/openlist/sync_state_backup/legacy-cleanup-$TS"
+          rclone copy "${SYNC_STATE_DIR}" "$BK" --files-only --retries 2
           BK_N=$(rclone lsf "$BK" --files-only --retries 1 2>/dev/null | wc -l | tr -d ' ')
           echo "✅ 原 marker 已备份 → $BK（$BK_N 个文件）"
-          rclone copy /tmp/ss "${SYNC_STATE_DIR:-onedrive:/logs/sync_state}" --files-only --retries 2
+          rclone copy /tmp/ss "${SYNC_STATE_DIR:-dropbox:self-hosted/openlist/sync_state}" --files-only --retries 2
           echo "✅ 清理后 marker 已写回（备份路径已记入本行上方，可回滚）"
         env:
-          SYNC_STATE_DIR: onedrive:/logs/sync_state
+          SYNC_STATE_DIR: dropbox:self-hosted/openlist/sync_state
 
       - name: 归档报告
         if: always()

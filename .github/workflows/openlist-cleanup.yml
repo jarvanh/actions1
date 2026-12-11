@@ -107,7 +107,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/scan_markers
-          rclone copy "onedrive:/logs/sync_state" /tmp/scan_markers \
+          rclone copy "${SYNC_STATE_DIR:-dropbox:self-hosted/openlist/sync_state}" /tmp/scan_markers \
             --include "*.json" --exclude "*.listing.json.gz" --transfers 8 --checkers 8
           echo "marker 文件数: $(ls /tmp/scan_markers | wc -l)"
       - name: 逐对清理（4 个注册后端）

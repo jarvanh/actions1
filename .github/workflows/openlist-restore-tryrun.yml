@@ -23,7 +23,7 @@
 # 零写入是**结构性**的，不是"小心一点": 预演模块所有远端调用走只读白名单
 #   （只放行 ls/lsd/lsf/lsl/lsjson/cat/size/version），写子命令一律被拒绝执行，
 #   由 test_restore_tryrun.sh 场景 4/5 锁住。
-#   ⚠️ 唯一的例外是 reset_markers 入参: 它会删 onedrive:/logs/sync_state 下的 marker
+#   ⚠️ 唯一的例外是 reset_markers 入参: 它会删 Dropbox 状态面下的 marker
 #   （先归档）。它不是预演的一部分 —— 选中后**独占本次运行**并提前退出，日志形态与
 #   只读轮完全不同，避免"这次到底删没删"要靠回忆选项。
 #
@@ -134,7 +134,7 @@ jobs:
       #    （"用不同的库验证等于测了个别的东西"）。
       #    只在 check_exists=是 时执行: 预演的三条路径只依赖 marker，核对存在性才需要
       #    访问 openlist: 远端（该远端是容器内 WebDAV，容器不在就连不上）。
-      #    reset_markers 选中时**也不起容器**: 归档+清空只碰 onedrive:/logs/sync_state，
+      #    reset_markers 选中时**也不起容器**: 归档+清空只碰 Dropbox 状态面，
       #    用不到 OpenList；白等 6 分钟拉库还会让"这轮到底做没做删除"更难一眼看清。
       - name: 拉起 OpenList 容器（只读核对副本）
         if: ${{ inputs.check_exists != '否' && inputs.reset_markers == '关' }}
@@ -181,6 +181,7 @@ jobs:
           TRYRUN_TG_INPUT: ${{ inputs.send_tg }}
           TRYRUN_DUMP_INPUT: ${{ inputs.dump_marker }}
           RESET_INPUT: ${{ inputs.reset_markers }}
+      SYNC_STATE_DIR: dropbox:self-hosted/openlist/sync_state
         run: |
           # ── marker 归档 + 清空（不可逆运维动作，早于只读预演并直接退出）───────
           # 为什么"做完就 exit 0": 这次运行到底删不删数据，不能靠事后回忆"我当时
@@ -268,7 +269,7 @@ jobs:
           fi
           case "${TRYRUN_EXIT:-unknown}" in
             0) echo "✅ 结论: 预演已产出 —— 看上方逐条三路径（① 备份文件 / ② marker 原文件 / ③ 实际落点）" ;;
-            2) echo "⚠️ 结论: 环境问题（marker 目录读不到）—— 检查 rclone 配置与 onedrive:/logs/sync_state" ;;
+            2) echo "⚠️ 结论: 环境问题（marker 目录读不到）—— 检查 rclone 配置与 Dropbox 状态面" ;;
             *) echo "⚠️ 结论: 脚本未产出退出码（可能 setup 阶段就失败）—— 看上方日志" ;;
           esac
           echo "ℹ️ 本轮全程只读: 源端与目标端均未写入/移动/删除任何数据"
