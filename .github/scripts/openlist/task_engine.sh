@@ -2405,7 +2405,7 @@ sync_task() {
   local current_depth=${SYNC_AUTO_SPLIT_DEPTH:-0}
 
   # 预览/仅注册模式：只注册，不实际同步
-  if [ "$current_depth" -eq 0 ] && { [ -n "$TASK_PREVIEW_ONLY" ] || [ "${TASK_REGISTER_ONLY:-0}" = "1" ]; }; then
+  if [ "$current_depth" -eq 0 ] && { [ -n "${TASK_PREVIEW_ONLY:-}" ] || [ "${TASK_REGISTER_ONLY:-0}" = "1" ]; }; then
     # _TASK_SKIP_DAYS 前缀赋值（与下方 _sync_task_impl 同一手法）: 让预览能按
     # --Nd-skip 天数预判断"本轮会不会被跳过"，否则预览算出的待同步量会被
     # 同步 pass 的跳过静默吞掉，看上去像丢数据（详见 add_preview_pair）

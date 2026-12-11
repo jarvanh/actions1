@@ -75,10 +75,15 @@ printf 'SOURCE-B' > "$SRC_SIM/nested dir/中文 文件 (2024).mkv"
 SRC_BEFORE="$(cd "$SRC_SIM" && find . -type f -exec md5sum {} \; | sort)"
 SRC_LIST_BEFORE="$(cd "$SRC_SIM" && find . | sort)"
 # 生产源端默认值也必须未被本测试改写（防止误用真实 onedrive: 等远端）
-if [ "${SYNC_STATE_DIR:-}" != "onedrive:/logs/sync_state" ] && [ -n "${SYNC_STATE_DIR:-}" ]; then
-  bad "源端护栏: SYNC_STATE_DIR 被改成 ${SYNC_STATE_DIR}（本测试不得改写源端）"
+# 2026-12-09 状态面迁 Dropbox 后，生产默认值不再是 onedrive；护栏只要求未被本测试改写。
+_case_ok=0
+case "${SYNC_STATE_DIR:-}" in
+  "onedrive:/logs/sync_state"|"dropbox:self-hosted/openlist/sync_state"|"") _case_ok=1 ;;
+esac
+if [ "$_case_ok" -eq 1 ]; then
+  ok "源端护栏: SYNC_STATE_DIR 未被改写（默认值或不设）"
 else
-  ok "源端护栏: SYNC_STATE_DIR 未被改写（保持生产默认值或不设）"
+  bad "源端护栏: SYNC_STATE_DIR 被改成 ${SYNC_STATE_DIR}（本测试不得改写）"
 fi
 
 # local 远端: 直接指向沙箱目录用绝对路径即可（rclone local 支持绝对路径）

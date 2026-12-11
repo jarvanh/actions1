@@ -148,7 +148,7 @@ upload_split_log() {
     local log_status
     log_status=$(check_log_has_content "$log_file")
     if [ "$log_status" = "has_content" ]; then
-      local REMOTE_LOG_DIR="onedrive:/logs/video_split"
+      local REMOTE_LOG_DIR="${OPENLIST_SPLIT_LOG_DIR:-dropbox:self-hosted/openlist/video_split}"
       log_fix "$log_file" "上传分割日志到 OneDrive: $REMOTE_LOG_DIR"
       rclone copyto "$log_file" "$REMOTE_LOG_DIR/$(basename "$log_file")" 2>/dev/null || echo "上传分割日志失败，继续执行"
 

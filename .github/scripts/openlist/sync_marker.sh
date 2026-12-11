@@ -12,7 +12,7 @@
 #       （游标拒写时立即 save_fix_state_marker 持久化修复记录，防「fold 后 marker
 #       被拒写 → 记录丢 → 下轮 initial sync 删产物 → 重 fold」循环，§14.21）
 #
-# 标记存储路径: onedrive:/logs/sync_state/<task_name>_<dest_hash>.json
+# 标记存储路径: ${SYNC_STATE_DIR}/<task_name>_<dest_hash>.json（默认 Dropbox，onedrive 只读）
 # JSON 字段: last_success, source_path, dest_path, source_bytes, source_count,
 #            top_dirs, stats_filtered, fixed_files, fixed_count, fixed_bytes,
 #            fix_blacklist（详见 save_sync_marker / save_fix_state_marker）
@@ -30,7 +30,7 @@
 #   OPENLIST_CARRY_DELETE_ALIGNED — 已对齐收尾删除开关（=0 只剔记录不删远端短名；**默认关**，见 README §4 与 test_marker_fixed.sh 用例 8j）
 
 # 标记存储目录
-SYNC_STATE_DIR="onedrive:/logs/sync_state"
+SYNC_STATE_DIR="${SYNC_STATE_DIR:-dropbox:self-hosted/openlist/sync_state}"
 # 默认跳过时间窗口（24 小时，可被 SYNC_SKIP_SECONDS 覆盖）
 # 允许环境变量覆盖（2026-12-05 修）: 原实现无条件赋值，把注释里写的「可被 SYNC_SKIP_SECONDS 覆盖」
 #   彻底作废 —— 想缩短跳过窗口只能改代码。现改为 env 优先，便于按节奏调节（如 6h）。
@@ -607,7 +607,7 @@ save_sync_marker() {
     local _ex_n="未知" _ex_cache="/tmp/ol_exhausted_ledger.cache"
     local _ex_task="${marker_path##*/}"; _ex_task="${_ex_task%.json}"
     if [ ! -f "$_ex_cache" ]; then
-      local _ex_ledger="${SYNC_STATE_DIR:-onedrive:/logs/sync_state}/exhausted_ledger.json"
+      local _ex_ledger="${SYNC_STATE_DIR:-dropbox:self-hosted/openlist/sync_state}/exhausted_ledger.json"
       timeout 120 rclone cat "$_ex_ledger" > "$_ex_cache" 2>/dev/null || true
     fi
     if [ -s "$_ex_cache" ] && jq -e 'type == "object"' "$_ex_cache" >/dev/null 2>&1; then
@@ -840,7 +840,7 @@ save_sync_marker() {
 #   短哈希目录/文件名是 `md5(相对路径)` 前 8 位 —— **单向且截断**，不存在反推路径
 #   （见 file_restore.sh 文件头注释）。还原 100% 依赖 marker 的 `original` 字段
 #   ⇒ **marker 丢了，短哈希目录里的文件就只剩密文名，无法自愈回原路径**。
-#   而 marker 与源端同在 OneDrive（`onedrive:/logs/sync_state`），账号级故障
+#   旧设计 marker 与源端同在 OneDrive；现已迁 Dropbox，账号级故障需另判
 #   （误删 / 封号 / 回收站清空）会**同时带走数据本体与索引**。
 #
 # 为什么现成的 `dropbox:sync_state_mirror` **不算**备份:
@@ -865,7 +865,7 @@ MARKER_BACKUP_MIN_FILES="${MARKER_BACKUP_MIN_FILES:-1}"
 
 backup_sync_state_to_dropbox() {
   local dest_remote="${1:-${MARKER_BACKUP_REMOTE}}"
-  local state_dir="${SYNC_STATE_DIR:-onedrive:/logs/sync_state}"
+  local state_dir="${SYNC_STATE_DIR:-dropbox:self-hosted/openlist/sync_state}"
   local keep="${MARKER_BACKUP_KEEP:-30}"
   local min_files="${MARKER_BACKUP_MIN_FILES:-1}"
   [[ "$keep" =~ ^[0-9]+$ ]] || keep=30

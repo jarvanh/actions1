@@ -23,7 +23,9 @@
 #   ④ 错误类型：逐文件口径归类 500 unchunked / 409 / 403 / 1001 / 5xx / 其他
 #   ⑤ 目标端现有：PREVIEW_DEST_TOTAL_MAP 字节，与上一轮比增量
 
-set -u
+# 不在顶层开 set -u: 本文件会被 load_all.sh 全局 source，顶层 set -u 会把
+# 其他脚本里的裸变量读取放大成整轮致命（2026-12-10: TASK_PREVIEW_ONLY）。
+# 需要严格模式的函数自行用 local 与显式判空。
 
 ROUND_GAP_FILE="/tmp/ol_round_gap.tsv"        # 后端根 	 待传字节 	 待传文件 	 目标端字节 	 目标端文件
 ROUND_ERR_FILE="/tmp/ol_round_err.txt"        # 归类后的错误计数（key 	 count）
@@ -119,7 +121,7 @@ round_report_collect() {
 
   # ① marker 写入：按后端根聚合
   rm -rf "$_mk"; mkdir -p "$_mk" 2>/dev/null || true
-  rclone copy "onedrive:/logs/sync_state" "$_mk" --include '*.json' \
+  rclone copy "${SYNC_STATE_DIR:-dropbox:self-hosted/openlist/sync_state}" "$_mk" --include '*.json' \
     --exclude 'backend_dead*' --exclude 'trend.jsonl' --transfers 8 2>/dev/null || true
   {
     echo "== ① 各后端 marker 写入 =="
@@ -173,8 +175,8 @@ print(f"  (来源: 独立 preview · {d.get(\"ts\",\"未知\")})")' 2>/dev/null 
     # ③ 熔断
     echo "== ③ 熔断与弱证据 =="
     local _bd _bw
-    _bd=$(rclone cat "onedrive:/logs/sync_state/backend_dead.json" 2>/dev/null || true)
-    _bw=$(rclone cat "onedrive:/logs/sync_state/backend_dead_weak.json" 2>/dev/null || true)
+    _bd=$(rclone cat "${SYNC_STATE_DIR:-dropbox:self-hosted/openlist/sync_state}/backend_dead.json" 2>/dev/null || true)
+    _bw=$(rclone cat "${SYNC_STATE_DIR:-dropbox:self-hosted/openlist/sync_state}/backend_dead_weak.json" 2>/dev/null || true)
     if [ -n "$_bd" ] && [ "$_bd" != "{}" ]; then
       # TTL 口径必须与 task_engine 一致（dead_at + OPENLIST_BACKEND_DEAD_TTL >= now
       # 才真的跳过该后端）。否则会出现「熔断中 剩余 0 分钟」这种误导 —— 记录在文件里
