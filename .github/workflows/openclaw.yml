@@ -4458,11 +4458,165 @@ jobs:
           }
 
           # 2026-12-11：update/doctor recovery capture 可能长期留在
-          # ~/.openclaw.update-captures。只回收已完成、带完整 manifest、
-          # 没有 partial seal、且超过保留期的旧 capture；始终保留最新两份。
+          # ~/.openclaw.update-captures。自动清理必须与 OpenClaw
+          # update cleanup 的保护语义一致：只处理严格的 doctor-UUID v2 baseline，
+          # 已封存、无 outcome/后续 generation、未被 update.recovery 引用，且状态库
+          # 能够只读确认“没有对应 update run”。状态库或 manifest 任何一步读不出，
+          # 统一保留证据；始终保留最新两份。
+          update_capture_prune_safe() {
+            local capture="$1"
+            local state_db="$HOME/.openclaw/state/openclaw.sqlite"
+            python3 - "$capture" "$state_db" <<'PY'
+          import json
+          import os
+          import re
+          import sqlite3
+          import sys
+
+          capture = os.path.abspath(sys.argv[1])
+          state_db = os.path.abspath(sys.argv[2])
+          name = os.path.basename(capture)
+          run_name = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
+          doctor_name = re.compile(r"^doctor-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+          if not run_name.fullmatch(name):
+              raise SystemExit(1)
+          if not os.path.isdir(capture) or os.path.islink(capture):
+              raise SystemExit(1)
+          if os.path.realpath(capture) != capture:
+              raise SystemExit(1)
+
+          marker = os.path.join(capture, ".openclaw-private-update-capture")
+          try:
+              if not os.path.isfile(marker) or os.path.islink(marker):
+                  raise SystemExit(1)
+              with open(marker, "rb") as fh:
+                  if fh.read(128) != b"openclaw-private-update-capture-v1\n":
+                      raise SystemExit(1)
+          except OSError:
+              raise SystemExit(1)
+
+          manifest = os.path.join(capture, "manifest.json")
+          if (
+              not os.path.isfile(manifest)
+              or os.path.islink(manifest)
+              or os.path.lexists(os.path.join(capture, "manifest.json.partial"))
+              or os.path.lexists(os.path.join(capture, "outcome.json"))
+              or os.path.lexists(os.path.join(capture, "candidate"))
+              or os.path.lexists(os.path.join(capture, "prepared"))
+          ):
+              raise SystemExit(1)
+          try:
+              with open(manifest, encoding="utf-8") as fh:
+                  doc = json.load(fh)
+          except (OSError, ValueError):
+              raise SystemExit(1)
+          if not isinstance(doc, dict):
+              raise SystemExit(1)
+          if (
+              doc.get("schemaVersion") != 2
+              or doc.get("kind") != "update-recovery"
+              or not isinstance(doc.get("generation"), dict)
+              or doc["generation"].get("kind") != "baseline"
+              or doc.get("runId") != name
+          ):
+              raise SystemExit(1)
+
+          def recovery_pending(record):
+              if not isinstance(record, dict):
+                  return True
+              if record.get("preparationAborted"):
+                  return False
+              if "terminal" not in record:
+                  return True
+              restore = record.get("restore")
+              if restore is not None and (not isinstance(restore, dict) or restore.get("phase") != "observed"):
+                  return True
+              effects = record.get("effects")
+              if not isinstance(effects, list):
+                  return True
+              for effect in effects:
+                  if not isinstance(effect, dict) or effect.get("state") != "intent":
+                      continue
+                  if effect.get("kind") == "retirement" and effect.get("package", {}).get("intent", {}).get("action") == "retire":
+                      continue
+                  return True
+              return False
+
+          def verified_success(verification):
+              if not isinstance(verification, dict):
+                  return False
+              core_ready = verification.get("coreReady")
+              if core_ready is None:
+                  core_ready = verification.get("readyz") is True and verification.get("channelsReady") is True
+              return (
+                  verification.get("serviceRunning") is True
+                  and verification.get("versionMatch") is True
+                  and verification.get("settled") is True
+                  and core_ready is True
+                  and verification.get("pluginErrors") == []
+              )
+
+          db = None
+          try:
+              if not os.path.isfile(state_db) or os.path.islink(state_db):
+                  raise SystemExit(1)
+              db = sqlite3.connect(f"file:{state_db}?mode=ro", uri=True, timeout=3)
+              tables = {row[0] for row in db.execute("select name from sqlite_master where type='table'")}
+              if "update_runs" not in tables or "config_machine_state" not in tables:
+                  raise SystemExit(1)
+              columns = {row[1] for row in db.execute("pragma table_info(update_runs)")}
+              required = {"run_id", "status", "reason", "verification_json", "finished_at_ms"}
+              if not required.issubset(columns):
+                  raise SystemExit(1)
+              run = db.execute(
+                  "select status, reason, verification_json, finished_at_ms from update_runs where run_id=? limit 1",
+                  (name,),
+              ).fetchone()
+              if run is None:
+                  if not doctor_name.fullmatch(name):
+                      raise SystemExit(1)
+              else:
+                  status, reason, verification_raw, finished_at_ms = run
+                  if finished_at_ms is None:
+                      raise SystemExit(1)
+                  if status == "succeeded":
+                      try:
+                          verification = json.loads(verification_raw or "{}")
+                      except (TypeError, ValueError):
+                          raise SystemExit(1)
+                      if not verified_success(verification):
+                          raise SystemExit(1)
+                  elif not (status == "skipped" and reason == "already-current"):
+                      raise SystemExit(1)
+
+              manifest_text = os.path.abspath(manifest)
+              rows = db.execute(
+                  "select value_json from config_machine_state "
+                  "where state_key >= 'update.recovery.' and state_key < 'update.recovery/'"
+              )
+              for (raw,) in rows:
+                  try:
+                      record = json.loads(raw)
+                  except (TypeError, ValueError):
+                      raise SystemExit(1)
+                  if not isinstance(record, dict):
+                      raise SystemExit(1)
+                  if recovery_pending(record):
+                      encoded = raw if isinstance(raw, str) else json.dumps(record, ensure_ascii=False)
+                      if record.get("runId") == name or capture in encoded or manifest_text in encoded:
+                          raise SystemExit(1)
+          except (OSError, sqlite3.Error):
+              raise SystemExit(1)
+          finally:
+              if db is not None:
+                  db.close()
+          raise SystemExit(0)
+          PY
+          }
+
           prune_update_captures() {
             local root="$HOME/.openclaw.update-captures"
-            local keep1="" keep2="" path bytes count=0 total=0
+            local keep1="" keep2="" path bytes count=0 total=0 identity=""
             local days="${OPENCLAW_UPDATE_CAPTURE_PRUNE_DAYS:-2}"
             local mins=$(( days * 1440 ))
             [ -d "$root" ] || return 0
@@ -4473,12 +4627,15 @@ jobs:
               if [ "$path" = "$keep1" ] || [ "$path" = "$keep2" ]; then
                 continue
               fi
-              [ -f "$path/manifest.json" ] || continue
-              [ ! -e "$path/manifest.json.partial" ] || continue
               find "$path" -maxdepth 0 -mmin "+$mins" -print -quit 2>/dev/null | grep -q . || continue
-              bytes=$(du -sb -- "$path" 2>/dev/null | awk '{print $1+0}')
+              identity="$(stat -c '%d:%i:%F' -- "$path" 2>/dev/null || true)"
+              [ -n "$identity" ] || continue
+              update_capture_prune_safe "$path" || continue
+              [ "$(stat -c '%d:%i:%F' -- "$path" 2>/dev/null || true)" = "$identity" ] || continue
+              bytes=$(du -sb -- "$path" 2>/dev/null | awk 'NF{print $1+0; exit}')
+              case "${bytes:-}" in ''|*[!0-9]*) continue ;; esac
               rm -rf -- "$path" 2>/dev/null || continue
-              total=$(( total + ${bytes:-0} ))
+              total=$(( total + bytes ))
               count=$(( count + 1 ))
             done < <(find "$root" -mindepth 1 -maxdepth 1 -type d -name 'doctor-*' -print0 2>/dev/null)
             if [ "$count" -gt 0 ]; then
