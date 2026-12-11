@@ -141,7 +141,7 @@ _ol_storage_affected_tasks() {
 # 形态: {"<mount_path>":{"driver":..,"status":..,"class":..,"first_seen":epoch,
 #        "last_seen":epoch,"notified_at":epoch}}
 _ol_storage_alert_state_path() {
-  echo "${SYNC_STATE_DIR:-onedrive:/logs/sync_state}/storage_alert.json"
+  echo "${SYNC_STATE_DIR:-dropbox:self-hosted/openlist/sync_state}/storage_alert.json"
 }
 
 # 全局输出: _SA_STATE（读到的 JSON；读不到/非法 = 空串，调用方按"首轮"处理）

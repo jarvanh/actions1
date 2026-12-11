@@ -823,7 +823,7 @@ jobs:
           echo "=== 修复优先轮修复成效: $(cat /tmp/ol_round_stats.env 2>/dev/null || echo '无统计数据') ==="
           # 收尾持久化（公共收尾 step 只挂同步模式，修复记录须自行镜像+打包）
           echo "镜像 sync_state → dropbox..."
-          rclone sync onedrive:/logs/sync_state dropbox:sync_state_mirror --create-empty-src-dirs 2>&1 | tail -2 || true
+          rclone sync "${SYNC_STATE_DIR:-dropbox:self-hosted/openlist/sync_state}" dropbox:sync_state_mirror --create-empty-src-dirs 2>&1 | tail -2 || true
           if backup_sync_state_to_dropbox; then
             echo "marker 打包备份成功"
           else
@@ -1125,7 +1125,7 @@ jobs:
             echo "=== 所有同步任务完成 ===" >> "processed_videos.log"
 
             if [ "$actual_entries" -gt 0 ]; then
-              REMOTE_PROC_LOG="onedrive:/logs/processed/processed_videos_$(date +%Y%m%d_%H%M%S).log"
+              REMOTE_PROC_LOG="dropbox:self-hosted/openlist/processed/processed_videos_$(date +%Y%m%d_%H%M%S).log"
               timeout 180 rclone copyto "processed_videos.log" "$REMOTE_PROC_LOG" || true
             fi
 
@@ -1141,7 +1141,7 @@ jobs:
           #   硬杀 —— Persist 与接力全丢，只能等 3h cron 补位。
           #   注意 `|| true` 只能挡"失败"，挡不住"卡住"。
           echo "镜像 sync_state → dropbox..."
-          timeout 600 rclone sync onedrive:/logs/sync_state dropbox:sync_state_mirror --create-empty-src-dirs 2>&1 | tail -2 || echo "⚠️ sync_state 镜像超时/失败（不阻断收尾）"
+          timeout 600 rclone sync "${SYNC_STATE_DIR:-dropbox:self-hosted/openlist/sync_state}" dropbox:sync_state_mirror --create-empty-src-dirs 2>&1 | tail -2 || echo "⚠️ sync_state 镜像超时/失败（不阻断收尾）"
           # 计数必须标明是否被截断（2026-11-25 修）: 原先直接 `timeout 120 rclone lsf | wc -l`
           #   —— 超时时 lsf 被 kill，wc 照样输出**部分**行数且无任何提示。实测该行报
           #   「851 个文件」而两侧全量实为 852，读日志的人会误判镜像丢了几百个 marker

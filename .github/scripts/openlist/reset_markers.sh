@@ -25,7 +25,7 @@ set -u
 COMMIT=0
 [ "${1:-}" = "--commit" ] && COMMIT=1
 
-STATE_DIR="${SYNC_STATE_DIR:-onedrive:/logs/sync_state}"
+STATE_DIR="${SYNC_STATE_DIR:-dropbox:self-hosted/openlist/sync_state}"
 ARCHIVE_REMOTE="${MARKER_RESET_ARCHIVE:-dropbox:self-hosted/openlist/sync_state_reset_archive}"
 
 echo "=== marker 归档 + 重置 ==="

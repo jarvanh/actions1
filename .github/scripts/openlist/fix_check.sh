@@ -277,7 +277,7 @@ FC_STATE_LIST=""
 _fc_state_list() {
   [ -n "$FC_STATE_LIST" ] && return 0
   FC_STATE_LIST="$FC_WORK/state.lsf"
-  rclone lsf "${SYNC_STATE_DIR:-onedrive:/logs/sync_state}" --files-only --retries 1 \
+  rclone lsf "${SYNC_STATE_DIR:-dropbox:self-hosted/openlist/sync_state}" --files-only --retries 1 \
     --timeout "$(_fc_timeout_arg)" > "$FC_STATE_LIST" 2>/dev/null || : > "$FC_STATE_LIST"
 }
 _fc_resolve_leaf() {  # <rel 相对任务根> → 设置 FC_LEAF_TASK/DST/SRC/REL/MARKER/DIR

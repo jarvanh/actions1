@@ -15,7 +15,7 @@
 #     预览/跳过不计，各项相加即本轮真实净传，无重复计数）
 #   - 收尾 step（always()，被取消的 run 也执行）调 trend_record_and_notify:
 #     追加 {时间戳, run_id, 触发, 历时, 净传, 剩余} 到
-#     onedrive:/logs/sync_state/trend.jsonl 并回传（随收尾既有的
+#     ${TREND_FILE}（默认 Dropbox）并回传（随收尾既有的
 #     sync_state → dropbox 镜像自动获得外置副本），
 #     然后发送 "📈 同步趋势" 通知（近 N 轮净传速率 + 剩余 + 预计清零）
 #
@@ -26,7 +26,7 @@
 #       tg_notify.sh (tg_add_*), rclone, python3
 # 加载位置: load_all.sh L3 层（先于 task_preview/task_engine 引用其文件路径）
 
-TREND_FILE="onedrive:/logs/sync_state/trend.jsonl"
+TREND_FILE="${TREND_FILE:-dropbox:self-hosted/openlist/trend.jsonl}"
 TREND_MAX_ENTRIES="60"          # jsonl 最多保留条数（防无限增长）
 TREND_SUMMARY_ROUNDS="5"        # 速率计算取最近 N 轮
 TREND_REMAINING_FILE="/tmp/ol_trend_remaining.txt"

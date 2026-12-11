@@ -121,7 +121,7 @@ round_report_collect() {
 
   # ① marker 写入：按后端根聚合
   rm -rf "$_mk"; mkdir -p "$_mk" 2>/dev/null || true
-  rclone copy "onedrive:/logs/sync_state" "$_mk" --include '*.json' \
+  rclone copy "${SYNC_STATE_DIR:-dropbox:self-hosted/openlist/sync_state}" "$_mk" --include '*.json' \
     --exclude 'backend_dead*' --exclude 'trend.jsonl' --transfers 8 2>/dev/null || true
   {
     echo "== ① 各后端 marker 写入 =="
@@ -175,8 +175,8 @@ print(f"  (来源: 独立 preview · {d.get(\"ts\",\"未知\")})")' 2>/dev/null 
     # ③ 熔断
     echo "== ③ 熔断与弱证据 =="
     local _bd _bw
-    _bd=$(rclone cat "onedrive:/logs/sync_state/backend_dead.json" 2>/dev/null || true)
-    _bw=$(rclone cat "onedrive:/logs/sync_state/backend_dead_weak.json" 2>/dev/null || true)
+    _bd=$(rclone cat "${SYNC_STATE_DIR:-dropbox:self-hosted/openlist/sync_state}/backend_dead.json" 2>/dev/null || true)
+    _bw=$(rclone cat "${SYNC_STATE_DIR:-dropbox:self-hosted/openlist/sync_state}/backend_dead_weak.json" 2>/dev/null || true)
     if [ -n "$_bd" ] && [ "$_bd" != "{}" ]; then
       # TTL 口径必须与 task_engine 一致（dead_at + OPENLIST_BACKEND_DEAD_TTL >= now
       # 才真的跳过该后端）。否则会出现「熔断中 剩余 0 分钟」这种误导 —— 记录在文件里

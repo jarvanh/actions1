@@ -545,7 +545,7 @@ _exhausted_ledger_add() {
   [ -n "$_f" ] || return 0
   # 默认值兜底: 单测只 source 本文件时 sync_marker.sh 的顶层定义不在
   # （set -u 下未绑定变量直接炸，2026-10-21 回归实证）
-  _path="${SYNC_STATE_DIR:-onedrive:/logs/sync_state}/exhausted_ledger.json"
+  _path="${SYNC_STATE_DIR:-dropbox:self-hosted/openlist/sync_state}/exhausted_ledger.json"
   _now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   _entry=$(jq -cn --arg f "$_f" --arg t "$_task" --arg ts "$_now" \
     '{($f): {task:$t, ts:$ts, reason:"方法耗尽"}}' 2>/dev/null) || return 0
@@ -568,7 +568,7 @@ _exhausted_ledger_prune() {
   local _ttl_days="${OPENLIST_EXHAUSTED_TTL_DAYS:-7}" _cutoff _active _tmp _before _after
   [[ "$_ttl_days" =~ ^[0-9]+$ ]] || _ttl_days=7
   _cutoff=$(( $(date -u +%s) - _ttl_days * 86400 ))
-  _active=$(rclone cat "${SYNC_STATE_DIR:-onedrive:/logs/sync_state}/exhausted_ledger.json" 2>/dev/null \
+  _active=$(rclone cat "${SYNC_STATE_DIR:-dropbox:self-hosted/openlist/sync_state}/exhausted_ledger.json" 2>/dev/null \
     | jq -r --argjson c "$_cutoff" \
       'to_entries[] | select(((.value.ts // "") | fromdateiso8601? // 0) > $c) | .key' 2>/dev/null) || true
   [ -n "$_active" ] || return 0
