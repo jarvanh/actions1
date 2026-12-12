@@ -160,7 +160,9 @@ archive_upload() { # <脚本> <本地包> <远端对象> <标签> [payload名] [
   fi
   if [ -n "$status" ]; then
     # 状态文件采用 rc 语义：0=直传包已就绪，1=直传包不可用。
-    [ "$payload_ok" = "1" ] && payload_rc=0 || payload_rc=1
+    # payload_ok 是布尔成功标记（1=成功），写入协议文件时必须转换为 rc。
+    local payload_rc=1
+    [ "$payload_ok" = "1" ] && payload_rc=0
     printf '%s\n' "$payload_rc" > "$PAYLOAD/${status}.part"
     mv -f "$PAYLOAD/${status}.part" "$PAYLOAD/$status"
   fi
@@ -187,11 +189,17 @@ case "${ACTIVE_BACKEND:-omniroute}" in
     ;;
 esac
 
+# archive_last_remote_ok 是上传层的布尔值（1=Dropbox 上传成功），而 *.rc
+# 使用进程退出码语义（0=成功、1=失败），这里必须显式转换，不能直接写入。
 archive_upload /tmp/create-rsstt-archive.sh          /tmp/rsstt-early.tar.gz      ${_pfx}/rsstt.tar.gz         rsstt || true
-printf '%s\n' "${archive_last_remote_ok:-0}" > "$PAYLOAD/rsstt.rc.part"
+_rsstt_rc=1
+[ "${archive_last_remote_ok:-0}" = "1" ] && _rsstt_rc=0
+printf '%s\n' "$_rsstt_rc" > "$PAYLOAD/rsstt.rc.part"
 mv -f "$PAYLOAD/rsstt.rc.part" "$PAYLOAD/rsstt.rc"
 archive_upload /tmp/create-zcode2api-data-archive.sh /tmp/z2a-early.tar.gz        ${_pfx}/zcode2api-data.tar.gz zcode2api-data || true
-printf '%s\n' "${archive_last_remote_ok:-0}" > "$PAYLOAD/z2a.rc.part"
+_z2a_rc=1
+[ "${archive_last_remote_ok:-0}" = "1" ] && _z2a_rc=0
+printf '%s\n' "$_z2a_rc" > "$PAYLOAD/z2a.rc.part"
 mv -f "$PAYLOAD/z2a.rc.part" "$PAYLOAD/z2a.rc"
 
 # 到这里 AI 数据面已齐（OmniRoute 裸 dump + rsstt + z2a 均已就绪）→ 才对外发就绪信号。
@@ -200,11 +208,15 @@ mv -f "$PAYLOAD/z2a.rc.part" "$PAYLOAD/z2a.rc"
 if [ "$ACTIVE_BACKEND" = "omniroute" ] && [ -s "$PAYLOAD/omnivol.tar" ] && [ -s "$PAYLOAD/omnideploy.tar" ]; then
   echo 0 > "$PAYLOAD/dump.rc"
   echo "✅ [ai-archives] 快路径就绪信号已发（dump.rc=0，$(date '+%T')）"
-else
+elif [ "$ACTIVE_BACKEND" = "omniroute" ]; then
   # 明确写失败标记，避免继任者把「部署目录缺失」误认为仍在传输而白等
   # 600s；Dropbox 归档仍由后续路径兜底。
-  [ "$ACTIVE_BACKEND" = "omniroute" ] && echo 1 > "$PAYLOAD/dump.rc"
+  echo 1 > "$PAYLOAD/dump.rc"
   echo "⚠️ [ai-archives] 快路径未就绪（dump.rc=1，Dropbox 兜底）"
+else
+  # 非 OmniRoute 后端用 backend.package.rc/backend.rc 表达状态；dump.rc=2
+  # 仅表示「跳过 OmniRoute 裸卷」，不是失败，避免日志制造假告警。
+  echo "ℹ️ [ai-archives] 当前后端=${ACTIVE_BACKEND}，跳过 OmniRoute 裸卷 dump（dump.rc=2）"
 fi
 
 # ── 3b. 慢路径（Dropbox 整包，回退/冷启动用）：放在快路径信号之后，
@@ -241,7 +253,7 @@ esac
 [ "$(cat "$PAYLOAD/z2a.rc" 2>/dev/null || echo 1)" = "0" ] || _backend_rc=1
 printf '%s\n' "${_backend_rc:-1}" > "$PAYLOAD/backend.rc.part"
 mv -f "$PAYLOAD/backend.rc.part" "$PAYLOAD/backend.rc"
-echo "ℹ️ [ai-archives] 当前生效后端=${ACTIVE_BACKEND}，直传 backend.rc=${_backend_rc:-1}"
+echo "ℹ️ [ai-archives] 当前生效后端=${ACTIVE_BACKEND}，直传 backend.rc=${_backend_rc:-1}（rsstt.rc=${_rsstt_rc:-1}，z2a.rc=${_z2a_rc:-1}）"
 
 
 # ── 4. omniroute 归档失败的兜底：重新拉起容器，保证旧轮 stage A 的在线备份
