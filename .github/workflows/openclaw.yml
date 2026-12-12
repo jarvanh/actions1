@@ -6034,6 +6034,12 @@ jobs:
                   if cliproxyapi_final_output=$(flock -w 600 -E 200 "$LOCK_AIGW" timeout 40m bash /tmp/create-cliproxyapi-archive.sh "$CLIPROXYAPI_FINAL_TAR" 2>&1); then
                     upload_final_archive "CLIProxyAPI.tar.gz" "$CLIPROXYAPI_FINAL_TAR" "dropbox:self-hosted/ai-gateway/cliproxyapi.tar.gz" "$MIN_SIZE" || true
                     upload_final_archive "CLIProxyAPI.tar.gz" "$CLIPROXYAPI_FINAL_TAR" "dropbox:self-hosted/CLIProxyAPI.tar.gz" "$MIN_SIZE" || true
+                    # oh-my-cpa 数据卷顺带归档（2026-12-12 自愈配套）：OMC 是 CPA 管理面板，
+                    # 其卷丢了用量历史就断；失败不影响主归档结果。
+                    if [ -d /var/lib/docker/volumes/oh-my-cpa_oh-my-cpa-data/_data ]; then
+                      _omc_tar="/tmp/omc-data.tar.gz"
+                      sudo tar czf "$_omc_tar" -C /var/lib/docker/volumes/oh-my-cpa_oh-my-cpa-data/_data . 2>/dev/null                         && rclone copyto "$_omc_tar" dropbox:self-hosted/ai-gateway/omc-data.tar.gz 2>/dev/null                         && echo "oh-my-cpa 数据卷已归档" || echo "oh-my-cpa 数据卷归档跳过（不影响主归档）"
+                    fi
                   else
                     rc=$?
                     echo "⚠️ final CLIProxyAPI.tar.gz archive failed (rc=$rc): ${cliproxyapi_final_output}"

@@ -1230,3 +1230,31 @@ else
 fi
 
 echo "ai-api 命名隧道已启动（systemd 托管，固定地址模式），当前后端: ${ACTIVE_BACKEND}"
+
+# ── oh-my-cpa 自愈（2026-12-12）：CPA 后端时拉起管理面板 + 公网隧道 ──
+# 背景：23:09 环境重建时 OMC 不在任何拉起清单里，容器/卷丢失后无人恢复，
+# board 用量随之断供。本段幂等：配置目录在才拉，容器在跑则跳过；
+# 数据卷优先从 Dropbox 归档恢复（omc-data.tar.gz），无归档才空卷起。
+if [ "$ACTIVE_BACKEND" = "cliproxyapi" ] && [ -f "$HOME/.openclaw/ai-gateway/oh-my-cpa/compose.yml" ]; then
+  _omc_dir="$HOME/.openclaw/ai-gateway/oh-my-cpa"
+  if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'oh-my-cpa'; then
+    echo "🔄 oh-my-cpa 未运行，尝试自愈拉起…"
+    rclone copyto dropbox:self-hosted/ai-gateway/omc-data.tar.gz /tmp/omc-data.tar.gz >/dev/null 2>&1 || true
+    if [ -s /tmp/omc-data.tar.gz ]; then
+      _vol=$(docker volume ls -q -f name='oh-my-cpa_oh-my-cpa-data' | head -1)
+      if [ -z "$_vol" ]; then docker volume create oh-my-cpa_oh-my-cpa-data >/dev/null; fi
+      _mp=$(docker volume inspect oh-my-cpa_oh-my-cpa-data --format '{{.Mountpoint}}' 2>/dev/null || true)
+      if [ -n "$_mp" ] && [ -d "$_mp" ]; then
+        sudo tar xzf /tmp/omc-data.tar.gz -C "$_mp" 2>/dev/null || true
+        echo "✅ oh-my-cpa 数据卷已从 Dropbox 恢复"
+      fi
+    fi
+    (cd "$_omc_dir" && docker compose up -d >/dev/null 2>&1) || true
+    # CPA 容器加入 OMC 网络（管理 API 按容器名访问）
+    docker network inspect oh-my-cpa-standalone >/dev/null 2>&1 &&       docker network connect oh-my-cpa-standalone cliproxyapi >/dev/null 2>&1 || true
+  fi
+  if [ -f "$GITHUB_WORKSPACE/.github/scripts/tunnels/tunnels.sh" ]; then
+    bash "$GITHUB_WORKSPACE/.github/scripts/tunnels/tunnels.sh" ensure ai-api-omc || true
+  fi
+fi
+
