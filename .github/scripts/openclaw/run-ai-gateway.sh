@@ -515,7 +515,9 @@ wait_clirelay_ready() {
 
 # ---------- CLIProxyAPI 数据恢复（旧逻辑原样移植，幂等；回退与 bootstrap 共用） ----------
 restore_cliproxyapi_data() {
-  if [ -f "$CLIPROXYAPI_DIR/config.yaml" ]; then
+  # CLIPROXYAPI_DIR 的初始值在下方才定义；若它不是 /tmp/local_CLIPProxyAPI，
+  # 归档恢复目标仍必须指向实际挂载目录，避免只看到旧 config.yaml 就误跳过恢复。
+  if [ -f "$CLIPROXYAPI_DIR/config.yaml" ] && [ -f /tmp/local_CLIPProxyAPI/config.yaml ]; then
     echo "ℹ️ CLIProxyAPI 数据目录已就绪，跳过恢复"
     return 0
   fi
@@ -817,20 +819,29 @@ start_cliproxyapi() {
   docker rm -f cliproxyapi cli-proxy-api clirelay 2>/dev/null || true
   # CliRelay 路径残留的 socat 会抢 20128，先拆
   sudo pkill -f 'socat.*TCP-LISTEN:20128' 2>/dev/null || true
-  mkdir -p /tmp/local_CLIPProxyAPI/auth-dir /tmp/local_CLIPProxyAPI/logs
+  mkdir -p /tmp/local_CLIPProxyAPI/auth-dir /tmp/local_CLIPProxyAPI/logs /tmp/local_CLIPProxyAPI/plugins
   touch /tmp/local_CLIPProxyAPI/config.yaml
   touch /tmp/local_CLIPProxyAPI/stats.json
   # ① 容器原生即 8317，宿主侧直接绑 20128（与 OmniRoute 同端口，客户端/隧道零改动）
   # ② 官方 compose 的 clirelay-init 会写 config，这里数据是归档/旧目录恢复的，直接挂
+  # ③ plugins 目录由 CLIProxyAPI 归档恢复到 /tmp/local_CLIPProxyAPI/plugins；OMC 如存在，
+  #    容器还须加入同一 Docker 网络，才能按容器名访问管理 API。
+  local -a _cpa_net_args=()
+  if docker network inspect oh-my-cpa-standalone >/dev/null 2>&1; then
+    _cpa_net_args=(--network oh-my-cpa-standalone)
+  fi
   docker run -d \
     --name cliproxyapi \
     --restart unless-stopped \
     -p 127.0.0.1:20128:8317 \
     -e TZ=Asia/Shanghai \
+    --add-host=host.docker.internal:host-gateway \
+    "${_cpa_net_args[@]}" \
     -v /tmp/local_CLIPProxyAPI/config.yaml:/CLIProxyAPI/config.yaml \
     -v /tmp/local_CLIPProxyAPI/auth-dir:/root/.cli-proxy-api \
     -v /tmp/local_CLIPProxyAPI/logs:/CLIProxyAPI/logs \
     -v /tmp/local_CLIPProxyAPI/stats.json:/CLIProxyAPI/stats.json \
+    -v /tmp/local_CLIPProxyAPI/plugins:/CLIProxyAPI/plugins \
     eceasy/cli-proxy-api:latest || return 1
 }
 
