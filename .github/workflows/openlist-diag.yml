@@ -154,7 +154,8 @@ jobs:
   diag:
     runs-on: ubuntu-latest
     # 最小 setup ≈ 6 分钟 + 探针 ≈ 4 分钟；给足余量但不占用主轮预算
-    timeout-minutes: 40
+    # 拒收归因专项含多次大文件上传(单18MiB实测21min)+等待+重启, 40min必超时; 90min覆盖三组对照
+    timeout-minutes: 90
     permissions:
       contents: read
     env:
