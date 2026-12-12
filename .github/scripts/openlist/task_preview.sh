@@ -94,9 +94,14 @@ _get_source_size_with_excludes() {
     listing="${PREVIEW_SRC_LIST_CACHE[$cache_key]}"
   else
     listing=$(_get_listing_json "$source_path" "${FILTER_ARGS[@]}")
-    [ -z "$listing" ] && listing="[]"
-    # 尽力写缓存（子 shell 场景写不回父进程，主流程由 add_preview_pair 落盘）
-    PREVIEW_SRC_LIST_CACHE[$cache_key]="$listing"
+    if [ -z "$listing" ]; then
+      # 失败不写共享缓存 (同 add_preview_pair): 空清单会被后续对误当成功清单,
+      # 与目标端空清单对比得假 0 B (2026-12-12 实证, 见 add_preview_pair 注释)。
+      listing="[]"
+    else
+      # 尽力写缓存（子 shell 场景写不回父进程，主流程由 add_preview_pair 落盘）
+      PREVIEW_SRC_LIST_CACHE[$cache_key]="$listing"
+    fi
   fi
   local out
   out=$(echo "$listing" | jq -r '"\((map(.Size // 0) | add // 0)) \(length)"' 2>/dev/null) || out=""
@@ -171,7 +176,13 @@ add_preview_pair() {
       src_fail=1
       src_json="[]"
     fi
-    PREVIEW_SRC_LIST_CACHE[$_src_cache_key]="$src_json"
+    # 源端失败时不能把空清单作为成功缓存: 后续同源对会命中 [] 且 src_fail
+    # 保持 0, 目标端也为空时 diff=0 ⇒ 假 0 B (2026-12-12 实证: 同轮 onedrive:1
+    # 源端失败 + baidupanCrypt/1 目标失败, 最终仍写 0 B)。失败只在本次调用内
+    # 用 [], 不写共享缓存; 后续对必须重新列举, 失败仍记 unknown。
+    if [ "$src_fail" -eq 0 ]; then
+      PREVIEW_SRC_LIST_CACHE[$_src_cache_key]="$src_json"
+    fi
   fi
 
   # 源端大小/文件数（从同一份清单推导，避免再拉一次 rclone size）
