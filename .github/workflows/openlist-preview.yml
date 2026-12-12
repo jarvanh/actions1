@@ -109,9 +109,11 @@ jobs:
       - name: 预览测量（只读列举，输出逐对未同步字节）
         env:
           PREVIEW_TASK_FILTER: ${{ inputs.preview_task }}
-          OPENLIST_CHECKERS: ${{ inputs.list_checkers }}
-          OPENLIST_TRANSFERS: ${{ inputs.list_checkers }}
-          OPENLIST_SUBDIR_LIST_PARALLEL: ${{ inputs.list_checkers }}
+          # schedule 触发时 inputs 为空串, 必须兜底默认 2 (run 48892439783 实证:
+#         空值原样导出 → RCLONE_TRANSFERS="" → rclone CRITICAL → 列举全失败 → 9 对未知)
+          OPENLIST_CHECKERS: ${{ inputs.list_checkers || '2' }}
+          OPENLIST_TRANSFERS: ${{ inputs.list_checkers || '2' }}
+          OPENLIST_SUBDIR_LIST_PARALLEL: ${{ inputs.list_checkers || '2' }}
           # 列举前刷新目标端缓存（2026-11-15）: 不刷新时 OpenList 的 WebDAV 读
           # 会用容器 DB 快照里的旧目录树 ⇒ 两轮数字可能逐字节相同（实测 12/13 对
           # 完全相同），测到的是"DB 快照"而不是"后端真值"，无法判断收敛。
@@ -143,7 +145,8 @@ jobs:
           # 只调并发，不声称限速 —— 本仓无 tpslimit 参数通道。
           export OPENLIST_CHECKERS="${OPENLIST_CHECKERS:-2}"
           export RCLONE_CHECKERS="${OPENLIST_CHECKERS}"
-          export RCLONE_TRANSFERS="${OPENLIST_TRANSFERS}"
+          # 空值兜底 (2026-12-12): RCLONE_TRANSFERS="" 会让 rclone 直接 CRITICAL
+          export RCLONE_TRANSFERS="${OPENLIST_TRANSFERS:-${OPENLIST_CHECKERS:-2}}"
 
           echo "=== 预览测量开始（只读：不传输 / 不删除 / 不写 marker）==="
           echo "列举并发=${OPENLIST_CHECKERS}"
