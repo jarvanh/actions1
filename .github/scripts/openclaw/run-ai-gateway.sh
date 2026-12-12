@@ -1253,6 +1253,17 @@ if [ "$ACTIVE_BACKEND" = "cliproxyapi" ] && [ -f "$HOME/.openclaw/ai-gateway/oh-
     # CPA 容器加入 OMC 网络（管理 API 按容器名访问）
     docker network inspect oh-my-cpa-standalone >/dev/null 2>&1 &&       docker network connect oh-my-cpa-standalone cliproxyapi >/dev/null 2>&1 || true
   fi
+  # token 自愈（2026-12-12 补）：凭据文件在重建时会丢（fee1d7dd 实测），
+  # 缺失时用已登录的 cert 现取 token 写回 0600 环境文件，unit 按 token 模式跑。
+  _omc_secret="$HOME/.openclaw/.secrets/cloudflare-omc.env"
+  if [ ! -s "$_omc_secret" ]; then
+    mkdir -p "$(dirname "$_omc_secret")"
+    _tok=$(cloudflared tunnel token ai-api-omc 2>/dev/null || true)
+    if [ -n "$_tok" ]; then
+      (umask 077; printf 'CLOUDFLARE_AI_API_OMC_TOKEN=%s\n' "$_tok" > "$_omc_secret")
+      echo "🔑 oh-my-cpa 隧道 token 已补齐（0600）"
+    fi
+  fi
   if [ -f "$GITHUB_WORKSPACE/.github/scripts/tunnels/tunnels.sh" ]; then
     bash "$GITHUB_WORKSPACE/.github/scripts/tunnels/tunnels.sh" ensure ai-api-omc || true
   fi
