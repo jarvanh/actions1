@@ -4026,17 +4026,28 @@ jobs:
           fi
 
           # oh-my-cpa 数据卷顺带归档（2026-12-13，周期+最终共用）：OMC 在 CPA 后端时
-          # 是其管理面板，卷丢了用量历史就断；单独成包 omc-data.tar.gz 放输出同级，
-          # 校验有主库才算成功，失败不影响主包。
+          # 是其管理面板，卷丢了用量历史就断；单独成包 omc-data.tar.gz 放输出同级。
+          # 先 sqlite 在线备份把 WAL 合进一致快照再打包——直接 tar 热 db+wal 会让
+          # 只躺在 wal 里未 checkpoint 的行（如 ui_preferences）打不进主库快照且校验不出来；
+          # 一致性校验：ui_preferences 必须有行数。失败只跳过本包，不影响主包。
           _omc_src="/var/lib/docker/volumes/oh-my-cpa_oh-my-cpa-data/_data"
           if [ -d "$_omc_src" ] && [ -f "$_omc_src/oh-my-cpa.db" ]; then
+            _omc_stage=$(mktemp -d /tmp/omc-archive-stage.XXXXXX)
             _omc_out="$(dirname "$OUTPUT_TAR")/omc-data.tar.gz"
-            if sudo tar czf "$_omc_out" -C "$_omc_src" . 2>/dev/null && sudo tar tzf "$_omc_out" 2>/dev/null | grep -qx './oh-my-cpa.db'; then
-              sudo chmod 644 "$_omc_out" 2>/dev/null || true
-              echo "omc_archive_ready size=$(stat -c%s "$_omc_out" 2>/dev/null || echo 0) output=$_omc_out"
+            if sudo sqlite3 "file:$_omc_src/oh-my-cpa.db?mode=ro" ".backup '$_omc_stage/oh-my-cpa.db'" 2>/dev/null; then
+              _prefs=$(sudo sqlite3 "$_omc_stage/oh-my-cpa.db" "SELECT COUNT(*) FROM ui_preferences;" 2>/dev/null || echo 0)
+              if [ "${_prefs:-0}" -gt 0 ] \
+                 && sudo tar -czf "$_omc_out" -C "$_omc_stage" ./oh-my-cpa.db 2>/dev/null \
+                 && sudo tar -tzf "$_omc_out" 2>/dev/null | grep -qx './oh-my-cpa.db'; then
+                sudo chmod 644 "$_omc_out" 2>/dev/null || true
+                echo "omc_archive_ready size=$(stat -c%s "$_omc_out" 2>/dev/null || echo 0) output=$_omc_out prefs=$_prefs"
+              else
+                echo "omc_archive_skip prefs=${_prefs:-0}"
+              fi
             else
-              echo "omc_archive_skip"
+              echo "omc_archive_skip backup_failed"
             fi
+            sudo rm -rf "$_omc_stage"
           fi
 
           sudo nice -n 19 ionice -c3 tar -C "$STAGE_DIR" -czf "$OUTPUT_TAR" .
@@ -6110,9 +6121,24 @@ jobs:
                     upload_final_archive "CLIProxyAPI.tar.gz" "$CLIPROXYAPI_FINAL_TAR" "dropbox:self-hosted/ai-gateway/cliproxyapi.tar.gz" "$MIN_SIZE" "dropbox:self-hosted/CLIProxyAPI.tar.gz" || true
                     # oh-my-cpa 数据卷顺带归档（2026-12-12 自愈配套）：OMC 是 CPA 管理面板，
                     # 其卷丢了用量历史就断；失败不影响主归档结果。
+                    # 先 sqlite 在线备份把 WAL 合进一致快照再打包，校验 ui_preferences 有行数，
+                    # 避免热 tar 漏掉只躺在 wal 里未 checkpoint 的增量（布局曾由此丢失）。
                     if [ -d /var/lib/docker/volumes/oh-my-cpa_oh-my-cpa-data/_data ]; then
-                      _omc_tar="/tmp/omc-data.tar.gz"
-                      sudo tar czf "$_omc_tar" -C /var/lib/docker/volumes/oh-my-cpa_oh-my-cpa-data/_data . 2>/dev/null && tar tzf "$_omc_tar" 2>/dev/null | grep -qx './oh-my-cpa.db' && rclone copyto "$_omc_tar" dropbox:self-hosted/ai-gateway/omc-data.tar.gz 2>/dev/null && echo "oh-my-cpa 数据卷已归档" || echo "oh-my-cpa 数据卷归档跳过（不影响主归档）"
+                      _omc_stage=$(mktemp -d /tmp/omc-final-stage.XXXXXX)
+                      if sudo sqlite3 "file:/var/lib/docker/volumes/oh-my-cpa_oh-my-cpa-data/_data/oh-my-cpa.db?mode=ro" ".backup '$_omc_stage/oh-my-cpa.db'" 2>/dev/null; then
+                        _omc_prefs=$(sudo sqlite3 "$_omc_stage/oh-my-cpa.db" "SELECT COUNT(*) FROM ui_preferences;" 2>/dev/null || echo 0)
+                        if [ "${_omc_prefs:-0}" -gt 0 ] \
+                           && sudo tar -czf /tmp/omc-data.tar.gz -C "$_omc_stage" ./oh-my-cpa.db 2>/dev/null \
+                           && tar tzf /tmp/omc-data.tar.gz 2>/dev/null | grep -qx './oh-my-cpa.db' \
+                           && rclone copyto /tmp/omc-data.tar.gz dropbox:self-hosted/ai-gateway/omc-data.tar.gz 2>/dev/null; then
+                          echo "oh-my-cpa 数据卷已归档 prefs=$_omc_prefs"
+                        else
+                          echo "oh-my-cpa 数据卷归档跳过（不影响主归档）prefs=${_omc_prefs:-0}"
+                        fi
+                      else
+                        echo "oh-my-cpa 数据卷归档跳过（在线备份失败，不影响主归档）"
+                      fi
+                      sudo rm -rf "$_omc_stage"
                     fi
                   else
                     rc=$?
