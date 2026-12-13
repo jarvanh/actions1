@@ -1345,6 +1345,55 @@ PY
     # CPA 容器加入 OMC 网络（管理 API 按容器名访问）
     docker network inspect oh-my-cpa-standalone >/dev/null 2>&1 &&       docker network connect oh-my-cpa-standalone cliproxyapi >/dev/null 2>&1 || true
   fi
+  # 偏好行对账（2026-12-13 补）：无论容器是否已在跑，每轮部署都比对
+  # ui_preferences——容器在跑但表为空（空库启动）时上面拉起块不会触发，
+  # 布局会一直缺着。合并前先把数据卷属主校正回容器用户 10001，
+  # 防止宿主机误写导致只读崩溃循环（实测 2026-12-13）。
+  _omc_mp=""
+  _omc_mp=$(docker volume inspect oh-my-cpa_oh-my-cpa-data --format '{{.Mountpoint}}' 2>/dev/null || true)
+  if [ -n "$_omc_mp" ] && [ -f "$_omc_mp/oh-my-cpa.db" ]; then
+    sudo chown -R 10001:10001 "$_omc_mp" 2>/dev/null || true
+    _omc_cur=$(sudo python3 - "$_omc_mp/oh-my-cpa.db" <<'PY' 2>/dev/null || echo -1
+import sqlite3, sys
+try:
+    c = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+    print(c.execute("SELECT COUNT(*) FROM ui_preferences").fetchone()[0])
+except Exception:
+    print(-1)
+PY
+)
+    if [ "${_omc_cur:-0}" -eq 0 ] 2>/dev/null; then
+      rclone copyto dropbox:self-hosted/ai-gateway/omc-data.tar.gz /tmp/omc-data.tar.gz >/dev/null 2>&1 || true
+      _omc_tmp=$(mktemp -d /tmp/omc-prefs-reconcile.XXXXXX)
+      if [ -s /tmp/omc-data.tar.gz ] && sudo tar xzf /tmp/omc-data.tar.gz -C "$_omc_tmp" 2>/dev/null \
+         && [ -f "$_omc_tmp/oh-my-cpa.db" ]; then
+        _omc_added=$(sudo python3 - "$_omc_tmp/oh-my-cpa.db" "$_omc_mp/oh-my-cpa.db" <<'PY' 2>/dev/null || echo 0
+import sqlite3, sys
+s = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+try:
+    rows = s.execute("SELECT pref_key, pref_value, updated_at_ms FROM ui_preferences").fetchall()
+except Exception:
+    rows = []
+c = sqlite3.connect(sys.argv[2], timeout=30)
+c.execute("PRAGMA busy_timeout=10000")
+added = 0
+for r in rows:
+    cur2 = c.execute("INSERT OR IGNORE INTO ui_preferences(pref_key,pref_value,updated_at_ms) VALUES(?,?,?)", r)
+    if cur2.rowcount > 0:
+        added += 1
+c.commit(); c.close(); s.close()
+print(added)
+PY
+)
+        echo "🧩 oh-my-cpa 偏好对账完成: 补入 ${_omc_added:-0} 行（原 ${_omc_cur} 行）"
+      else
+        echo "⚠️ oh-my-cpa 偏好为空但归档不可用，跳过对账（原 ${_omc_cur} 行）"
+      fi
+      sudo rm -rf "$_omc_tmp" /tmp/omc-data.tar.gz
+    else
+      echo "ℹ️ oh-my-cpa 偏好非空（${_omc_cur} 行），跳过对账"
+    fi
+  fi
   # token 自愈（2026-12-12 补）：凭据文件在重建时会丢（fee1d7dd 实测），
   # 缺失时用已登录的 cert 现取 token 写回 0600 环境文件，unit 按 token 模式跑。
   _omc_secret="$HOME/.openclaw/.secrets/cloudflare-omc.env"
