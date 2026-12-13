@@ -3981,6 +3981,20 @@ jobs:
             sudo find "$STAGE_DIR/clirelay-auths" -name '._*' -delete 2>/dev/null || true
           fi
 
+          # oh-my-cpa 数据卷顺带归档（2026-12-13，周期+最终共用）：OMC 在 CPA 后端时
+          # 是其管理面板，卷丢了用量历史就断；单独成包 omc-data.tar.gz 放输出同级，
+          # 校验有主库才算成功，失败不影响主包。
+          _omc_src="/var/lib/docker/volumes/oh-my-cpa_oh-my-cpa-data/_data"
+          if [ -d "$_omc_src" ] && [ -f "$_omc_src/oh-my-cpa.db" ]; then
+            _omc_out="$(dirname "$OUTPUT_TAR")/omc-data.tar.gz"
+            if sudo tar czf "$_omc_out" -C "$_omc_src" . 2>/dev/null && sudo tar tzf "$_omc_out" 2>/dev/null | grep -qx './oh-my-cpa.db'; then
+              sudo chmod 644 "$_omc_out" 2>/dev/null || true
+              echo "omc_archive_ready size=$(stat -c%s "$_omc_out" 2>/dev/null || echo 0) output=$_omc_out"
+            else
+              echo "omc_archive_skip"
+            fi
+          fi
+
           sudo nice -n 19 ionice -c3 tar -C "$STAGE_DIR" -czf "$OUTPUT_TAR" .
           # 压缩包是 root 产出、随后由 runner 身份的 rclone 上传，显式放开读权限，不依赖 umask
           sudo chmod 644 "$OUTPUT_TAR"
@@ -4978,6 +4992,15 @@ jobs:
               ai_upload_output=""
               if ai_upload_output=$(nice -n 19 ionice -c3 timeout 30m rclone copyto "$AI_ARCHIVE_TAR" "$AI_ARCHIVE_DEST" 2>&1); then
                 echo "[$(date '+%F %T')] ${AI_LABEL} upload ok"
+                # oh-my-cpa 卷顺带上传（2026-12-13）：周期脚本在主包同级生成
+                # omc-data.tar.gz，存在才传；失败只警告不影响主归档。
+                if [ "$AI_LABEL" = "CLIProxyAPI" ]; then
+                  _omc_periodic="$(dirname "$AI_ARCHIVE_TAR")/omc-data.tar.gz"
+                  if [ -s "$_omc_periodic" ]; then
+                    nice -n 19 ionice -c3 timeout 10m rclone copyto "$_omc_periodic" dropbox:self-hosted/ai-gateway/omc-data.tar.gz 2>/dev/null && echo "[$(date '+%F %T')] oh-my-cpa 数据卷周期归档 ok" || echo "[$(date '+%F %T')] ⚠️ oh-my-cpa 数据卷周期归档失败（不影响主归档）"
+                    sudo rm -f "$_omc_periodic" 2>/dev/null || rm -f "$_omc_periodic" || true
+                  fi
+                fi
                 if [ "$AI_SUDO_RM" = "yes" ]; then sudo rm -f "$AI_ARCHIVE_TAR"; else rm -f "$AI_ARCHIVE_TAR"; fi
               else
                 rc=$?
