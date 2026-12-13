@@ -122,22 +122,38 @@ fi
 # `|| sudo rm` 兜底，这里补齐（否则每轮交接都刷一条假错误）。
 rm_out() { rm -f "$1" 2>/dev/null || sudo -n rm -f "$1" 2>/dev/null || true; }
 
-archive_upload() { # <脚本> <本地包> <远端对象> <标签> [payload名] [状态文件]
-  local script="$1" out="$2" remote="$3" label="$4" payload="${5:-}" status="${6:-}"
+archive_upload() { # <脚本> <本地包> <远端对象> <标签> [payload名] [状态文件] [critical=1]
+  local script="$1" out="$2" remote="$3" label="$4" payload="${5:-}" status="${6:-}" critical="${7:-1}"
   local payload_ok=0
   local remote_ok=0
   archive_last_remote_ok=0
   rm_out "$out"
   if [ ! -f "$script" ]; then
     echo "⚠️ ${label}: 归档脚本缺失 $script"
-    fail_flag=1
+    [ "$critical" = 1 ] && fail_flag=1
     archive_last_remote_ok=0
     [ -n "$status" ] && printf '1\n' > "$PAYLOAD/${status}.part" && mv -f "$PAYLOAD/${status}.part" "$PAYLOAD/$status"
     return 1
   fi
-  if ! timeout 300 bash "$script" "$out" >/dev/null 2>&1 || [ ! -s "$out" ]; then
+  # 打包输出必须留证（原 >/dev/null 导致交接失败时查不到是 SQLite 锁、
+  # rsync 还是超时，2026-12-13 run 49050841960 实锤）：追加到 $LOG 并回显尾部。
+  local _pkg_attempt=1 _pkg_rc=0
+  while true; do
+    {
+      echo "--- [archive_upload $label] 打包第 ${_pkg_attempt} 次: bash $script $out"
+      timeout 300 bash "$script" "$out"
+    } >>"$LOG" 2>&1 || _pkg_rc=$?
+    [ "$_pkg_rc" = 0 ] && [ -s "$out" ] && break
+    [ "$_pkg_attempt" -ge 3 ] && break
+    echo "⚠️ ${label}: 打包第 ${_pkg_attempt} 次失败（rc=${_pkg_rc}），2s 后重试；详见 $LOG" 
+    _pkg_attempt=$(( _pkg_attempt + 1 ))
+    _pkg_rc=0
+    sleep 2
+  done
+  if [ "$_pkg_rc" != 0 ] || [ ! -s "$out" ]; then
     echo "⚠️ ${label}: 打包失败"
-    fail_flag=1
+    # 旁路数据（critical=0）失败不参与 ai.json marker 判定，避免拖住继任者闸门。
+    [ "$critical" = 1 ] && fail_flag=1
     archive_last_remote_ok=0
     rm_out "$out"
     [ -n "$status" ] && printf '1\n' > "$PAYLOAD/${status}.part" && mv -f "$PAYLOAD/${status}.part" "$PAYLOAD/$status"
@@ -170,7 +186,7 @@ archive_upload() { # <脚本> <本地包> <远端对象> <标签> [payload名] [
     echo "✅ ${label} 上传完成 ($(du -h "$out" | awk '{print $1}'))"
     remote_ok=1
   else
-    echo "⚠️ ${label}: 上传失败"; fail_flag=1
+    echo "⚠️ ${label}: 上传失败"; [ "$critical" = 1 ] && fail_flag=1
   fi
   archive_last_remote_ok="$remote_ok"
   rm_out "$out"
@@ -191,12 +207,12 @@ esac
 
 # archive_last_remote_ok 是上传层的布尔值（1=Dropbox 上传成功），而 *.rc
 # 使用进程退出码语义（0=成功、1=失败），这里必须显式转换，不能直接写入。
-archive_upload /tmp/create-rsstt-archive.sh          /tmp/rsstt-early.tar.gz      ${_pfx}/rsstt.tar.gz         rsstt || true
+archive_upload /tmp/create-rsstt-archive.sh          /tmp/rsstt-early.tar.gz      ${_pfx}/rsstt.tar.gz         rsstt "" "" 0 || true
 _rsstt_rc=1
 [ "${archive_last_remote_ok:-0}" = "1" ] && _rsstt_rc=0
 printf '%s\n' "$_rsstt_rc" > "$PAYLOAD/rsstt.rc.part"
 mv -f "$PAYLOAD/rsstt.rc.part" "$PAYLOAD/rsstt.rc"
-archive_upload /tmp/create-zcode2api-data-archive.sh /tmp/z2a-early.tar.gz        ${_pfx}/zcode2api-data.tar.gz zcode2api-data || true
+archive_upload /tmp/create-zcode2api-data-archive.sh /tmp/z2a-early.tar.gz        ${_pfx}/zcode2api-data.tar.gz zcode2api-data "" "" 0 || true
 _z2a_rc=1
 [ "${archive_last_remote_ok:-0}" = "1" ] && _z2a_rc=0
 printf '%s\n' "$_z2a_rc" > "$PAYLOAD/z2a.rc.part"
@@ -249,8 +265,14 @@ case "${ACTIVE_BACKEND:-omniroute}" in
     _backend_rc="$(cat "$PAYLOAD/backend.package.rc" 2>/dev/null || echo 1)"
     ;;
 esac
-[ "$(cat "$PAYLOAD/rsstt.rc" 2>/dev/null || echo 1)" = "0" ] || _backend_rc=1
-[ "$(cat "$PAYLOAD/z2a.rc" 2>/dev/null || echo 1)" = "0" ] || _backend_rc=1
+# 2026-12-13 解耦：rsstt/z2a 是旁路数据，与 AI 网关起服务无关（它们另有
+# Dropbox 归档 + 20min 周期归档兜底）。失败只告警不再拉低 backend.rc，
+# 否则一个 1.4MB 的小包失败会让已直传成功的 13MB 后端包被整体废弃
+# （run 49050841960 实锤：package.rc=0 但 backend.rc 被 z2a.rc=1 拉红）。
+_sidetrack_rc=0
+[ "$(cat "$PAYLOAD/rsstt.rc" 2>/dev/null || echo 1)" = "0" ] || _sidetrack_rc=1
+[ "$(cat "$PAYLOAD/z2a.rc" 2>/dev/null || echo 1)" = "0" ] || _sidetrack_rc=1
+[ "$_sidetrack_rc" = 0 ] || echo "⚠️ [ai-archives] 旁路数据未直传就绪（rsstt.rc=${_rsstt_rc:-1}，z2a.rc=${_z2a_rc:-1}），不阻塞 AI 快路径，走各自 Dropbox 兜底"
 printf '%s\n' "${_backend_rc:-1}" > "$PAYLOAD/backend.rc.part"
 mv -f "$PAYLOAD/backend.rc.part" "$PAYLOAD/backend.rc"
 echo "ℹ️ [ai-archives] 当前生效后端=${ACTIVE_BACKEND}，直传 backend.rc=${_backend_rc:-1}（rsstt.rc=${_rsstt_rc:-1}，z2a.rc=${_z2a_rc:-1}）"
