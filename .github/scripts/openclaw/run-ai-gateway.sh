@@ -643,10 +643,14 @@ restore_cliproxyapi_data() {
 
 CLIPROXYAPI_DIR="${CLIPROXYAPI_DIR:-}"
 if [ -z "$CLIPROXYAPI_DIR" ]; then
-  if [ -d "$HOME/.openclaw/ai-gateway/cliproxyapi" ]; then
+  # 2026-12-13：容器实际挂载/写入的是运行目录；旧持久副本目录已移除，
+  # 运行目录优先，副本目录仅作历史兜底。
+  if [ -f "$CLIPROXYAPI_RUN_DIR/config.yaml" ]; then
+    CLIPROXYAPI_DIR="$CLIPROXYAPI_RUN_DIR"
+  elif [ -d "$HOME/.openclaw/ai-gateway/cliproxyapi" ]; then
     CLIPROXYAPI_DIR="$HOME/.openclaw/ai-gateway/cliproxyapi"
   else
-    CLIPROXYAPI_DIR=/tmp/local_CLIPProxyAPI
+    CLIPROXYAPI_DIR="$CLIPROXYAPI_RUN_DIR"
   fi
 fi
 
