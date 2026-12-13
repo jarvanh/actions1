@@ -1312,6 +1312,33 @@ if [ "$ACTIVE_BACKEND" = "cliproxyapi" ] && [ -f "$HOME/.openclaw/ai-gateway/oh-
       if [ -n "$_mp" ] && [ -d "$_mp" ] && [ ! -f "$_mp/oh-my-cpa.db" ]; then
         sudo tar xzf /tmp/omc-data.tar.gz -C "$_mp" 2>/dev/null || true
         echo "✅ oh-my-cpa 数据卷已从 Dropbox 恢复"
+      elif [ -n "$_mp" ] && [ -d "$_mp" ] && [ -f "$_mp/oh-my-cpa.db" ]; then
+        # 有主库但页面偏好可能为空（实测 2026-12-13：卷在但 ui_preferences 0 行，
+        # 面板自定义布局/分组图标全丢）。不覆盖整库，只把归档 里缺失的偏好行补齐。
+        _omc_tmp=$(mktemp -d /tmp/omc-prefs-patch.XXXXXX)
+        if sudo tar xzf /tmp/omc-data.tar.gz -C "$_omc_tmp" 2>/dev/null \
+           && [ -f "$_omc_tmp/oh-my-cpa.db" ]; then
+          sudo python3 - "$_omc_tmp/oh-my-cpa.db" "$_mp/oh-my-cpa.db" <<'PY' 2>/dev/null || true
+import sqlite3, sys
+arc, cur = sys.argv[1], sys.argv[2]
+s = sqlite3.connect(f"file:{arc}?mode=ro", uri=True)
+try:
+    rows = s.execute("SELECT pref_key, pref_value, updated_at_ms FROM ui_preferences").fetchall()
+except Exception:
+    rows = []
+c = sqlite3.connect(cur, timeout=30)
+c.execute("PRAGMA busy_timeout=10000")
+added = 0
+for r in rows:
+    cur2 = c.execute("INSERT OR IGNORE INTO ui_preferences(pref_key,pref_value,updated_at_ms) VALUES(?,?,?)", r)
+    if cur2.rowcount > 0:
+        added += 1
+c.commit(); c.close(); s.close()
+print(added)
+PY
+          echo "🧩 oh-my-cpa 偏好行已补齐"
+        fi
+        sudo rm -rf "$_omc_tmp"
       fi
     fi
     (cd "$_omc_dir" && docker compose up -d >/dev/null 2>&1) || true
