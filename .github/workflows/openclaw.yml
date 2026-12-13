@@ -5788,10 +5788,12 @@ jobs:
           # CLIProxyAPI / rsstt 各自写一遍这段，仅对象名与路径不同，行为完全一致。
           # 各家**打包**方式仍保留差异（脚本 vs 裸 tar、sudo vs 普通、flock 与否），
           # 只统一打包之后的收尾，避免误改打包语义。
-          # 用法: upload_final_archive <对象名> <本地包路径> <远端目标> [最小字节]
+          # 用法: upload_final_archive <对象名> <本地包路径> <主远端目标> [最小字节] [附加远端目标...]
+          # （2026-12-13：支持多目标双写 —— 全部目标传完后才删本地包、只 record 一次，
+          #  避免第一个目标成功就删包、导致第二个目标恒以 size=0 记假失败；run 49050841960 实测。）
           upload_final_archive() {
-            local obj="$1" tar_path="$2" remote="$3" min_size="${4:-0}"
-            local size out="" rc=0
+            local obj="$1" tar_path="$2" min_size="${4:-0}"
+            local size out="" rc=0 _failed=0 _dest=""
             size=$(stat -c%s "$tar_path" 2>/dev/null || echo 0)
             if [ "${size:-0}" -lt "${min_size:-0}" ]; then
               echo "⚠️ ${obj} 压缩包小于最小阈值，放弃覆盖云端数据: size=${size} min=${min_size}"
@@ -5799,17 +5801,24 @@ jobs:
               send_archive_alert "$obj" "归档失败" "压缩包小于最小阈值 · 放弃覆盖云端数据" "size=$size min=$min_size output=$tar_path"
               return 1
             fi
-            if out=$(nice -n 19 ionice -c3 rclone copyto "$tar_path" "$remote" -v --dropbox-chunk-size 128M 2>&1); then
-              echo "final ${obj} archive/upload ok (${size} bytes)"
+            # 逐目标上传：任一失败不短路，剩余目标照样尝试；本地包延后统一删除
+            for _dest in "$3" "${@:5}"; do
+              if out=$(nice -n 19 ionice -c3 rclone copyto "$tar_path" "$_dest" -v --dropbox-chunk-size 128M 2>&1); then
+                echo "final ${obj} archive/upload ok (${size} bytes) → ${_dest}"
+              else
+                rc=$?
+                _failed=1
+                echo "⚠️ final ${obj} upload failed (rc=$rc) → ${_dest}: ${out}"
+              fi
+            done
+            # 包可能由 root 产出（rsstt / CLIProxyAPI 用 sudo tar），普通 rm 会失败
+            rm -f "$tar_path" 2>/dev/null || sudo rm -f "$tar_path" 2>/dev/null || true
+            if [ "$_failed" = 0 ]; then
               record_archive_result "$obj" ok "$size"
-              # 包可能由 root 产出（rsstt / CLIProxyAPI 用 sudo tar），普通 rm 会失败
-              rm -f "$tar_path" 2>/dev/null || sudo rm -f "$tar_path" 2>/dev/null || true
               return 0
             else
-              rc=$?
-              echo "⚠️ final ${obj} upload failed (rc=$rc): ${out}"
-              record_archive_result "$obj" fail 0 "上传失败 · 退出码 $rc"
-              send_archive_alert "$obj" "上传失败 · 退出码 $rc" "rclone 上传失败" "${out:-无输出}"
+              record_archive_result "$obj" fail 0 "上传失败 · 部分目标未成功"
+              send_archive_alert "$obj" "上传失败" "部分远端目标上传失败（明细见上方日志）" "size=$size output=$tar_path"
               return 1
             fi
           }
@@ -6080,8 +6089,7 @@ jobs:
                 if [ -f "${CLIRELAY_DIR:-/tmp/local_CliRelay}/docker-compose.yml" ] || [ -f /tmp/local_CliRelay/docker-compose.yml ]; then
                   CLIRELAY_FINAL_TAR="/tmp/CliRelay-final.tar.gz"
                   if clirelay_final_output=$(flock -w 600 -E 200 "$LOCK_AIGW" timeout 40m bash /tmp/create-clirelay-archive.sh "$CLIRELAY_FINAL_TAR" 2>&1); then
-                    upload_final_archive "CliRelay.tar.gz" "$CLIRELAY_FINAL_TAR" "dropbox:self-hosted/ai-gateway/clirelay.tar.gz" "$MIN_SIZE" || true
-                    upload_final_archive "CliRelay.tar.gz" "$CLIRELAY_FINAL_TAR" "dropbox:self-hosted/CliRelay.tar.gz" "$MIN_SIZE" || true
+                    upload_final_archive "CliRelay.tar.gz" "$CLIRELAY_FINAL_TAR" "dropbox:self-hosted/ai-gateway/clirelay.tar.gz" "$MIN_SIZE" "dropbox:self-hosted/CliRelay.tar.gz" || true
                   else
                     rc=$?
                     echo "⚠️ final CliRelay.tar.gz archive failed (rc=$rc): ${clirelay_final_output}"
@@ -6101,8 +6109,7 @@ jobs:
                 if [ -d /tmp/local_CLIPProxyAPI ]; then
                   CLIPROXYAPI_FINAL_TAR="/tmp/CLIProxyAPI-final.tar.gz"
                   if cliproxyapi_final_output=$(flock -w 600 -E 200 "$LOCK_AIGW" timeout 40m bash /tmp/create-cliproxyapi-archive.sh "$CLIPROXYAPI_FINAL_TAR" 2>&1); then
-                    upload_final_archive "CLIProxyAPI.tar.gz" "$CLIPROXYAPI_FINAL_TAR" "dropbox:self-hosted/ai-gateway/cliproxyapi.tar.gz" "$MIN_SIZE" || true
-                    upload_final_archive "CLIProxyAPI.tar.gz" "$CLIPROXYAPI_FINAL_TAR" "dropbox:self-hosted/CLIProxyAPI.tar.gz" "$MIN_SIZE" || true
+                    upload_final_archive "CLIProxyAPI.tar.gz" "$CLIPROXYAPI_FINAL_TAR" "dropbox:self-hosted/ai-gateway/cliproxyapi.tar.gz" "$MIN_SIZE" "dropbox:self-hosted/CLIProxyAPI.tar.gz" || true
                     # oh-my-cpa 数据卷顺带归档（2026-12-12 自愈配套）：OMC 是 CPA 管理面板，
                     # 其卷丢了用量历史就断；失败不影响主归档结果。
                     if [ -d /var/lib/docker/volumes/oh-my-cpa_oh-my-cpa-data/_data ]; then
@@ -6145,8 +6152,7 @@ jobs:
                   fi
                   OMNIROUTE_FINAL_TAR="/tmp/OmniRoute-final.tar.gz"
                   if omniroute_final_output=$(flock -w 600 -E 200 "$LOCK_AIGW" timeout 40m bash /tmp/create-omniroute-archive.sh "$OMNIROUTE_FINAL_TAR" 2>&1); then
-                    upload_final_archive "OmniRoute.tar.gz" "$OMNIROUTE_FINAL_TAR" "dropbox:self-hosted/ai-gateway/omniroute.tar.gz" "$MIN_SIZE" || true
-                    upload_final_archive "OmniRoute.tar.gz" "$OMNIROUTE_FINAL_TAR" "dropbox:self-hosted/OmniRoute.tar.gz" "$MIN_SIZE" || true
+                    upload_final_archive "OmniRoute.tar.gz" "$OMNIROUTE_FINAL_TAR" "dropbox:self-hosted/ai-gateway/omniroute.tar.gz" "$MIN_SIZE" "dropbox:self-hosted/OmniRoute.tar.gz" || true
                   else
                     rc=$?
                     echo "⚠️ final OmniRoute.tar.gz archive failed (rc=$rc): ${omniroute_final_output}"
