@@ -3941,8 +3941,11 @@ jobs:
           fi
 
           MIN_SIZE=$((5 * 1024))
-          SRC_DIR="/home/runner/.openclaw/ai-gateway/cliproxyapi"
-          [ -d "$SRC_DIR" ] || SRC_DIR="/tmp/local_CLIPProxyAPI"
+          # 2026-12-13 治本：容器实际挂载/写入的是运行目录 /tmp/local_CLIPProxyAPI；
+          # 持久副本目录只靠手工同步、长期滞后（旧包因此只有 2 个 .so）。
+          # 打包取运行目录为准，它不存在（本轮没起 CLIProxyAPI）才回落副本目录。
+          SRC_DIR="/tmp/local_CLIPProxyAPI"
+          [ -d "$SRC_DIR" ] || SRC_DIR="/home/runner/.openclaw/ai-gateway/cliproxyapi"
           STAGE_DIR=""
 
           cleanup() {
@@ -3967,12 +3970,55 @@ jobs:
           sudo rsync -a --delete \
             --exclude '/logs/**' \
             --exclude '/cache/**' \
+            --exclude '/plugins/.shadow/**' \
             --exclude 'tmp/**' \
             --exclude 'temp/**' \
             --exclude '*.lock' \
             --exclude '*.pid' \
             --exclude '*.jsonl.lock' \
             "$SRC_DIR"/ "$STAGE_DIR"/
+
+          # 动态清单校验（2026-12-13）：以 SRC_DIR/config.yaml 为准，不写死任何插件名。
+          # 只要求配置里 enabled:true 的插件，其 plugins/<id>.so 必须在包内；
+          # 插件配置中指向 /CLIProxyAPI/plugins/ 的文件路径（data_path/db_path/key_path 等）
+          # 若源里存在，也必须在包内。缺失即 exit 1、本轮不上传，
+          # 避免「缺插件的包」覆盖云端好包（上次只补 /tmp 不刷归档的复发路径）。
+          if ! python3 - "$SRC_DIR" "$STAGE_DIR" <<'PY'
+          import os, sys, yaml
+          src, stage = sys.argv[1], sys.argv[2]
+          cfg_path = os.path.join(src, "config.yaml")
+          if not os.path.isfile(cfg_path) or os.path.getsize(cfg_path) == 0:
+              print("cliproxyapi_archive_config_missing src=%s" % src); sys.exit(1)
+          try:
+              data = yaml.safe_load(open(cfg_path, encoding="utf-8")) or {}
+          except Exception as e:
+              print("cliproxyapi_archive_config_unreadable %s" % e); sys.exit(1)
+          configs = ((data.get("plugins") or {}).get("configs") or {})
+          if not isinstance(configs, dict) or not configs:
+              print("cliproxyapi_archive_no_plugins_section"); sys.exit(1)
+          errors, enabled = [], 0
+          for pid, v in configs.items():
+              if not (isinstance(v, dict) and v.get("enabled")):
+                  continue
+              enabled += 1
+              if not os.path.isfile(os.path.join(stage, "plugins", pid + ".so")):
+                  errors.append("missing_enabled_plugin_so:%s" % pid)
+                  continue
+              for key, val in v.items():
+                  if not isinstance(val, str) or not val.startswith("/CLIProxyAPI/plugins/"):
+                      continue
+                  inner = val[len("/CLIProxyAPI/plugins/"):]
+                  if os.path.exists(os.path.join(src, "plugins", inner)) \
+                     and not os.path.exists(os.path.join(stage, "plugins", inner)):
+                      errors.append("missing_plugin_file:%s:%s" % (pid, inner))
+          if errors:
+              print("\n".join(errors)); sys.exit(1)
+          print("cliproxyapi_archive_manifest_ok enabled=%d" % enabled)
+          PY
+          then
+            echo "cliproxyapi_archive_manifest_failed src=$SRC_DIR"
+            exit 1
+          fi
 
           # 回退态 token 双保险：把 CliRelay 的 auths 一并打进包（恢复侧忽略未知目录，向后兼容）
           if [ -d /tmp/local_CliRelay/auths ]; then

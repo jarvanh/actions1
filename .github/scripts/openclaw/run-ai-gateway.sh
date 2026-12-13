@@ -514,12 +514,79 @@ wait_clirelay_ready() {
 }
 
 # ---------- CLIProxyAPI 数据恢复（旧逻辑原样移植，幂等；回退与 bootstrap 共用） ----------
+# 以实际挂载目录 /tmp/local_CLIPProxyAPI 为准，且 config.yaml 存在还不够：
+# 必须同时按配置推导的「已启用插件 .so 清单」完整才算就绪，否则只补缺文件。
+CLIPROXYAPI_RUN_DIR="${CLIPROXYAPI_RUN_DIR:-/tmp/local_CLIPProxyAPI}"
+
+# 以 <dir>/config.yaml 的 plugins.configs 为准，输出「enabled:true 但缺 plugins/<id>.so」的 id；
+# 无输出且 rc=0 表示完整；rc=1 表示有缺口（输出 id，或 __no_config__/__bad_config__/__no_plugins_section__）。
+cliproxyapi_plugin_gaps() {
+  local _dir="${1:-$CLIPROXYAPI_RUN_DIR}"
+  python3 - "$_dir" <<'PY' 2>/dev/null || return 1
+import os, sys, yaml
+d = sys.argv[1]
+cfg = os.path.join(d, "config.yaml")
+if not os.path.isfile(cfg) or os.path.getsize(cfg) == 0:
+    print("__no_config__"); sys.exit(1)
+try:
+    data = yaml.safe_load(open(cfg, encoding="utf-8")) or {}
+except Exception:
+    print("__bad_config__"); sys.exit(1)
+configs = ((data.get("plugins") or {}).get("configs") or {})
+if not isinstance(configs, dict) or not configs:
+    print("__no_plugins_section__"); sys.exit(1)
+missing = [pid for pid, v in configs.items()
+           if isinstance(v, dict) and v.get("enabled")
+           and not os.path.isfile(os.path.join(d, "plugins", pid + ".so"))]
+if missing:
+    print("\n".join(missing)); sys.exit(1)
+sys.exit(0)
+PY
+}
+
 restore_cliproxyapi_data() {
-  # CLIPROXYAPI_DIR 的初始值在下方才定义；若它不是 /tmp/local_CLIPProxyAPI，
-  # 归档恢复目标仍必须指向实际挂载目录，避免只看到旧 config.yaml 就误跳过恢复。
-  if [ -f "$CLIPROXYAPI_DIR/config.yaml" ] && [ -f /tmp/local_CLIPProxyAPI/config.yaml ]; then
-    echo "ℹ️ CLIProxyAPI 数据目录已就绪，跳过恢复"
+  local _gaps=""
+  if [ -f "$CLIPROXYAPI_RUN_DIR/config.yaml" ] && _gaps=$(cliproxyapi_plugin_gaps "$CLIPROXYAPI_RUN_DIR"); then
+    echo "ℹ️ CLIProxyAPI 运行目录已就绪（配置与已启用插件 .so 完整），跳过恢复"
     return 0
+  fi
+  # 有配置、只缺部分插件 → 只从归档补缺失文件，绝不整目录覆盖（旧包会冲掉新配置）
+  if [ -f "$CLIPROXYAPI_RUN_DIR/config.yaml" ]; then
+    case "${_gaps:-}" in
+      __no_config__|__bad_config__|__no_plugins_section__|"") ;;
+      *)
+        echo "🔧 CLIProxyAPI 运行目录缺启用插件: $(echo "$_gaps" | tr '\n' ' ')，仅补齐缺失文件"
+        local _patch_dir _ok=0
+        _patch_dir=$(mktemp -d /tmp/cpa-plugin-patch.XXXXXX)
+        if fetch_via_prefetch CLIProxyAPI "$CLIPROXYAPI_TAR" \
+           && tar -tzf "$CLIPROXYAPI_TAR" >/dev/null 2>&1; then
+          tar -xzf "$CLIPROXYAPI_TAR" -C "$_patch_dir" && _ok=1
+        elif rclone copyto dropbox:self-hosted/CLIProxyAPI.tar.gz /tmp/CLIProxyAPI.tar.gz >/dev/null 2>&1 \
+             && tar -tzf /tmp/CLIProxyAPI.tar.gz >/dev/null 2>&1; then
+          tar -xzf /tmp/CLIProxyAPI.tar.gz -C "$_patch_dir" && _ok=1
+        fi
+        mkdir -p "$CLIPROXYAPI_RUN_DIR/plugins"
+        if [ "$_ok" = 1 ]; then
+          local _pid
+          for _pid in $_gaps; do
+            if [ -f "$_patch_dir/plugins/$_pid.so" ]; then
+              cp -a "$_patch_dir/plugins/$_pid.so" "$CLIPROXYAPI_RUN_DIR/plugins/"
+              if [ -d "$_patch_dir/plugins/$_pid" ]; then
+                mkdir -p "$CLIPROXYAPI_RUN_DIR/plugins/$_pid"
+                cp -a "$_patch_dir/plugins/$_pid/." "$CLIPROXYAPI_RUN_DIR/plugins/$_pid/"
+              fi
+              echo "✅ 已从归档补齐插件 $_pid"
+            else
+              echo "❌ 归档中也没有 $_pid.so（需人工按官方 release 重拉）"
+            fi
+          done
+        else
+          echo "⚠️ 归档不可用，无法补齐缺失插件: $(echo "$_gaps" | tr '\n' ' ')"
+        fi
+        rm -rf "$_patch_dir" /tmp/CLIProxyAPI.tar.gz
+        return 0
+        ;;
+    esac
   fi
   echo "Configuring local CLIProxyAPI directory with persistent data..."
   cleanup_archive_workdir
@@ -567,7 +634,7 @@ restore_cliproxyapi_data() {
       -P || true
   fi
   rm -f "$CLIPROXYAPI_TAR"
-  mkdir -p /tmp/local_CLIPProxyAPI/auth-dir /tmp/local_CLIPProxyAPI/logs
+  mkdir -p /tmp/local_CLIPProxyAPI/auth-dir /tmp/local_CLIPProxyAPI/logs /tmp/local_CLIPProxyAPI/plugins
   touch /tmp/local_CLIPProxyAPI/config.yaml
   touch /tmp/local_CLIPProxyAPI/stats.json
   echo "=== restored CLIProxyAPI tree ==="
