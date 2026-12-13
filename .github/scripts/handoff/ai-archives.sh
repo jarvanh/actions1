@@ -62,6 +62,9 @@ docker stop omniroute >/dev/null 2>&1 || true
 # CliRelay/CLIProxyAPI 的应用容器要先停，保留 postgres 容器给
 # create-clirelay-archive.sh 执行一致的 pg_dump；否则交出后仍可能有新写入。
 docker stop cli-proxy-api clirelay clirelay-updater clirelay-clirelay-updater-1 >/dev/null 2>&1 || true
+# oh-my-cpa 是 CPA 后端的管理/用量面板：需先停才能静止其 SQLite 卷，
+# 否则顺带包会在运行中拷贝（主库 + WAL 不一致）。updater 同停避免自愈重拉。
+docker stop oh-my-cpa oh-my-cpa-updater >/dev/null 2>&1 || true
 docker stop rss-to-telegram >/dev/null 2>&1 || true
 echo "✅ AI 栈已停（workbuddy/zcode2api/qingyan/autoclaw/omniroute/rsstt）"
 
@@ -202,6 +205,17 @@ case "${ACTIVE_BACKEND:-omniroute}" in
   cliproxyapi)
     archive_upload /tmp/create-cliproxyapi-archive.sh /tmp/CLIProxyAPI-early.tar.gz \
       ${_pfx}/CLIProxyAPI.tar.gz CLIProxyAPI cliproxyapi.tar.gz backend.package.rc
+    # oh-my-cpa 数据卷顺带上传：create-cliproxyapi-archive.sh 在停静树卷时生成
+    # 主包同级的 omc-data.tar.gz（/tmp/omc-data.tar.gz）；继任者拉起 OMC 时
+    # 直接取 Dropbox 这份恢复。失败不影响主包状态（OMC 非数据面强依赖）。
+    if [ -s /tmp/omc-data.tar.gz ]; then
+      if rclone copyto /tmp/omc-data.tar.gz ${_pfx}/ai-gateway/omc-data.tar.gz --dropbox-chunk-size 128M >/dev/null 2>&1; then
+        echo "✅ oh-my-cpa 数据卷已投递 Dropbox（omc-data.tar.gz）"
+      else
+        echo "⚠️ oh-my-cpa 数据卷上传失败（CPA 主包已就绪，继任者 OMC 将空卷起）"
+      fi
+      rm -f /tmp/omc-data.tar.gz
+    fi
     ;;
 esac
 
