@@ -3941,11 +3941,9 @@ jobs:
           fi
 
           MIN_SIZE=$((5 * 1024))
-          # 2026-12-13 治本：容器实际挂载/写入的是运行目录 /tmp/local_CLIPProxyAPI；
-          # 持久副本目录只靠手工同步、长期滞后（旧包因此只有 2 个 .so）。
-          # 打包取运行目录为准，它不存在（本轮没起 CLIProxyAPI）才回落副本目录。
+          # 2026-12-13 治本：容器实际挂载/写入的是运行目录 /tmp/local_CLIPProxyAPI，
+          # 它是唯一真源（旧持久副本目录已下线删除，不再回落；归档完整性靠 Dropbox 包校验）。
           SRC_DIR="/tmp/local_CLIPProxyAPI"
-          [ -d "$SRC_DIR" ] || SRC_DIR="/home/runner/.openclaw/ai-gateway/cliproxyapi"
           STAGE_DIR=""
 
           cleanup() {
