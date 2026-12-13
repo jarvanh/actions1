@@ -6038,7 +6038,7 @@ jobs:
                     # 其卷丢了用量历史就断；失败不影响主归档结果。
                     if [ -d /var/lib/docker/volumes/oh-my-cpa_oh-my-cpa-data/_data ]; then
                       _omc_tar="/tmp/omc-data.tar.gz"
-                      sudo tar czf "$_omc_tar" -C /var/lib/docker/volumes/oh-my-cpa_oh-my-cpa-data/_data . 2>/dev/null                         && rclone copyto "$_omc_tar" dropbox:self-hosted/ai-gateway/omc-data.tar.gz 2>/dev/null                         && echo "oh-my-cpa 数据卷已归档" || echo "oh-my-cpa 数据卷归档跳过（不影响主归档）"
+                      sudo tar czf "$_omc_tar" -C /var/lib/docker/volumes/oh-my-cpa_oh-my-cpa-data/_data . 2>/dev/null && tar tzf "$_omc_tar" 2>/dev/null | grep -qx './oh-my-cpa.db' && rclone copyto "$_omc_tar" dropbox:self-hosted/ai-gateway/omc-data.tar.gz 2>/dev/null && echo "oh-my-cpa 数据卷已归档" || echo "oh-my-cpa 数据卷归档跳过（不影响主归档）"
                     fi
                   else
                     rc=$?

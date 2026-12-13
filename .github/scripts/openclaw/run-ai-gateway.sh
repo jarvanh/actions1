@@ -1244,7 +1244,8 @@ if [ "$ACTIVE_BACKEND" = "cliproxyapi" ] && [ -f "$HOME/.openclaw/ai-gateway/oh-
       _vol=$(docker volume ls -q -f name='oh-my-cpa_oh-my-cpa-data' | head -1)
       if [ -z "$_vol" ]; then docker volume create oh-my-cpa_oh-my-cpa-data >/dev/null; fi
       _mp=$(docker volume inspect oh-my-cpa_oh-my-cpa-data --format '{{.Mountpoint}}' 2>/dev/null || true)
-      if [ -n "$_mp" ] && [ -d "$_mp" ]; then
+      # 有主库则不覆盖（卷里已有数据时优先用卷内数据，2026-12-13 补）
+      if [ -n "$_mp" ] && [ -d "$_mp" ] && [ ! -f "$_mp/oh-my-cpa.db" ]; then
         sudo tar xzf /tmp/omc-data.tar.gz -C "$_mp" 2>/dev/null || true
         echo "✅ oh-my-cpa 数据卷已从 Dropbox 恢复"
       fi
