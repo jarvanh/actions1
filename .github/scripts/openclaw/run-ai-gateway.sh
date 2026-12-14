@@ -1387,7 +1387,7 @@ else:
     print("skip arc_ev=%d live_ev=%d" % (an, ln))
 PY
 )
-        case "$(_omc_dec)" in
+        case "$_omc_dec" in
           replace*)
             echo "🔄 oh-my-cpa 全库恢复（归档领先于 live）: $_omc_dec"
             docker stop oh-my-cpa >/dev/null 2>&1 || true
@@ -1399,7 +1399,7 @@ try:
     c.execute("PRAGMA busy_timeout=10000")
     c.execute(f"ATTACH DATABASE 'file:{live}?mode=ro' AS liv")
     try:
-        cols = [d[1] for d in c.execute("PRAGMA liv.table_info(usage_events)")]
+        cols = [d[1] for d in c.execute("PRAGMA liv.table_info(usage_events)") if d[1] != "id"]
         if cols:
             ph = ",".join("?"*len(cols))
             rows = c.execute(f"SELECT {','.join(cols)} FROM liv.usage_events").fetchall()
