@@ -205,16 +205,17 @@ case "${ACTIVE_BACKEND:-omniroute}" in
   cliproxyapi)
     archive_upload /tmp/create-cliproxyapi-archive.sh /tmp/CLIProxyAPI-early.tar.gz \
       ${_pfx}/CLIProxyAPI.tar.gz CLIProxyAPI cliproxyapi.tar.gz backend.package.rc
-    # oh-my-cpa 数据卷顺带上传：create-cliproxyapi-archive.sh 在停静树卷时生成
-    # 主包同级的 omc-data.tar.gz（/tmp/omc-data.tar.gz）；继任者拉起 OMC 时
-    # 直接取 Dropbox 这份恢复。失败不影响主包状态（OMC 非数据面强依赖）。
-    if [ -s /tmp/omc-data.tar.gz ]; then
-      if rclone copyto /tmp/omc-data.tar.gz ${_pfx}/ai-gateway/omc-data.tar.gz --dropbox-chunk-size 128M >/dev/null 2>&1; then
+    # oh-my-cpa 数据独立投递（2026-12-14 照 rsstt）：独立脚本独立成包，
+    # rc=3（无卷/空库）跳过、rc=4 失败保留云端好包、不拖主包状态。
+    if [ -f /tmp/create-omc-archive.sh ] && bash /tmp/create-omc-archive.sh /tmp/omc-early.tar.gz >/dev/null 2>&1; then
+      if rclone copyto /tmp/omc-early.tar.gz ${_pfx}/ai-gateway/omc-data.tar.gz --dropbox-chunk-size 128M >/dev/null 2>&1; then
         echo "✅ oh-my-cpa 数据卷已投递 Dropbox（omc-data.tar.gz）"
       else
         echo "⚠️ oh-my-cpa 数据卷上传失败（CPA 主包已就绪，继任者 OMC 将空卷起）"
       fi
-      rm -f /tmp/omc-data.tar.gz
+      rm -f /tmp/omc-early.tar.gz
+    else
+      echo "⏭️ oh-my-cpa 数据卷交接归档跳过（无卷/空库/脚本缺失）"
     fi
     ;;
 esac

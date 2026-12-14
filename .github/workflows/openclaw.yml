@@ -4061,30 +4061,10 @@ jobs:
             sudo find "$STAGE_DIR/clirelay-auths" -name '._*' -delete 2>/dev/null || true
           fi
 
-          # oh-my-cpa 数据卷顺带归档（2026-12-13，周期+最终共用）：OMC 在 CPA 后端时
-          # 是其管理面板，卷丢了用量历史就断；单独成包 omc-data.tar.gz 放输出同级。
-          # 先 sqlite 在线备份把 WAL 合进一致快照再打包——直接 tar 热 db+wal 会让
-          # 只躺在 wal 里未 checkpoint 的行（如 ui_preferences）打不进主库快照且校验不出来；
-          # 一致性校验：ui_preferences 必须有行数。失败只跳过本包，不影响主包。
-          _omc_src="/var/lib/docker/volumes/oh-my-cpa_oh-my-cpa-data/_data"
-          if [ -d "$_omc_src" ] && [ -f "$_omc_src/oh-my-cpa.db" ]; then
-            _omc_stage=$(mktemp -d /tmp/omc-archive-stage.XXXXXX)
-            _omc_out="$(dirname "$OUTPUT_TAR")/omc-data.tar.gz"
-            if sudo sqlite3 "file:$_omc_src/oh-my-cpa.db?mode=ro" ".backup '$_omc_stage/oh-my-cpa.db'" 2>/dev/null; then
-              _prefs=$(sudo sqlite3 "$_omc_stage/oh-my-cpa.db" "SELECT COUNT(*) FROM ui_preferences;" 2>/dev/null || echo 0)
-              if [ "${_prefs:-0}" -gt 0 ] \
-                 && sudo tar -czf "$_omc_out" -C "$_omc_stage" ./oh-my-cpa.db 2>/dev/null \
-                 && sudo tar -tzf "$_omc_out" 2>/dev/null | grep -qx './oh-my-cpa.db'; then
-                sudo chmod 644 "$_omc_out" 2>/dev/null || true
-                echo "omc_archive_ready size=$(stat -c%s "$_omc_out" 2>/dev/null || echo 0) output=$_omc_out prefs=$_prefs"
-              else
-                echo "omc_archive_skip prefs=${_prefs:-0}"
-              fi
-            else
-              echo "omc_archive_skip backup_failed"
-            fi
-            sudo rm -rf "$_omc_stage"
-          fi
+          # OMC 数据卷已独立成包（/tmp/create-omc-archive.sh，2026-12-14 收口）：
+          # 主包只负责 CPA 本体；OMC 包由周期/final/交接三路独立调用独立脚本。
+          # 原「顺带包」写法的问题：主包 manifest 校验失败提前 exit 时顺带段不跑，
+          # 上传段只看文件存在 → 传残留旧包，与 rsstt 同病，独立后根除。
 
           sudo nice -n 19 ionice -c3 tar -C "$STAGE_DIR" -czf "$OUTPUT_TAR" .
           # 压缩包是 root 产出、随后由 runner 身份的 rclone 上传，显式放开读权限，不依赖 umask
@@ -4347,6 +4327,95 @@ jobs:
           fi
           EOF
           chmod +x /tmp/create-rsstt-archive.sh
+
+          # ── 2026-12-14 OMC 数据独立归档（照 rsstt 模式）──
+          # 原先把 omc-data 当 CLIProxyAPI 的「顺带包」：主包 manifest 校验失败
+          # 提前 exit 1 时顺带段根本不跑，上传段却只看文件存在 → 传旧包；
+          # 恢复侧只补 ui_preferences 单表，定价/事件/增量全丢。现改为独立脚本、
+          # 独立锁、独立退出码：成功才覆盖云端，失败保留旧包，不影响其他对象。
+          cat > /tmp/create-omc-archive.sh <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          OUTPUT_TAR="${1:-}"
+          [ -n "$OUTPUT_TAR" ] || { echo "Usage: $0 /path/to/output.tar.gz" >&2; exit 2; }
+
+          MIN_SIZE=$((50 * 1024))
+          VOL_NAME="oh-my-cpa_oh-my-cpa-data"
+          STAGE_DIR=""
+          cleanup() { [ -n "${STAGE_DIR:-}" ] && [ -d "$STAGE_DIR" ] && sudo rm -rf "$STAGE_DIR"; }
+          trap cleanup EXIT
+
+          sudo rm -f "$OUTPUT_TAR"
+
+          # 卷不存在 = 本机从未起过 OMC（非 CPA 后端场景），按「跳过」退出，
+          # 不用空包覆盖云端。与 rsstt「目录不存在 exit 3」同语义。
+          VOL_MP="$(docker volume inspect "$VOL_NAME" --format '{{.Mountpoint}}' 2>/dev/null || true)"
+          if [ -z "$VOL_MP" ] || [ ! -d "$VOL_MP" ] || [ ! -f "$VOL_MP/oh-my-cpa.db" ]; then
+            echo "omc_volume_missing volume=$VOL_NAME"
+            exit 3
+          fi
+
+          # 空库保护：主库存在但关键表无行 → 容器刚起尚未写入，不覆盖云端好包。
+          _ev=$(sudo sqlite3 -readonly "$VOL_MP/oh-my-cpa.db" 'SELECT COUNT(*) FROM usage_events;' 2>/dev/null || echo 0)
+          if [ "${_ev:-0}" -eq 0 ]; then
+            echo "omc_empty_db events=0"
+            exit 3
+          fi
+
+          STAGE_DIR=$(sudo mktemp -d /tmp/omc-archive-stage.XXXXXX)
+          sudo chmod 755 "$STAGE_DIR"
+
+          # SQLite 一致快照：活库处于 WAL 模式，最新行（含 ui_preferences、
+          # model_prices）可能全在 -wal 里；直接 tar 主库 = 半截状态。.backup
+          # 从活库导出自包含单文件，再过 quick_check + integrity_check；
+          # 任一不通过 exit 4，绝不回退坏副本（与 rsstt/zcode2api fail-closed 同口径）。
+          if ! sudo nice -n 19 ionice -c3 sqlite3 "$VOL_MP/oh-my-cpa.db" ".backup '$STAGE_DIR/oh-my-cpa.db'" 2>/dev/null \
+             || [ ! -s "$STAGE_DIR/oh-my-cpa.db" ]; then
+            echo "omc_sqlite_backup_failed" >&2
+            exit 4
+          fi
+          for _chk in 'PRAGMA quick_check;' 'PRAGMA integrity_check;'; do
+            [ "$(sudo sqlite3 -readonly "$STAGE_DIR/oh-my-cpa.db" "$_chk" 2>/dev/null | head -n 1)" = "ok" ] \
+              || { echo "omc_sqlite_check_failed: $_chk" >&2; exit 4; }
+          done
+
+          # 内容完整性判据（取代纯体积）：三个表缺任一都说明快照不全 ——
+          #   usage_events    用量明细，丢了历史断代
+          #   model_prices     模型定价，丢了面板全是「未定价」
+          #   ui_preferences   自定义布局，丢了面板回到默认
+          missing=""
+          _ev=$(sudo sqlite3 -readonly "$STAGE_DIR/oh-my-cpa.db" 'SELECT COUNT(*) FROM usage_events;' 2>/dev/null || echo 0)
+          _pr=$(sudo sqlite3 -readonly "$STAGE_DIR/oh-my-cpa.db" 'SELECT COUNT(*) FROM model_prices;' 2>/dev/null || echo 0)
+          _pf=$(sudo sqlite3 -readonly "$STAGE_DIR/oh-my-cpa.db" 'SELECT COUNT(*) FROM ui_preferences;' 2>/dev/null || echo 0)
+          [ "${_ev:-0}" -gt 0 ] || missing="$missing usage_events"
+          [ "${_pr:-0}" -gt 0 ] || missing="$missing model_prices"
+          [ "${_pf:-0}" -gt 0 ] || missing="$missing ui_preferences"
+          if [ -n "$missing" ]; then
+            echo "omc_archive_incomplete missing=$missing" >&2
+            exit 4
+          fi
+
+          sudo tar -C "$STAGE_DIR" -czf "$OUTPUT_TAR" ./oh-my-cpa.db
+          sudo chmod 644 "$OUTPUT_TAR" 2>/dev/null || true
+          # sudo 产出包在 /tmp（sticky）下 runner 删不掉，源头归还属主
+          sudo chown "$(id -u):$(id -g)" "$OUTPUT_TAR" 2>/dev/null || true
+
+          actual_size=$(stat -c%s "$OUTPUT_TAR" 2>/dev/null || echo 0)
+          if [ ! -s "$OUTPUT_TAR" ]; then
+            echo "omc_archive_empty output=$OUTPUT_TAR"
+            exit 1
+          elif [ "$actual_size" -lt "$MIN_SIZE" ]; then
+            echo "omc_archive_too_small size=${actual_size} min=${MIN_SIZE}"
+            exit 1
+          elif ! tar -tzf "$OUTPUT_TAR" >/dev/null 2>&1; then
+            echo "omc_archive_tar_validation_failed output=$OUTPUT_TAR"
+            exit 1
+          else
+            echo "archive_ready size=${actual_size} events=$_ev prices=$_pr prefs=$_pf output=$OUTPUT_TAR"
+          fi
+          EOF
+          chmod +x /tmp/create-omc-archive.sh
 
           cat > /tmp/create-zcode2api-data-archive.sh <<'EOF'
           #!/usr/bin/env bash
@@ -5083,15 +5152,6 @@ jobs:
               ai_upload_output=""
               if ai_upload_output=$(nice -n 19 ionice -c3 timeout 30m rclone copyto "$AI_ARCHIVE_TAR" "$AI_ARCHIVE_DEST" 2>&1); then
                 echo "[$(date '+%F %T')] ${AI_LABEL} upload ok"
-                # oh-my-cpa 卷顺带上传（2026-12-13）：周期脚本在主包同级生成
-                # omc-data.tar.gz，存在才传；失败只警告不影响主归档。
-                if [ "$AI_LABEL" = "CLIProxyAPI" ]; then
-                  _omc_periodic="$(dirname "$AI_ARCHIVE_TAR")/omc-data.tar.gz"
-                  if [ -s "$_omc_periodic" ]; then
-                    nice -n 19 ionice -c3 timeout 10m rclone copyto "$_omc_periodic" dropbox:self-hosted/ai-gateway/omc-data.tar.gz 2>/dev/null && echo "[$(date '+%F %T')] oh-my-cpa 数据卷周期归档 ok" || echo "[$(date '+%F %T')] ⚠️ oh-my-cpa 数据卷周期归档失败（不影响主归档）"
-                    sudo rm -f "$_omc_periodic" 2>/dev/null || rm -f "$_omc_periodic" || true
-                  fi
-                fi
                 if [ "$AI_SUDO_RM" = "yes" ]; then sudo rm -f "$AI_ARCHIVE_TAR"; else rm -f "$AI_ARCHIVE_TAR"; fi
               else
                 rc=$?
@@ -5109,6 +5169,28 @@ jobs:
                 echo "[$(date '+%F %T')] ⚠️ ${AI_LABEL} archive failed in periodic archive (rc=$rc): ${ai_archive_output}"
                 send_telegram_alert "${AI_LABEL}.tar.gz" "归档失败 · 退出码 $rc" "归档脚本执行失败，详见原始输出" "${ai_archive_output:-归档脚本无输出}"
               fi
+            fi
+
+            # OMC 数据独立归档（2026-12-14 照 rsstt 模式）：独立脚本独立成包。
+            # rc=3（未起 OMC/空库）静默跳过；rc=4（快照/完整性失败）告警但保留
+            # 云端好包，不影响主归档。20 分钟周期把回滚窗口压到一轮内。
+            if [ "$ACTIVE_BACKEND" = "cliproxyapi" ] && [ -f /tmp/create-omc-archive.sh ]; then
+              _omc_out=$(flock -w 600 -E 200 "$LOCK_AIGW" timeout 10m bash /tmp/create-omc-archive.sh /tmp/omc-periodic.tar.gz 2>&1) && _omc_rc=0 || _omc_rc=$?
+              if [ "$_omc_rc" -eq 0 ]; then
+                echo "[$(date '+%F %T')] oh-my-cpa archive ok, uploading... $_omc_out"
+                if nice -n 19 ionice -c3 timeout 10m rclone copyto /tmp/omc-periodic.tar.gz dropbox:self-hosted/ai-gateway/omc-data.tar.gz 2>/dev/null; then
+                  echo "[$(date '+%F %T')] oh-my-cpa upload ok"
+                else
+                  echo "[$(date '+%F %T')] ⚠️ oh-my-cpa upload failed"
+                  send_telegram_alert "oh-my-cpa.tar.gz" "上传失败" "OMC 数据卷上传失败" "${_omc_out:-无输出}"
+                fi
+              elif [ "$_omc_rc" -eq 3 ] || [ "$_omc_rc" -eq 200 ]; then
+                echo "[$(date '+%F %T')] ⏭️ oh-my-cpa 周期归档跳过（rc=$_omc_rc 未起 OMC/空库/上轮占用）: $_omc_out"
+              else
+                echo "[$(date '+%F %T')] ⚠️ oh-my-cpa archive failed (rc=$_omc_rc): $_omc_out"
+                send_telegram_alert "oh-my-cpa.tar.gz" "归档失败 · 退出码 $_omc_rc" "OMC 快照生成或完整性校验失败" "${_omc_out:-无输出}"
+              fi
+              rm -f /tmp/omc-periodic.tar.gz 2>/dev/null || true
             fi
 
             # ZCode 个人数据归档：~/.zcode 的 cli/ + v2/ → dropbox:self-hosted/zcode.tar.gz（带完整性校验）
@@ -6155,26 +6237,27 @@ jobs:
                   CLIPROXYAPI_FINAL_TAR="/tmp/CLIProxyAPI-final.tar.gz"
                   if cliproxyapi_final_output=$(flock -w 600 -E 200 "$LOCK_AIGW" timeout 40m bash /tmp/create-cliproxyapi-archive.sh "$CLIPROXYAPI_FINAL_TAR" 2>&1); then
                     upload_final_archive "CLIProxyAPI.tar.gz" "$CLIPROXYAPI_FINAL_TAR" "dropbox:self-hosted/ai-gateway/cliproxyapi.tar.gz" "$MIN_SIZE" "dropbox:self-hosted/CLIProxyAPI.tar.gz" || true
-                    # oh-my-cpa 数据卷顺带归档（2026-12-12 自愈配套）：OMC 是 CPA 管理面板，
-                    # 其卷丢了用量历史就断；失败不影响主归档结果。
-                    # 先 sqlite 在线备份把 WAL 合进一致快照再打包，校验 ui_preferences 有行数，
-                    # 避免热 tar 漏掉只躺在 wal 里未 checkpoint 的增量（布局曾由此丢失）。
-                    if [ -d /var/lib/docker/volumes/oh-my-cpa_oh-my-cpa-data/_data ]; then
-                      _omc_stage=$(mktemp -d /tmp/omc-final-stage.XXXXXX)
-                      if sudo sqlite3 "file:/var/lib/docker/volumes/oh-my-cpa_oh-my-cpa-data/_data/oh-my-cpa.db?mode=ro" ".backup '$_omc_stage/oh-my-cpa.db'" 2>/dev/null; then
-                        _omc_prefs=$(sudo sqlite3 "$_omc_stage/oh-my-cpa.db" "SELECT COUNT(*) FROM ui_preferences;" 2>/dev/null || echo 0)
-                        if [ "${_omc_prefs:-0}" -gt 0 ] \
-                           && sudo tar -czf /tmp/omc-data.tar.gz -C "$_omc_stage" ./oh-my-cpa.db 2>/dev/null \
-                           && tar tzf /tmp/omc-data.tar.gz 2>/dev/null | grep -qx './oh-my-cpa.db' \
-                           && rclone copyto /tmp/omc-data.tar.gz dropbox:self-hosted/ai-gateway/omc-data.tar.gz 2>/dev/null; then
-                          echo "oh-my-cpa 数据卷已归档 prefs=$_omc_prefs"
-                        else
-                          echo "oh-my-cpa 数据卷归档跳过（不影响主归档）prefs=${_omc_prefs:-0}"
-                        fi
+                    # OMC 独立归档（2026-12-14 照 rsstt）：独立脚本独立成包独立上传，
+                    # 不再内嵌在主脚本/重复实现。rc=3 跳过、rc=4 失败均不覆盖云端好包。
+                    if omc_final_output=$(flock -w 600 -E 200 "$LOCK_AIGW" timeout 10m bash /tmp/create-omc-archive.sh /tmp/omc-final.tar.gz 2>&1); then
+                      if rclone copyto /tmp/omc-final.tar.gz dropbox:self-hosted/ai-gateway/omc-data.tar.gz 2>/dev/null; then
+                        record_archive_result "omc-data.tar.gz" ok "$(stat -c%s /tmp/omc-final.tar.gz 2>/dev/null || echo 0)"
+                        echo "oh-my-cpa 数据卷 final 归档 ok: $omc_final_output"
                       else
-                        echo "oh-my-cpa 数据卷归档跳过（在线备份失败，不影响主归档）"
+                        echo "⚠️ oh-my-cpa 数据卷 final 上传失败"
+                        record_archive_result "omc-data.tar.gz" fail 0 "上传失败"
+                        send_archive_alert "omc-data.tar.gz" "上传失败" "OMC 数据卷 final 上传失败" "$omc_final_output"
                       fi
-                      sudo rm -rf "$_omc_stage"
+                      rm -f /tmp/omc-final.tar.gz
+                    else
+                      _omc_rc=$?
+                      if [ "$_omc_rc" -eq 3 ]; then
+                        record_archive_result "omc-data.tar.gz" skip 0 "未起 OMC 或空库"
+                        echo "⏭️ oh-my-cpa 数据卷 final 跳过（空库/未起）: $omc_final_output"
+                      else
+                        record_archive_result "omc-data.tar.gz" fail 0 "归档失败 · 退出码 $_omc_rc"
+                        send_archive_alert "omc-data.tar.gz" "归档失败 · 退出码 $_omc_rc" "OMC 快照或完整性校验失败" "${omc_final_output:-无输出}"
+                      fi
                     fi
                   else
                     rc=$?
