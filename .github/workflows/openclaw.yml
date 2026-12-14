@@ -112,6 +112,35 @@ jobs:
       # 排在后面时 guard 会以 127 失败，并因无 always() 把 checkout 连同整条链跳过
       #（run 42738639200 / 42748258649 实测）。
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # 2026-12-14：固定 SSH 主机密钥（DeepSeek Harness exec-host 需要稳定指纹）。
+      # 临时 runner 每轮重建都会重新生成 /etc/ssh/ssh_host_ed25519_key，客户端钉住的
+      # 指纹每轮换代即失效；这里每轮启动早期把固定私钥写入并重启 sshd，使指纹永久稳定。
+      - name: Pin SSH host key
+        run: |
+          set -euo pipefail
+          if [ -z "${OPENCLAW_SSH_HOST_KEY:-}" ]; then
+            echo "OPENCLAW_SSH_HOST_KEY 未配置，跳过固定主机密钥"
+            exit 0
+          fi
+          printf '%s\n' "$OPENCLAW_SSH_HOST_KEY" | sudo tee /etc/ssh/ssh_host_ed25519_key >/dev/null
+          sudo chmod 600 /etc/ssh/ssh_host_ed25519_key
+          sudo ssh-keygen -y -f /etc/ssh/ssh_host_ed25519_key \
+            | sudo tee /etc/ssh/ssh_host_ed25519_key.pub >/dev/null
+          sudo chmod 644 /etc/ssh/ssh_host_ed25519_key.pub
+          # 重启 sshd 加载新密钥（runner 由 systemd 管理，服务名 ssh/sshd 兼容处理）
+          if ! sudo systemctl restart ssh 2>/dev/null; then
+            sudo systemctl restart sshd 2>/dev/null || sudo service ssh restart
+          fi
+          sleep 1
+          # 校验：sshd 实际对外提供的指纹必须与固定密钥一致，否则本轮失败
+          want="$(sudo ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')"
+          got="$(ssh-keyscan -t ed25519 127.0.0.1 2>/dev/null | ssh-keygen -lf - | awk '{print $2}')"
+          echo "固定指纹: $want"
+          echo "对外指纹: $got"
+          [ "$want" = "$got" ] || { echo "sshd 未加载固定主机密钥"; exit 1; }
+        env:
+          OPENCLAW_SSH_HOST_KEY: ${{ secrets.OPENCLAW_SSH_HOST_KEY }}
+
       - name: Handoff guard (cron 兜底让位检查)
         # 2026-11-10 Phase 1：并发单例改为动态组后的第一道防双服闸。
         # 触发场景 = 旧轮 job 已结束、继任者已在 serving，组里排队的 cron 轮拿到
