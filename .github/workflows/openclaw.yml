@@ -4351,7 +4351,7 @@ jobs:
           # 卷不存在 = 本机从未起过 OMC（非 CPA 后端场景），按「跳过」退出，
           # 不用空包覆盖云端。与 rsstt「目录不存在 exit 3」同语义。
           VOL_MP="$(docker volume inspect "$VOL_NAME" --format '{{.Mountpoint}}' 2>/dev/null || true)"
-          if [ -z "$VOL_MP" ] || [ ! -d "$VOL_MP" ] || [ ! -f "$VOL_MP/oh-my-cpa.db" ]; then
+          if [ -z "$VOL_MP" ] || ! sudo test -d "$VOL_MP" || ! sudo test -f "$VOL_MP/oh-my-cpa.db"; then
             echo "omc_volume_missing volume=$VOL_NAME"
             exit 3
           fi
