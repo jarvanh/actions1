@@ -207,16 +207,29 @@ case "${ACTIVE_BACKEND:-omniroute}" in
       ${_pfx}/CLIProxyAPI.tar.gz CLIProxyAPI cliproxyapi.tar.gz backend.package.rc
     # oh-my-cpa 数据独立投递（2026-12-14 照 rsstt）：独立脚本独立成包，
     # rc=3（无卷/空库）跳过、rc=4 失败保留云端好包、不拖主包状态。
+    # 2026-12-14 明细拆分：独立写 omc-data.rc / .size 状态文件，供收尾阶段
+    # 在「已在交接瞬间归档」提前返回时单独记一条 omc-data.tar.gz，
+    # 不再被折叠进 aigateway 的 skip 行（主人确认两者应是两条分开记录）。
+    _omc_rc=1; _omc_size=0
     if [ -f /tmp/create-omc-archive.sh ] && bash /tmp/create-omc-archive.sh /tmp/omc-early.tar.gz >/dev/null 2>&1; then
       if rclone copyto /tmp/omc-early.tar.gz ${_pfx}/ai-gateway/omc-data.tar.gz --dropbox-chunk-size 128M >/dev/null 2>&1; then
+        _omc_rc=0
+        _omc_size=$(stat -c%s /tmp/omc-early.tar.gz 2>/dev/null || echo 0)
         echo "✅ oh-my-cpa 数据卷已投递 Dropbox（omc-data.tar.gz）"
       else
+        _omc_rc=1
         echo "⚠️ oh-my-cpa 数据卷上传失败（CPA 主包已就绪，继任者 OMC 将空卷起）"
       fi
       rm -f /tmp/omc-early.tar.gz
     else
+      _omc_rc=3
       echo "⏭️ oh-my-cpa 数据卷交接归档跳过（无卷/空库/脚本缺失）"
     fi
+    # 状态文件原子落地：rc 语义 0=成功 1=失败 2=跳过；size 为成功包字节数。
+    printf '%s\n' "$_omc_rc" > "$PAYLOAD/omc-data.rc.part"
+    mv -f "$PAYLOAD/omc-data.rc.part" "$PAYLOAD/omc-data.rc"
+    printf '%s\n' "$_omc_size" > "$PAYLOAD/omc-data.size.part"
+    mv -f "$PAYLOAD/omc-data.size.part" "$PAYLOAD/omc-data.size"
     ;;
 esac
 

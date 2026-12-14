@@ -6202,6 +6202,21 @@ jobs:
             if [ -f /tmp/handoff-ai-archives.ok ]; then
               echo "⏭️ AI 网关数据已在交接瞬间归档（ai-archives.ok），跳过 stage A 重复归档"
               record_archive_result "aigateway" skip 0 "已在交接瞬间归档"
+              # 2026-12-14（主人确认）：aigateway 跳过与 omc-data.tar.gz 是两条
+              # 独立记录。交接瞬间 ai-archives.sh 已独立投递 OMC 包并落
+              # omc-data.rc/size 状态，这里单独记账，不再折叠进 aigateway 的 skip。
+              # 状态文件缺失 = 本轮交接 OMC 段未执行（非 cliproxyapi 后端），
+              # 沿用云端旧包，记 skip 与既有口径一致。
+              _omc_payload="/tmp/handoff-ai-payload"
+              _omc_rc="$(cat "$_omc_payload/omc-data.rc" 2>/dev/null || echo 2)"
+              _omc_size="$(cat "$_omc_payload/omc-data.size" 2>/dev/null || echo 0)"
+              case "$_omc_rc" in
+                0) record_archive_result "omc-data.tar.gz" ok "$_omc_size" "已在交接瞬间归档" ;;
+                1) record_archive_result "omc-data.tar.gz" fail 0 "交接上传失败"
+                   send_archive_alert "omc-data.tar.gz" "上传失败" "交接瞬间 OMC 数据卷上传失败" "ai-archives.sh omc-data.rc=1" ;;
+                2) record_archive_result "omc-data.tar.gz" skip 0 "未起 OMC 或空库 · 沿用云端旧快照" ;;
+                *) record_archive_result "omc-data.tar.gz" skip 0 "状态未知 rc=$_omc_rc" ;;
+              esac
               return 0
             fi
             # 5. AI 网关持久数据（backend-aware，三选一，口径同周期归档）
