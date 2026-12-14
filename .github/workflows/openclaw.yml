@@ -4005,13 +4005,16 @@ jobs:
             --exclude '*.jsonl.lock' \
             "$SRC_DIR"/ "$STAGE_DIR"/
 
-          # 动态清单校验（2026-12-13）：以 SRC_DIR/config.yaml 为准，不写死任何插件名。
-          # 只要求配置里 enabled:true 的插件，其 plugins/<id>.so 必须在包内；
+          # 动态清单校验（2026-12-13，2026-12-14 修订）：以 SRC_DIR/config.yaml 为准，不写死任何插件名。
+          # 只要求配置里 enabled:true 的插件，其 .so 必须在包内；兼容两种布局：
+          #   ① 扁平 plugins/<id>.so（如 cpa-coding.so）
+          #   ② 版本化子目录 plugins/<arch>/<id>[-vX.Y.Z].so（如 linux/amd64/cpa-reductant-v0.1.11.so）
+          # CPA 启动会主动删除过时扁平 so，故不能只认 plugins/<id>.so（否则 enabled 插件被误判缺失）。
           # 插件配置中指向 /CLIProxyAPI/plugins/ 的文件路径（data_path/db_path/key_path 等）
           # 若源里存在，也必须在包内。缺失即 exit 1、本轮不上传，
           # 避免「缺插件的包」覆盖云端好包（上次只补 /tmp 不刷归档的复发路径）。
           if ! python3 - "$SRC_DIR" "$STAGE_DIR" <<'PY'
-          import os, sys, yaml
+          import os, sys, glob, yaml
           src, stage = sys.argv[1], sys.argv[2]
           cfg_path = os.path.join(src, "config.yaml")
           if not os.path.isfile(cfg_path) or os.path.getsize(cfg_path) == 0:
@@ -4028,7 +4031,11 @@ jobs:
               if not (isinstance(v, dict) and v.get("enabled")):
                   continue
               enabled += 1
-              if not os.path.isfile(os.path.join(stage, "plugins", pid + ".so")):
+              # 兼容扁平 plugins/<id>.so 与版本化 plugins/<arch>/<id>[-vX].so 两种布局
+              flat = os.path.join(stage, "plugins", pid + ".so")
+              versioned = glob.glob(os.path.join(stage, "plugins", "*", "*", pid + "*.so")) \
+                          + glob.glob(os.path.join(stage, "plugins", "*", pid + "*.so"))
+              if not (os.path.isfile(flat) or any(os.path.isfile(p) for p in versioned)):
                   errors.append("missing_enabled_plugin_so:%s" % pid)
                   continue
               for key, val in v.items():
