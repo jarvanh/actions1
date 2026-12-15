@@ -121,10 +121,12 @@ jobs:
         # 其余 Origin 一律 403 "CORS origin not allowed"。前端虽与后端同源，浏览器对
         # POST/PUT/DELETE 仍会带 Origin 头，不配就「界面能看、一改订阅就报 403」；
         # GET 不带 Origin 所以读取正常。域名由 VD 拼出，同样不写死。
+        # BODY_JSON_LIMIT（2026-12-15）：http-meta 子进程继承该变量，默认 1mb。多源汇聚后节点
+        # >3k 时可用性/geo 检测的 POST /start 会 "request entity too large"，整段被静默跳过。
         env:
           SUB_STORE_FRONTEND_BACKEND_PATH: ${{ secrets.SUB_STORE_FRONTEND_BACKEND_PATH }}
           SUB_STORE_CORS_ALLOWED_ORIGINS: "https://sub-store.${{ secrets.VD }}.eu.org"
-        run: docker run -it -d --restart=always -e "SUB_STORE_BACKEND_SYNC_CRON=50 * * * *" -e SUB_STORE_FRONTEND_BACKEND_PATH="$SUB_STORE_FRONTEND_BACKEND_PATH" -e "SUB_STORE_CORS_ALLOWED_ORIGINS=$SUB_STORE_CORS_ALLOWED_ORIGINS" -p 9876:9876 -p 127.0.0.1:3001:3001 -v /dropbox/self-hosted/sub-store:/opt/app/data --name sub-store xream/sub-store:http-meta
+        run: docker run -it -d --restart=always -e BODY_JSON_LIMIT=20mb -e "SUB_STORE_BACKEND_SYNC_CRON=50 * * * *" -e SUB_STORE_FRONTEND_BACKEND_PATH="$SUB_STORE_FRONTEND_BACKEND_PATH" -e "SUB_STORE_CORS_ALLOWED_ORIGINS=$SUB_STORE_CORS_ALLOWED_ORIGINS" -p 9876:9876 -p 127.0.0.1:3001:3001 -v /dropbox/self-hosted/sub-store:/opt/app/data --name sub-store xream/sub-store:http-meta
       - name: Verify container is running
         run: docker ps    
       - name: run cloudflared
