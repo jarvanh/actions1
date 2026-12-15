@@ -172,7 +172,7 @@ jobs:
 
       - name: Preinstall WeChat DevTools（小程序审核；vars.WXA_DEVTOOLS=0 可关闭）
         id: wxa
-        if: ${{ always() && steps.ts_ssh.outcome == 'success' && vars.WXA_DEVTOOLS != '0' }}
+        if: ${{ always() && steps.ts_ssh.outcome == 'success' && (vars.WXA_DEVTOOLS || '1') != '0' }}
         continue-on-error: true
         shell: pwsh
         run: |
