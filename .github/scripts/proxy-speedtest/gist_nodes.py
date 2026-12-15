@@ -965,7 +965,7 @@ def _exclude_cf_operator(v4_cidrs, v6_cidrs):
     return {'type': 'Script Operator', 'args': {'mode': 'script', 'content': content}}
 
 
-def build_process(max_nodes, cf_v4, cf_v6):
+def build_process(max_nodes, cf_v4, cf_v6, env_speed_on=True):
     """清理 / 剔除不要的节点 / 去重 / 限量，全部用 Sub-Store 内置算子
     （名字即 process 里的 type）。
 
@@ -1019,6 +1019,25 @@ def build_process(max_nodes, cf_v4, cf_v6):
             'args': {
                 'mode': 'script',
                 'content': f'function operator(proxies) {{ return proxies.slice(0, {max_nodes}); }}',
+            },
+        })
+    # 2026-12-15：测速（在 availability 与 max_nodes 限量之后）——只给活节点测，
+    # 把下载速度写进节点名（形如 '[28 M] xxx'，show_speed=true）并落到 _speed 字段。
+    # 与测活共用同一个容器内 http-meta，口径一致；size 先取 5MB（几百节点并发 50 不会
+    # 把出口带宽打满、读数更稳），需要更精细再调。视角是 GHA 美国 runner，速度值适合
+    # 相对排序/剔除明显慢节点，不代表国内体验。
+    # 用开关 GIST_NODES_SPEED（默认 1）控制，便于出问题时快速退回「只测活不测速」。
+    if env_speed_on:
+        process.append({
+            'type': 'Script Operator',
+            'args': {
+                'mode': 'link',
+                'content': ('https://raw.githubusercontent.com/xream/scripts/main/surge/modules/'
+                            'sub-store-scripts/check/http_meta_speed.js'
+                            '#size=5&concurrency=50&timeout=10000&retries=1&show_speed=true'
+                            '&http_meta_host=127.0.0.1&http_meta_port=9876'
+                            '&http_meta_protocol=http&http_meta_proxy_timeout=10000'
+                            '&http_meta_start_delay=3000&keep_incompatible=true'),
             },
         })
     return process
@@ -1376,7 +1395,9 @@ def main():
     # CF 段表实时拉取（失败回退内置快照）。放在建组合之前：拉取只要几秒，但拿到最新
     # 段表能让过滤覆盖到新段；失败也不中断，只是这轮退回旧口径。
     cf_v4, cf_v6, cf_source = fetch_cf_cidrs(env, timeout)
-    process = build_process(max_nodes, cf_v4, cf_v6)
+    # 测速开关（默认开）：GIST_NODES_SPEED=0 可退回「只测活不测速」。
+    env_speed_on = env_str(env, 'GIST_NODES_SPEED', '1').lower() not in ('0', 'false', 'no')
+    process = build_process(max_nodes, cf_v4, cf_v6, env_speed_on=env_speed_on)
     try:
         # 参照组：同样的订阅但不带去重，用来给出「解析后 N → 去重后 M」这个可核对的口径。
         # Sub-Store 对未知算子只记日志、不报错，没有这个参照组就无从判断去重是否真生效。
