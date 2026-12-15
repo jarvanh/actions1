@@ -986,6 +986,27 @@ def build_process(max_nodes, cf_v4, cf_v6):
          'args': {'action': 'delete', 'field': DEDUPE_FIELDS}},
         {'type': 'Handle Duplicate Operator', 'args': {'action': 'rename'}},
     ]
+    # 2026-12-15 主人定的新流程：去掉下游三套测速引擎，采集池本身就是成品，
+    # 所以在链尾用 Sub-Store 原生的 http-meta 可用性检测做「真实测活」，只留活节点。
+    # 与旧的 alive_filter.py（本地另起 mihomo 分片探测、fail-open 保留未测节点）不同：
+    # 这一步跑在 Sub-Store 容器内的 http-meta（127.0.0.1:9876）上，未测到结论的节点
+    # **不会**被保留——产出就是「Sub-Store 解析 → 去重 → Sub-Store 测活」的最终结果。
+    # 注意 http-meta 的 body 上限由容器 env BODY_JSON_LIMIT 控制（默认 1mb），几千节点
+    # 会 "request entity too large" 整段被跳过，workflow 的 docker run 已设 20mb。
+    # 探活目标与 status 与线上 sub-store 订阅保持一致，便于对照。
+    process.append({
+        'type': 'Script Operator',
+        'args': {
+            'mode': 'link',
+            'content': ('https://raw.githubusercontent.com/xream/scripts/main/surge/modules/'
+                        'sub-store-scripts/check/http_meta_availability.js'
+                        '#concurrency=200&http_meta_host=127.0.0.1&http_meta_port=9876'
+                        '&http_meta_protocol=http&http_meta_proxy_timeout=10000'
+                        '&http_meta_start_delay=3000&keep_incompatible=false&retries=2'
+                        '&retry_delay=1000&show_latency=true&status=204&timeout=3000'
+                        '&url=http%3A%2F%2Fconnectivitycheck.platform.hicloud.com%2Fgenerate_204'),
+        },
+    })
     if max_nodes > 0:
         # 限量为什么必须有：下游 mihomo 的 provider 配的是非 lazy 健康检查，订阅里有
         # 多少节点就在启动时探多少个。gist 抓来的聚合列表去重后常有几千个，会让每轮
