@@ -3359,6 +3359,7 @@ jobs:
             --exclude 'workspace/MinOrder/**/node_modules' \
             --exclude 'workspace/MinOrder/target' \
             --exclude 'workspace/MinOrder/**/target' \
+            --exclude 'workspace/.openclaw/tmp/**' \
             --exclude 'browser/*/Crashpad/**' \
             --exclude 'browser/*/GPUCache/**' \
             --exclude 'browser/*/Code Cache/**' \
@@ -5014,9 +5015,12 @@ jobs:
               OC_FREE_KB=$(df -Pk /tmp | awk 'NR==2 {print $4+0}')
               case "${OC_SRC_KB:-}" in ''|*[!0-9]*) OC_SRC_KB=0 ;; esac
               case "${OC_FREE_KB:-}" in ''|*[!0-9]*) OC_FREE_KB=0 ;; esac
-              OC_STREAM_NEED_KB=$(( OC_SRC_KB + 8 * 1024 * 1024 ))
-              [ "$OC_STREAM_NEED_KB" -lt $((20 * 1024 * 1024)) ] && OC_STREAM_NEED_KB=$((20 * 1024 * 1024))
-              # staging 需要完整源树及约 8GiB 工作余量；最低保留 20GiB。
+              # 2026-12-15：流式模式 tar|pigz 直传 rclone rcat，不落本地压缩包，
+              # 峰值只有 staging（已按排除清单瘦身）一份源树；8G→5G、最低 20G→16G，
+              # 避免源树涨到 13G 时 21G 闸门常态误杀（根因见当日低磁盘告警）。
+              OC_STREAM_NEED_KB=$(( OC_SRC_KB + 5 * 1024 * 1024 ))
+              [ "$OC_STREAM_NEED_KB" -lt $((16 * 1024 * 1024)) ] && OC_STREAM_NEED_KB=$((16 * 1024 * 1024))
+              # staging 需要完整源树及约 5GiB 工作余量；最低保留 16GiB。
               if [ "$OC_FREE_KB" -lt "$OC_STREAM_NEED_KB" ]; then
                 OC_STREAM_RC=28
                 echo "[$(date '+%F %T')] ⚠️ openclaw stream skipped: avail_kb=$OC_FREE_KB need_kb=$OC_STREAM_NEED_KB"
