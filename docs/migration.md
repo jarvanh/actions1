@@ -229,7 +229,7 @@ ZCODE_GATEWAY_KEY
 | 工作流 | 依赖 Secrets |
 |---|---|
 | `HomeAssistant.yml` | `RCLONE` `TELEGRAM_BOT_TOKEN` `TELEGRAM_BOT_TOKEN_ALERT` `TELEGRAM_CHAT_ID` `TELEGRAM_CHAT_ID_ALERT` `VD` |
-| `cfip-pool.yml` | `PAT` `TS_OAUTH_CLIENT_ID` `TS_OAUTH_CLIENT_SECRET` |
+| `cfip-pool.yml` | `PAT`（2026-12-15 起不再使用 `TS_OAUTH_CLIENT_ID` / `TS_OAUTH_CLIENT_SECRET`：autoclaw 自扫路径已移除） |
 | `delete-workflow-runs.yml` | `PAT` |
 | `emby.yml` | `EMBY_API_TOKEN` `EMBY_USER` `OPENLIST_ADMIN_PASSWORD` `RCLONE` `TELEGRAM_*` `VD` |
 | `github_backup_all.yml` | `PAT` `RCLONE` `TELEGRAM_*` |
