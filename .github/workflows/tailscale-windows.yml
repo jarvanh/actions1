@@ -113,6 +113,17 @@ jobs:
           # 设置 runneradmin 密码，供 SSH / RDP 密码登录
           Set-LocalUser -Name "runneradmin" -Password (ConvertTo-SecureString -AsPlainText $Env:RUNNER_PASSWORD -Force)
 
+          # 2026-12-15：预置 openclaw runner（10.1.0.17 / tailnet openclaw）的 SSH 公钥，供其免密登录做小程序审核。
+          # 公钥不是机密，随仓库分发；gh-win 每轮重置，手工在 RDP 里授权会丢，所以放在供给流程里。
+          # runneradmin 属于 Administrators，Windows OpenSSH 对管理员组固定读 administrators_authorized_keys。
+          $pubKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOCW0vhosOrOEzxRJVwWmWLBY0SIN+J8QwhkGfiQJyT0 openclaw-runner->gh-win (minorder wxa audit)'
+          $akFile = "$Env:ProgramData\ssh\administrators_authorized_keys"
+          if (-not (Test-Path $akFile) -or -not (Select-String -Path $akFile -SimpleMatch $pubKey -Quiet)) {
+            Add-Content -Path $akFile -Value $pubKey
+          }
+          icacls $akFile /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F" | Out-Null
+          echo "已预置 openclaw 公钥到 $akFile"
+
           # 固定主机名（singleton 并发下不会同时撞名；残留僵尸由注册前 API 清理步骤删除）
           # 节点为 ephemeral，job 结束自动移除
           # 兜底：action 已用 hostname 注册，这里再 set 一次并轮询等待控制面收敛
@@ -159,6 +170,23 @@ jobs:
           echo "RDP 入口: $($Env:TS_DNS):3389 （或 $($Env:TS_IP):3389，用户 runneradmin，走 Tailscale 网络）"
           Add-Content $Env:GITHUB_ENV "RDP_ENABLED=1"
 
+      - name: Preinstall WeChat DevTools（小程序审核；vars.WXA_DEVTOOLS=0 可关闭）
+        id: wxa
+        if: ${{ always() && steps.ts_ssh.outcome == 'success' && vars.WXA_DEVTOOLS != '0' }}
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          # 2026-12-15：官方只发 Windows/macOS 版，Linux 侧 openclaw 装不了；这里预装到每轮 gh-win，
+          # 供 openclaw 通过 SSH 调 cli / 自动化端口驱动模拟器。静默安装（NSIS /S），失败不影响主流程。
+          $url = 'https://devtools.wxqcloud.qq.com.cn/WechatWebDev/release/be1ec64cf6184b0fa64091919793f068/wechat_devtools_2.02.2612010_win32_x64.exe'
+          $exe = "$Env:RUNNER_TEMP\wechat_devtools_setup.exe"
+          Invoke-WebRequest -Uri $url -OutFile $exe -TimeoutSec 900
+          Start-Process -FilePath $exe -ArgumentList '/S' -Wait
+          $cli = Get-ChildItem -Path "$Env:LOCALAPPDATA\Programs", "$Env:ProgramFiles", "${Env:ProgramFiles(x86)}" -Recurse -Depth 4 -Filter 'cli.bat' -ErrorAction SilentlyContinue |
+            Where-Object FullName -Match '微信|wechat|weixin' | Select-Object -First 1 -ExpandProperty FullName
+          echo "DevTools cli: $cli"
+          if ($cli) { Add-Content $Env:GITHUB_ENV "WXA_DEVTOOLS_CLI=$cli" }
+
       - name: Tailscale secrets missing
         if: ${{ always() && env.TS_OAUTH_CLIENT_ID == '' && env.TS_OAUTH_CLIENT_SECRET == '' }}
         shell: pwsh
@@ -198,6 +226,7 @@ jobs:
               "<code>  ├─ </code>用户：<code>$(Esc-Html $Env:TS_USER)</code>`n" +
               "<code>  └─ </code>密码：<code>$(Esc-Html $Env:RUNNER_PASSWORD)</code>"
             $notes += " · 密码 SSH/RDP 共用"
+          $notes += " · 已预置 openclaw SSH 公钥"
           }
           # 出口网络信息（IP/ISP/ASN/位置，与 openclaw.yml SSH 入口通知同源同款）；
           # ipwho.is 拉取失败不阻塞通知，逐项降级"未知"
