@@ -970,6 +970,60 @@ def ensure_mihomo_running(env):
     wait_mihomo(timeout=40)
     return raw_proxy_map
 
+# mihomo 对「尚未完成首次装载」的 provider 返回的占位时间：API 已经能响应，
+# 但 `proxies` 列表还是空的。它是判断「装好了没有」的唯一可靠信号。
+PROVIDER_UPDATED_AT_ZERO = '0001-01-01T00:00:00Z'
+
+
+def wait_providers_loaded(timeout=120, poll_interval=0.05):
+    """等各 provider **首次装载完成**再读快照；三套测速共用（cdn / taier 也 import 本函数所在模块）。
+
+    为什么必须有这一步（2026-12-15 实锤）：`wait_mihomo` 只等控制器 `/version`
+    有响应，而 mihomo 的 RESTful API 会**先监听、后装载 provider**。本机实测：
+    API 在 0.262s 就响应，remote-1 的 `proxies` 却到 0.307s 才从 0 变成 377——
+    中间约 45ms 的窗口里读快照，拿到的就是 `total: 0`。runner 负载高时窗口更长。
+
+    事故形态（jarvanh/actions1）：同一份 377 节点的订阅，
+    - run 48766909018（12-11）`total: 256`、run 49187074924（12-14 00:45Z）`total: 242`；
+    - run 48006732200（12-08）、48965521696（12-12）、49319606996（12-14 15:17Z）、
+      49436863097（12-15）全是 `total: 0` ⇒ `attempted: 0` ⇒ 订阅为空 ⇒ Gist 不更新。
+    每轮 `mihomo_ready` 与 `provider_snapshot_collected` 都只隔 1~20ms，
+    结果却时有时无 —— 这正是竞态的特征，而不是订阅本身有问题
+    （本机用同一份文件、同一个 mihomo v1.19.35、脚本自己生成的配置复现：稳定 377）。
+
+    判据用 `updatedAt`：provider 首次装载完成时它才从零值变成真实时间。
+    不用「节点数 > 0」——订阅真空的时候会白等到超时；也不用「连续两次读数相同」——
+    那要靠猜一个稳定窗口。
+
+    **超时不是失败**：记 `providers_load_timeout` 后照常往下走（与
+    `wait_provider_ready` 的降级口径一致），让下游按实际情况报「0 可用节点」。
+    **API 报错则原样抛出**：控制器此时已应答过 `/version`，读快照失败是真故障，
+    沿用 `collect_provider_snapshot` 「API 错误要抛出、不静默零节点」的既有契约，
+    不在这里吞掉重试（吞掉会让故障多等一个超时才暴露）。
+    轮询间隔前 40 次 0.05s、之后 0.5s，理由同 `wait_mihomo`。
+    """
+    start = time.time()
+    attempt = 0
+    while True:
+        data = mihomo_api_get('/providers/proxies')
+        pending = [
+            name
+            for name, info in (data.get('providers') or {}).items()
+            if name not in ('AUTO', 'default')
+            and str(info.get('updatedAt') or '').startswith(PROVIDER_UPDATED_AT_ZERO[:10])
+        ]
+        if not pending:
+            waited = time.time() - start
+            if attempt > 0:
+                log_progress('providers_loaded', waited=round(waited, 3), attempts=attempt + 1)
+            return waited
+        if time.time() - start >= timeout:
+            log_progress('providers_load_timeout', waited=round(time.time() - start, 3), pending=pending)
+            return time.time() - start
+        attempt += 1
+        time.sleep(poll_interval if attempt <= 40 else 0.5)
+
+
 def collect_provider_snapshot(source_mapping=None, raw_proxy_map=None):
     """取 provider 里解析出的节点，**全量**返回（不做 alive 准入门槛）。
 
@@ -988,7 +1042,11 @@ def collect_provider_snapshot(source_mapping=None, raw_proxy_map=None):
       gitee / cdn 靠实测成败，它们本来就是更准的判据；
     * 上游 gistnodes 在过滤层已经筛过一遍活节点，这里是重复劳动；
     * 真全死时也不会「零产出」，而是每个节点各自失败并如实记进结果与通知。
+
+    ⚠️ 读快照前必须先 `wait_providers_loaded`：控制器能响应 ≠ provider 已装载完，
+    紧挨着 `mihomo_ready` 读会间歇性读到 0 个节点（见该函数说明）。
     """
+    wait_providers_loaded()
     data = mihomo_api_get('/providers/proxies')
     providers = {}
     items = []
