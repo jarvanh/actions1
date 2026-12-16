@@ -194,7 +194,16 @@ import yaml
 # 脚本可能经软链被调用：按物理路径定位同目录模块（与仓库内其他脚本同一约定）。
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-from speedtest_common import github_api_request, log_progress, merged_env, update_gist  # noqa: E402
+from speedtest_common import (  # noqa: E402
+    TG_SEP,
+    github_api_request,
+    log_progress,
+    merged_env,
+    send_telegram,
+    tg_entry,
+    tg_footer_line,
+    update_gist,
+)
 # 健康检查过滤独立成模块：它要 mihomo 的启动/等待/配置语义（与下游三套测速**同一份实现**，
 # 见 alive_filter.py 文件头的「为什么复用 speedtest_gitee」）。gist_nodes 本身不需要 mihomo。
 from alive_filter import (  # noqa: E402
@@ -1207,7 +1216,65 @@ def write_step_summary(lines):
 def fail(message):
     print(f'ERROR: {message}', file=sys.stderr, flush=True)
     log_progress('gist_nodes_failed', error=message)
+    # 失败告警（alert 档）：与三套测速引擎一致——异常退出走重要通知 bot，不回落主 bot。
+    # 只取原因首段做标题，原始异常串进 <code>（机器值口径）。
+    try:
+        head = str(message).split('：')[0].splitlines()[0][:40].strip() or '未知原因'
+        lines = [f'❌ gist 节点订阅异常退出 · {html_lib.escape(head)}', TG_SEP,
+                 f'原因：{tg_entry(message)}', '']
+        footer = tg_footer_line()
+        if footer:
+            lines.append(footer)
+        res = send_telegram(merged_env(), '\n'.join(lines), 'alert')
+        log_progress('abort_notify', sent=bool(res.get('sent')), reason=res.get('reason', ''))
+    except Exception as e:
+        log_progress('abort_notify_failed', error=str(e))
     sys.exit(1)
+
+
+def _speed_stats(proxies):
+    """从节点名里的 `[NN M]` 取速度样本，返回 (n, median, p10, max)；无标记返回 None。"""
+    vals = []
+    for p in proxies:
+        m = re.search(r'\[(\d+) M\]', str((p or {}).get('name') or ''))
+        if m:
+            vals.append(int(m.group(1)))
+    if not vals:
+        return None
+    vals.sort()
+    n = len(vals)
+    return n, vals[n // 2], vals[max(0, n // 10)], vals[-1]
+
+
+def build_notify_lines(proxies, parsed_count, deduped_count, created, raw_url):
+    """成功通知正文（普通档）：版式与三套测速一致——emoji 标题 + TG_SEP + 条目 + 📦 段 + 收尾行。"""
+    esc = lambda v: html_lib.escape(str(v))  # noqa: E731
+    lines = ['🌐 gist 节点订阅 · 已更新', TG_SEP,
+             f'📊 解析：{tg_entry(parsed_count)} · 发布：{tg_entry(len(proxies))}'
+             + (f'（去重测活后 {tg_entry(deduped_count)}）' if deduped_count != len(proxies) else '')]
+    st = _speed_stats(proxies)
+    if st:
+        n, med, p10, mx = st
+        lines.append(f'🚀 下载速度：{tg_entry(f"中位 {med} M/s · P10 {p10} · 最快 {mx}")}'
+                     f'（{esc(n)} 个样本 · 美国 runner 视角）')
+    types = {}
+    for p in proxies:
+        t = str((p or {}).get('type') or '?')
+        types[t] = types.get(t, 0) + 1
+    if types:
+        top = sorted(types.items(), key=lambda kv: -kv[1])[:6]
+        lines.append('🧩 协议：' + ' · '.join(f'<code>{esc(t)} {esc(c)}</code>' for t, c in top))
+    lines.append('')
+    lines.append('📦 订阅 · Gist')
+    action = '新建' if created else '更新'
+    lines.append(f'✅ 已{action}，{esc(len(proxies))} 个节点')
+    if raw_url:
+        lines.append(f'🔗 <a href="{esc(raw_url)}">订阅源 YAML</a>')
+    lines.append('')
+    footer = tg_footer_line()
+    if footer:
+        lines.append(footer)
+    return lines
 
 
 def main():
@@ -1548,6 +1615,17 @@ def main():
         # 不进 Actions 日志（public 仓库的日志对所有登录用户可见）。
         log_progress('gist_nodes_published', published=bool(gist_id), nodes=len(proxies),
                      created=bool(res.get('created')), bytes=len(yaml_text.encode('utf-8')))
+
+        # 成功通知（普通档）：与三套测速引擎同口径——每轮都发，走主 bot 会话。
+        # 只有发布阶段（dry_run 之外）才发：dry-run 没有「已更新」可言。
+        try:
+            msg = '\n'.join(build_notify_lines(
+                proxies, parsed_count, deduped_count, bool(res.get('created')), sub_url))
+            tg_res = send_telegram(env, msg)
+            log_progress('telegram_send_finished', sent=bool(tg_res.get('sent')),
+                         reason=tg_res.get('reason', ''))
+        except Exception as e:
+            log_progress('telegram_send_failed', error=str(e))
 
     write_github_output({
         'sub_url': sub_url,

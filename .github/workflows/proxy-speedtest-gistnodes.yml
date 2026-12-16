@@ -321,6 +321,13 @@ jobs:
           PROXY_SPEEDTEST_GIST_SECRET_NAME: PROXY_SPEEDTEST_GISTNODES_GIST_ID
           PROXY_SPEEDTEST_GIST_FILENAME: proxy_speedtest_gistnodes_providers.yaml
           PROXY_SPEEDTEST_GIST_DESCRIPTION: 'proxy speedtest source nodes (gist 搜索 + Sub-Store 去重)'
+          # Telegram 通知（2026-12-16 补齐）：原设计里通知由被复用的 cdn/taier 引擎发，
+          # 移除下游引擎后断开。现由本工作流自己发——成功走普通档、异常退出走 alert 档，
+          # 与三套测速引擎同一套 send_telegram 版式与档位规则。
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_BOT_TOKEN_ALERT: ${{ secrets.TELEGRAM_BOT_TOKEN_ALERT }}
+          TELEGRAM_CHAT_ID_ALERT: ${{ secrets.TELEGRAM_CHAT_ID_ALERT }}
         run: python .github/scripts/proxy-speedtest/gist_nodes.py
 
       - name: Dump Sub-Store log and remove container
