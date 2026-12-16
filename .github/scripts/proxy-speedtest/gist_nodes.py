@@ -990,6 +990,24 @@ def build_process(max_nodes, cf_v4, cf_v6, env_speed_on=True):
     cf_v4 / cf_v6 是 CF 段表，由调用方实时拉取后传入（见 fetch_cf_cidrs）。
     """
     process = [
+        # 先剥掉上一轮留下的标记：carryover 会把上一轮的 providers.yaml 当源重新投喂，
+        # 而那个文件里的名字已带 `[NN M]`（测速）与 `[NNN]`（延迟）前缀。不剥就会每轮再叠
+        # 一组（实测 2026-12-16：1160 个节点里 842 个叠了 3 组），且名字不同会让
+        # Handle Duplicate 跨轮去重失效。只剥「纯数字/M 标记」，[GPT]/[UDP]/[VMESS] 保留。
+        {'type': 'Script Operator',
+         'args': {'mode': 'script', 'content':
+                  'function operator(proxies) {\n'
+                  '  const marker = /^(?:\\[\\d+ M\\]|\\[\\d{1,5}\\])\\s*/;\n'
+                  '  for (const p of proxies) {\n'
+                  '    if (typeof p.name === "string") {\n'
+                  '      let n = p.name;\n'
+                  '      let guard = 0;\n'
+                  '      while (marker.test(n) && guard++ < 20) n = n.replace(marker, "");\n'
+                  '      p.name = n;\n'
+                  '    }\n'
+                  '  }\n'
+                  '  return proxies;\n'
+                  '}'}},
         {'type': 'Useless Filter'},
         _exclude_types_operator(),
         _exclude_cf_operator(cf_v4, cf_v6),
