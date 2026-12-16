@@ -4568,10 +4568,18 @@ jobs:
           fi
 
           TMP_OPENCLAW_TAR="/tmp/openclaw.tar.gz"
-          TMP_OMNIROUTE_TAR="/tmp/OmniRoute.tar.gz"
+          # 2026-12-16：AI 三包改用 -periodic 后缀（与下方 rsstt/z2a 同口径）。
+          # 起因（「归档告警 · CLIProxyAPI.tar.gz / rclone rc=1
+          # "Source doesn't exist or is a directory and destination is a file"」）：
+          # 收尾 step 的 cleanup_archive_outputs 会裸删 /tmp/{OmniRoute,CliRelay,CLIProxyAPI}.tar.gz
+          #（其注释写着「周期归档的同名产物仍照常清理」），而循环的「打包 → rclone copyto」
+          # 两段之间不持对象锁；2GB 包上传窗口（1-2 分钟）里撞上收尾清理，
+          # 源文件即被删除，rclone 只能报源不存在 → 本轮周期归档白做、还发告警。
+          # 改名后两条链不再共用路径，清理再也不会碰到在途包。
           # 2026-10-11 恢复自动降级：回退后端归档恢复刷新（生效后端的数据才进对应包）
-          TMP_CLIRELAY_TAR="/tmp/CliRelay.tar.gz"
-          TMP_CLIPROXYAPI_TAR="/tmp/CLIProxyAPI.tar.gz"
+          TMP_OMNIROUTE_TAR="/tmp/OmniRoute-periodic.tar.gz"
+          TMP_CLIRELAY_TAR="/tmp/CliRelay-periodic.tar.gz"
+          TMP_CLIPROXYAPI_TAR="/tmp/CLIProxyAPI-periodic.tar.gz"
           TMP_ZCODE_TAR="/tmp/zcode.tar.gz"
           # 2026-10-06 新增：rsstt / zcode2api-data 原先只在 job 收尾打一次，
           # cancel 或 360m 强杀时那一步没机会跑，实测云端落后本地 5-8.5 小时。
@@ -4597,6 +4605,13 @@ jobs:
             rm -f "$TMP_ZCODE_TAR" 2>/dev/null || true
             sudo rm -f "$TMP_RSSTT_TAR" 2>/dev/null || true
             rm -f "$TMP_Z2A_DATA_TAR" 2>/dev/null || true
+            # 2026-12-16：-periodic 化之前的同名遗留（上次环境 / 旧实例）顺手回收。
+            # 抢 AIGW 锁再删：抢不到说明有人正在写，交给持有方自己的 trap 回收。
+            (
+              flock -n 9 || exit 1
+              rm -f /tmp/OmniRoute.tar.gz /tmp/CliRelay.tar.gz 2>/dev/null || true
+              sudo rm -f /tmp/CLIProxyAPI.tar.gz 2>/dev/null || true
+            ) 9>>"$LOCK_AIGW" 2>/dev/null || true
             # ── 2026-10-07 rc=23 根治：staging 目录绝不能在别人持锁写入时被抹 ──
             # 形态（run 37577681547）：最终归档持 /tmp/openclaw-archive.lock 跑 rsync
             # 期间，被 systemd(Restart=always) 拉回的循环新实例执行本函数，通配
@@ -5960,7 +5975,10 @@ jobs:
             # -final 后缀产物（2026-10-06）：与周期归档同名解耦后，清理也要跟着改名
             rm -f /tmp/OmniRoute-final.tar.gz /tmp/CliRelay-final.tar.gz 2>/dev/null || true
             sudo rm -f /tmp/CLIProxyAPI-final.tar.gz 2>/dev/null || true
-            # 周期归档的同名产物仍照常清理（它可能残留自被 systemd 拉回的循环实例）
+            # 周期归档自 2026-12-16 起用 -periodic 后缀（见循环 step 的 TMP_*_TAR），
+            # 下面的无后缀名只是旧版遗留，删它不会再碰到循环在途包。
+            # （旧版同名的代价：收尾清理与循环「打包→上传」窗口相撞，rclone 报
+            #  "Source doesn't exist or is a directory and destination is a file"）
             rm -f /tmp/OmniRoute.tar.gz /tmp/CliRelay.tar.gz 2>/dev/null || true
             sudo rm -f /tmp/CLIProxyAPI.tar.gz 2>/dev/null || true
             # ── 2026-10-07 rc=23 根治：同上，staging 清理必须先抢到归档锁 ──
