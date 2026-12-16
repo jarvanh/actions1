@@ -34,7 +34,7 @@ fi
 
 umask 077
 
-REPO="${GITHUB_REPOSITORY:-jarvanh/actions}"
+REPO="${GITHUB_REPOSITORY:-jarvanh/actions1}"
 SERVER="${GITHUB_SERVER_URL:-https://github.com}"
 TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
 SRC_WS="${GITHUB_WORKSPACE:-$(pwd)}"

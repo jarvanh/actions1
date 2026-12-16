@@ -54,7 +54,7 @@ case "$stage" in
     tg_add_kv msg "阶段" "基座已恢复，等待旧轮交出"
     [ -n "${KV[elapsed]:-}" ] && tg_add_kv msg "准备耗时" "$(tg_format_duration "${KV[elapsed]}")"
     [ -n "${KV[new_run]:-}" ] && tg_add_link msg "继任" \
-      "${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-jarvanh/actions}/actions/runs/${KV[new_run]}" "run ${KV[new_run]}"
+      "${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-jarvanh/actions1}/actions/runs/${KV[new_run]}" "run ${KV[new_run]}"
     tg_add_note msg "服务仍在线；旧轮按死线停止网关后即完成移交。"
     ;;
   cutover)
@@ -75,7 +75,7 @@ case "$stage" in
     tg_add_kv msg "阶段" "继任者 OpenClaw 网关已健康（18789 /health=200），聊天可用"
     [ -n "${KV[downtime]:-}" ] && tg_add_kv msg "聊天下线" "$(tg_format_duration "${KV[downtime]}")"
     [ -n "${KV[new_run]:-}" ] && tg_add_link msg "继任" \
-      "${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-jarvanh/actions}/actions/runs/${KV[new_run]}" "run ${KV[new_run]}"
+      "${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-jarvanh/actions1}/actions/runs/${KV[new_run]}" "run ${KV[new_run]}"
     [ -n "${KV[ai]:-}" ] && tg_add_kv msg "AI 数据" "${KV[ai]}"
     tg_add_note msg "AI 网关（当前主网关与上游）与看板随后就绪；全部服务可用时会再发一条并报整体下线时长。"
     ;;
