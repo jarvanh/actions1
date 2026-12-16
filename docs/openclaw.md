@@ -1,6 +1,6 @@
 # OpenClaw Runner：自愈机制 · 常驻服务 · 远程入口
 
-> 适用范围：`jarvanh/actions` 仓库 `.github/workflows/openclaw.yml`
+> 适用范围：`jarvanh/actions1` 仓库 `.github/workflows/openclaw.yml`
 > 配套阅读：本仓库工作流源码。本文描述当前生效的自愈行为、常驻服务与操作流程。
 
 ## 零、运行概览
@@ -80,7 +80,7 @@ ssh runner@openclaw 'touch /tmp/openclaw-handoff-request'
 
 | 条件 | 检查 |
 |---|---|
-| 仓库变量 `OPENCLAW_HANDOFF=1` | `gh variable list -R jarvanh/actions`（`tick.sh` 开头直接 `exit 0`） |
+| 仓库变量 `OPENCLAW_HANDOFF=1` | `gh variable list -R jarvanh/actions1`（`tick.sh` 开头直接 `exit 0`） |
 | 当前轮的 `tick.sh` 支持该开关（≥ `e220414`） | 老 run 不认识这个文件 |
 | 没有上一次交接的残留 | `ls /tmp/openclaw-handoff/successor-run-id`；有则**不会再派发** |
 | runner 上 `gh` 可 dispatch | `tick.sh` 用 `gh workflow run -f handoff_of=<本轮 id>` |
@@ -518,7 +518,7 @@ bash skills/telegram-notify-audit/scripts/list_notify.sh openclaw
   `FALLBACK_TARGET_VERSION` / `FALLBACK_VERSION_SOURCE` / `RECORDED_SUCCESSFUL_OPENCLAW_VERSION` /
   `STALE_GATEWAY_LOCK_RECOVERED`（陈旧 state lock 已自动回收并重启）/ 各段耗时）。
 - 归档循环日志：`/tmp/openclaw-archive-loop.log`；AI 网关生效后端：`/tmp/active-ai-backend.env`。
-- 结束后拉日志：`gh run view --job <job_id> --repo jarvanh/actions --log`。
+- 结束后拉日志：`gh run view --job <job_id> --repo jarvanh/actions1 --log`。
 
 ## 五、已知边界
 
