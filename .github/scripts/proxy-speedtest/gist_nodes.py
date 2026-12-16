@@ -187,7 +187,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import yaml
 
@@ -202,6 +202,8 @@ from speedtest_common import (  # noqa: E402
     send_telegram,
     tg_entry,
     tg_footer_line,
+    tg_format_elapsed,
+    tg_format_time_bj,
     update_gist,
 )
 # 健康检查过滤独立成模块：它要 mihomo 的启动/等待/配置语义（与下游三套测速**同一份实现**，
@@ -1246,12 +1248,60 @@ def _speed_stats(proxies):
     return n, vals[n // 2], vals[max(0, n // 10)], vals[-1]
 
 
+def _top_nodes(proxies, k=5):
+    """按 `[NN M]` 速度降序取前 k 个，返回 [(name, speed_mbps, latency_ms|None)]。"""
+    rows = []
+    for p in proxies:
+        name = str((p or {}).get('name') or '')
+        m = re.search(r'\[(\d+) M\]', name)
+        if not m:
+            continue
+        lat = re.search(r'\[(\d{2,5})\]', name)
+        rows.append((name, int(m.group(1)), int(lat.group(1)) if lat else None))
+    rows.sort(key=lambda r: -r[1])
+    return rows[:k]
+
+
+def _run_window():
+    """(started_at, elapsed_seconds)，口径与 tg_footer_line 一致（TG_RUN_STARTED_AT → /proc/1）。"""
+    now = datetime.now(timezone.utc)
+    raw = os.environ.get('TG_RUN_STARTED_AT', '')
+    elapsed = 0.0
+    if raw:
+        try:
+            st = datetime.fromisoformat(str(raw).replace('Z', '+00:00'))
+            if st.tzinfo is None:
+                st = st.replace(tzinfo=timezone.utc)
+            elapsed = (now - st).total_seconds()
+        except Exception:
+            elapsed = 0.0
+    if elapsed <= 0:
+        try:
+            elapsed = max(0.0, time.time() - int(os.stat('/proc/1').st_mtime))
+        except Exception:
+            elapsed = 0.0
+    if elapsed <= 0:
+        return None, 0.0
+    return now - timedelta(seconds=elapsed), elapsed
+
+
 def build_notify_lines(proxies, parsed_count, deduped_count, created, raw_url):
-    """成功通知正文（普通档）：版式与三套测速一致——emoji 标题 + TG_SEP + 条目 + 📦 段 + 收尾行。"""
+    """成功通知正文（普通档）。
+
+    与三套测速引擎逐段对齐（emoji 标题 + TG_SEP + 🗓/📊/🚀/🧩 + 🏆 + 📦 + 收尾行）。
+    内容口径按本工作流的实际产物：报「解析 → 发布」漏斗、下载速度分布与最快节点，
+    不做「测速点网络 / 失败明细」那两段（本工作流没有测速点概念）。
+    """
     esc = lambda v: html_lib.escape(str(v))  # noqa: E731
-    lines = ['🌐 gist 节点订阅 · 已更新', TG_SEP,
-             f'📊 解析：{tg_entry(parsed_count)} · 发布：{tg_entry(len(proxies))}'
-             + (f'（去重测活后 {tg_entry(deduped_count)}）' if deduped_count != len(proxies) else '')]
+    lines = ['🌐 gist 节点订阅 · 已更新', TG_SEP]
+    started, elapsed = _run_window()
+    if started:
+        lines.append(f'🗓 起止：{esc(tg_format_time_bj(started.isoformat()))} ~ '
+                     f'{esc(tg_format_time_bj(datetime.now(timezone.utc).isoformat()))}（东八区）'
+                     f' · 耗时 {esc(tg_format_elapsed(elapsed))}')
+    dropped = max(0, parsed_count - len(proxies))
+    lines.append(f'📊 节点：解析 {tg_entry(parsed_count)} 个 · 发布 {tg_entry(len(proxies))} 个'
+                 f' · 剔除 {tg_entry(dropped)} 个')
     st = _speed_stats(proxies)
     if st:
         n, med, p10, mx = st
@@ -1264,6 +1314,18 @@ def build_notify_lines(proxies, parsed_count, deduped_count, created, raw_url):
     if types:
         top = sorted(types.items(), key=lambda kv: -kv[1])[:6]
         lines.append('🧩 协议：' + ' · '.join(f'<code>{esc(t)} {esc(c)}</code>' for t, c in top))
+    lines.append('')
+    topn = _top_nodes(proxies, 5)
+    if topn:
+        lines.append(f'🏆 最快节点 · {len(topn)} · ↓下载M/s · 延迟ms')
+        for idx, (name, mbps, lat) in enumerate(topn, 1):
+            conn = '└─' if idx == len(topn) else '├─'
+            meta = f'↓{mbps}兆' + (f' {lat}ms' if lat else '')
+            lines.append(f'<code>  {conn} </code>' + tg_entry(name, meta))
+    else:
+        lines.append('⚠️ 没有节点带速度标记（GIST_NODES_SPEED 关闭？）')
+    lines.append('')
+    lines.append(f'❌ 剔除：{esc(dropped)} 个（类型 / CF / 重复 / 未测活 / 未测出速度）')
     lines.append('')
     lines.append('📦 订阅 · Gist')
     action = '新建' if created else '更新'
