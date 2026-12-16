@@ -3147,6 +3147,46 @@ jobs:
           cat > /tmp/create-openclaw-archive.sh <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
+          # ── 全局串行锁（2026-12-16）──────────────────────────────────────
+          # 8 个归档共用同一块根分区余量（≈30G）。此前只有 per-object 锁，
+          # openclaw（源树 6.5G+ stage）与 AI 后端包可同时 stage，把对方挤到
+          # ENOSPC —— 2026-12-16 22:55 CLIProxyAPI 归档 "gzip: stdout: No space"
+          # 即此形态。统一在脚本入口自锁：同一时刻只允许一个归档脚本跑。
+          # OC_ARCHIVE_LOCKED 防递归；等锁超时输出 archive_lock_busy，不静默挂起。
+          if [ -z "${OC_ARCHIVE_LOCKED:-}" ]; then
+            export OC_ARCHIVE_LOCKED=1
+            _oc_lock_rc=0
+            flock -w 600 -E 200 /tmp/oc-archive-global.lock bash "$0" "$@" || _oc_lock_rc=$?
+            [ "$_oc_lock_rc" -eq 200 ] && echo "archive_lock_busy" >&2
+            exit "$_oc_lock_rc"
+          fi
+
+          # ── 空间闸门（2026-12-16）────────────────────────────────────────
+          # 峰值 = 源树 + staging 副本 + 压缩包；根盘只有 ~30G 浮动，必须先算再打，
+          # 否则打到一半 ENOSPC（当天 CLIProxyAPI 只写出 10KB 就失败）。
+          # 顺序：清崩溃残留 → 判余量 → 不足直接退出，绝不产出半截包覆盖云端好包。
+          # 判据用 ctime 而非 mtime：rsync -a 会把源目录旧 mtime 回填进 stage，mmin 会误杀自己。
+          archive_space_guard() {
+            local src="${1:-}" min_gb="${2:-8}" src_gb=0 need_gb avail_gb
+            find /tmp -maxdepth 1 -name '*-archive-stage.*' -cmin +360 -print0 2>/dev/null \
+              | xargs -0 -r sudo rm -rf 2>/dev/null || true
+            find /tmp -maxdepth 1 \( -name '*-periodic.tar.gz' -o -name '*-final.tar.gz' \) -cmin +90 -delete 2>/dev/null || true
+            if [ -n "$src" ] && [ -d "$src" ]; then
+              _kb=$(du -sk "$src" 2>/dev/null | cut -f1)
+              case "${_kb:-}" in ''|*[!0-9]*) _kb=$(sudo du -sk "$src" 2>/dev/null | cut -f1) ;; esac
+              case "${_kb:-}" in ''|*[!0-9]*) _kb=0 ;; esac
+              src_gb=$(( _kb / 1048576 ))
+            fi
+            need_gb=$(( src_gb + src_gb / 10 + 2 ))
+            [ "$need_gb" -lt "$min_gb" ] && need_gb="$min_gb"
+            avail_gb=$(( $(df --output=avail -k /tmp | tail -1) / 1048576 ))
+            if [ "$avail_gb" -lt "$need_gb" ]; then
+              echo "archive_no_space avail=${avail_gb}G need=${need_gb}G src=${src:-unknown}" >&2
+              return 1
+            fi
+            echo "archive_space_ok avail=${avail_gb}G need=${need_gb}G src=${src:-unknown}" >&2
+          }
+
 
           OUTPUT_TAR="${1:-}"
           if [ -z "$OUTPUT_TAR" ]; then
@@ -3467,6 +3507,7 @@ jobs:
             echo "openclaw_archive_config_check_skipped (openclaw not on PATH)" >&2
           fi
 
+          archive_space_guard "$SRC_DIR" 8 || exit 1
           # 2026-10-22 流式模式（下线优化）：OUTPUT_TAR="-" 时把 gzip 流直接写 stdout，
           # 供调用方 `rclone rcat` 边压边传 —— 把「打包 318s → 上传 380s」的串行改成
           # max(打包, 上传)。元信息走 stderr，不污染数据流；完整性由调用方按
@@ -3517,6 +3558,46 @@ jobs:
           cat > /tmp/create-zcode-archive.sh <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
+          # ── 全局串行锁（2026-12-16）──────────────────────────────────────
+          # 8 个归档共用同一块根分区余量（≈30G）。此前只有 per-object 锁，
+          # openclaw（源树 6.5G+ stage）与 AI 后端包可同时 stage，把对方挤到
+          # ENOSPC —— 2026-12-16 22:55 CLIProxyAPI 归档 "gzip: stdout: No space"
+          # 即此形态。统一在脚本入口自锁：同一时刻只允许一个归档脚本跑。
+          # OC_ARCHIVE_LOCKED 防递归；等锁超时输出 archive_lock_busy，不静默挂起。
+          if [ -z "${OC_ARCHIVE_LOCKED:-}" ]; then
+            export OC_ARCHIVE_LOCKED=1
+            _oc_lock_rc=0
+            flock -w 600 -E 200 /tmp/oc-archive-global.lock bash "$0" "$@" || _oc_lock_rc=$?
+            [ "$_oc_lock_rc" -eq 200 ] && echo "archive_lock_busy" >&2
+            exit "$_oc_lock_rc"
+          fi
+
+          # ── 空间闸门（2026-12-16）────────────────────────────────────────
+          # 峰值 = 源树 + staging 副本 + 压缩包；根盘只有 ~30G 浮动，必须先算再打，
+          # 否则打到一半 ENOSPC（当天 CLIProxyAPI 只写出 10KB 就失败）。
+          # 顺序：清崩溃残留 → 判余量 → 不足直接退出，绝不产出半截包覆盖云端好包。
+          # 判据用 ctime 而非 mtime：rsync -a 会把源目录旧 mtime 回填进 stage，mmin 会误杀自己。
+          archive_space_guard() {
+            local src="${1:-}" min_gb="${2:-8}" src_gb=0 need_gb avail_gb
+            find /tmp -maxdepth 1 -name '*-archive-stage.*' -cmin +360 -print0 2>/dev/null \
+              | xargs -0 -r sudo rm -rf 2>/dev/null || true
+            find /tmp -maxdepth 1 \( -name '*-periodic.tar.gz' -o -name '*-final.tar.gz' \) -cmin +90 -delete 2>/dev/null || true
+            if [ -n "$src" ] && [ -d "$src" ]; then
+              _kb=$(du -sk "$src" 2>/dev/null | cut -f1)
+              case "${_kb:-}" in ''|*[!0-9]*) _kb=$(sudo du -sk "$src" 2>/dev/null | cut -f1) ;; esac
+              case "${_kb:-}" in ''|*[!0-9]*) _kb=0 ;; esac
+              src_gb=$(( _kb / 1048576 ))
+            fi
+            need_gb=$(( src_gb + src_gb / 10 + 2 ))
+            [ "$need_gb" -lt "$min_gb" ] && need_gb="$min_gb"
+            avail_gb=$(( $(df --output=avail -k /tmp | tail -1) / 1048576 ))
+            if [ "$avail_gb" -lt "$need_gb" ]; then
+              echo "archive_no_space avail=${avail_gb}G need=${need_gb}G src=${src:-unknown}" >&2
+              return 1
+            fi
+            echo "archive_space_ok avail=${avail_gb}G need=${need_gb}G src=${src:-unknown}" >&2
+          }
+
 
           OUTPUT_TAR="${1:-}"
           if [ -z "$OUTPUT_TAR" ]; then
@@ -3777,6 +3858,7 @@ jobs:
             exit 4
           fi
 
+          archive_space_guard "$SRC_ROOT" 8 || exit 1
           if [ "$STREAM_MODE" = "1" ]; then
             # ⚠️ stdout 专用：本脚本内**所有**日志 echo 均已显式 >&2（2026-11-02 沙箱
             # 实测抓到：sqlite_snapshot ok 打进 stdout，流首两字节成了 "sq"，远端包报废）。
@@ -3814,6 +3896,46 @@ jobs:
           cat > /tmp/create-omniroute-archive.sh <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
+          # ── 全局串行锁（2026-12-16）──────────────────────────────────────
+          # 8 个归档共用同一块根分区余量（≈30G）。此前只有 per-object 锁，
+          # openclaw（源树 6.5G+ stage）与 AI 后端包可同时 stage，把对方挤到
+          # ENOSPC —— 2026-12-16 22:55 CLIProxyAPI 归档 "gzip: stdout: No space"
+          # 即此形态。统一在脚本入口自锁：同一时刻只允许一个归档脚本跑。
+          # OC_ARCHIVE_LOCKED 防递归；等锁超时输出 archive_lock_busy，不静默挂起。
+          if [ -z "${OC_ARCHIVE_LOCKED:-}" ]; then
+            export OC_ARCHIVE_LOCKED=1
+            _oc_lock_rc=0
+            flock -w 600 -E 200 /tmp/oc-archive-global.lock bash "$0" "$@" || _oc_lock_rc=$?
+            [ "$_oc_lock_rc" -eq 200 ] && echo "archive_lock_busy" >&2
+            exit "$_oc_lock_rc"
+          fi
+
+          # ── 空间闸门（2026-12-16）────────────────────────────────────────
+          # 峰值 = 源树 + staging 副本 + 压缩包；根盘只有 ~30G 浮动，必须先算再打，
+          # 否则打到一半 ENOSPC（当天 CLIProxyAPI 只写出 10KB 就失败）。
+          # 顺序：清崩溃残留 → 判余量 → 不足直接退出，绝不产出半截包覆盖云端好包。
+          # 判据用 ctime 而非 mtime：rsync -a 会把源目录旧 mtime 回填进 stage，mmin 会误杀自己。
+          archive_space_guard() {
+            local src="${1:-}" min_gb="${2:-8}" src_gb=0 need_gb avail_gb
+            find /tmp -maxdepth 1 -name '*-archive-stage.*' -cmin +360 -print0 2>/dev/null \
+              | xargs -0 -r sudo rm -rf 2>/dev/null || true
+            find /tmp -maxdepth 1 \( -name '*-periodic.tar.gz' -o -name '*-final.tar.gz' \) -cmin +90 -delete 2>/dev/null || true
+            if [ -n "$src" ] && [ -d "$src" ]; then
+              _kb=$(du -sk "$src" 2>/dev/null | cut -f1)
+              case "${_kb:-}" in ''|*[!0-9]*) _kb=$(sudo du -sk "$src" 2>/dev/null | cut -f1) ;; esac
+              case "${_kb:-}" in ''|*[!0-9]*) _kb=0 ;; esac
+              src_gb=$(( _kb / 1048576 ))
+            fi
+            need_gb=$(( src_gb + src_gb / 10 + 2 ))
+            [ "$need_gb" -lt "$min_gb" ] && need_gb="$min_gb"
+            avail_gb=$(( $(df --output=avail -k /tmp | tail -1) / 1048576 ))
+            if [ "$avail_gb" -lt "$need_gb" ]; then
+              echo "archive_no_space avail=${avail_gb}G need=${need_gb}G src=${src:-unknown}" >&2
+              return 1
+            fi
+            echo "archive_space_ok avail=${avail_gb}G need=${need_gb}G src=${src:-unknown}" >&2
+          }
+
 
           OUTPUT_TAR="${1:-}"
           if [ -z "$OUTPUT_TAR" ]; then
@@ -3935,6 +4057,7 @@ jobs:
           cp -a "$SRC_DIR/.env" "$STAGE_DIR/"
           chmod 600 "$STAGE_DIR/.env"
 
+          archive_space_guard "$SRC_DIR" 8 || exit 1
           nice -n 19 ionice -c3 tar -C "$STAGE_DIR" -czf "$OUTPUT_TAR" .
           chmod 644 "$OUTPUT_TAR" 2>/dev/null || true
 
@@ -3963,6 +4086,46 @@ jobs:
           cat > /tmp/create-cliproxyapi-archive.sh <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
+          # ── 全局串行锁（2026-12-16）──────────────────────────────────────
+          # 8 个归档共用同一块根分区余量（≈30G）。此前只有 per-object 锁，
+          # openclaw（源树 6.5G+ stage）与 AI 后端包可同时 stage，把对方挤到
+          # ENOSPC —— 2026-12-16 22:55 CLIProxyAPI 归档 "gzip: stdout: No space"
+          # 即此形态。统一在脚本入口自锁：同一时刻只允许一个归档脚本跑。
+          # OC_ARCHIVE_LOCKED 防递归；等锁超时输出 archive_lock_busy，不静默挂起。
+          if [ -z "${OC_ARCHIVE_LOCKED:-}" ]; then
+            export OC_ARCHIVE_LOCKED=1
+            _oc_lock_rc=0
+            flock -w 600 -E 200 /tmp/oc-archive-global.lock bash "$0" "$@" || _oc_lock_rc=$?
+            [ "$_oc_lock_rc" -eq 200 ] && echo "archive_lock_busy" >&2
+            exit "$_oc_lock_rc"
+          fi
+
+          # ── 空间闸门（2026-12-16）────────────────────────────────────────
+          # 峰值 = 源树 + staging 副本 + 压缩包；根盘只有 ~30G 浮动，必须先算再打，
+          # 否则打到一半 ENOSPC（当天 CLIProxyAPI 只写出 10KB 就失败）。
+          # 顺序：清崩溃残留 → 判余量 → 不足直接退出，绝不产出半截包覆盖云端好包。
+          # 判据用 ctime 而非 mtime：rsync -a 会把源目录旧 mtime 回填进 stage，mmin 会误杀自己。
+          archive_space_guard() {
+            local src="${1:-}" min_gb="${2:-8}" src_gb=0 need_gb avail_gb
+            find /tmp -maxdepth 1 -name '*-archive-stage.*' -cmin +360 -print0 2>/dev/null \
+              | xargs -0 -r sudo rm -rf 2>/dev/null || true
+            find /tmp -maxdepth 1 \( -name '*-periodic.tar.gz' -o -name '*-final.tar.gz' \) -cmin +90 -delete 2>/dev/null || true
+            if [ -n "$src" ] && [ -d "$src" ]; then
+              _kb=$(du -sk "$src" 2>/dev/null | cut -f1)
+              case "${_kb:-}" in ''|*[!0-9]*) _kb=$(sudo du -sk "$src" 2>/dev/null | cut -f1) ;; esac
+              case "${_kb:-}" in ''|*[!0-9]*) _kb=0 ;; esac
+              src_gb=$(( _kb / 1048576 ))
+            fi
+            need_gb=$(( src_gb + src_gb / 10 + 2 ))
+            [ "$need_gb" -lt "$min_gb" ] && need_gb="$min_gb"
+            avail_gb=$(( $(df --output=avail -k /tmp | tail -1) / 1048576 ))
+            if [ "$avail_gb" -lt "$need_gb" ]; then
+              echo "archive_no_space avail=${avail_gb}G need=${need_gb}G src=${src:-unknown}" >&2
+              return 1
+            fi
+            echo "archive_space_ok avail=${avail_gb}G need=${need_gb}G src=${src:-unknown}" >&2
+          }
+
 
           OUTPUT_TAR="${1:-}"
           if [ -z "$OUTPUT_TAR" ]; then
@@ -4067,6 +4230,7 @@ jobs:
           # 原「顺带包」写法的问题：主包 manifest 校验失败提前 exit 时顺带段不跑，
           # 上传段只看文件存在 → 传残留旧包，与 rsstt 同病，独立后根除。
 
+          archive_space_guard "$SRC_DIR" 8 || exit 1
           sudo nice -n 19 ionice -c3 tar -C "$STAGE_DIR" -czf "$OUTPUT_TAR" .
           # 压缩包是 root 产出、随后由 runner 身份的 rclone 上传，显式放开读权限，不依赖 umask
           sudo chmod 644 "$OUTPUT_TAR"
@@ -4090,6 +4254,46 @@ jobs:
           cat > /tmp/create-clirelay-archive.sh <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
+          # ── 全局串行锁（2026-12-16）──────────────────────────────────────
+          # 8 个归档共用同一块根分区余量（≈30G）。此前只有 per-object 锁，
+          # openclaw（源树 6.5G+ stage）与 AI 后端包可同时 stage，把对方挤到
+          # ENOSPC —— 2026-12-16 22:55 CLIProxyAPI 归档 "gzip: stdout: No space"
+          # 即此形态。统一在脚本入口自锁：同一时刻只允许一个归档脚本跑。
+          # OC_ARCHIVE_LOCKED 防递归；等锁超时输出 archive_lock_busy，不静默挂起。
+          if [ -z "${OC_ARCHIVE_LOCKED:-}" ]; then
+            export OC_ARCHIVE_LOCKED=1
+            _oc_lock_rc=0
+            flock -w 600 -E 200 /tmp/oc-archive-global.lock bash "$0" "$@" || _oc_lock_rc=$?
+            [ "$_oc_lock_rc" -eq 200 ] && echo "archive_lock_busy" >&2
+            exit "$_oc_lock_rc"
+          fi
+
+          # ── 空间闸门（2026-12-16）────────────────────────────────────────
+          # 峰值 = 源树 + staging 副本 + 压缩包；根盘只有 ~30G 浮动，必须先算再打，
+          # 否则打到一半 ENOSPC（当天 CLIProxyAPI 只写出 10KB 就失败）。
+          # 顺序：清崩溃残留 → 判余量 → 不足直接退出，绝不产出半截包覆盖云端好包。
+          # 判据用 ctime 而非 mtime：rsync -a 会把源目录旧 mtime 回填进 stage，mmin 会误杀自己。
+          archive_space_guard() {
+            local src="${1:-}" min_gb="${2:-8}" src_gb=0 need_gb avail_gb
+            find /tmp -maxdepth 1 -name '*-archive-stage.*' -cmin +360 -print0 2>/dev/null \
+              | xargs -0 -r sudo rm -rf 2>/dev/null || true
+            find /tmp -maxdepth 1 \( -name '*-periodic.tar.gz' -o -name '*-final.tar.gz' \) -cmin +90 -delete 2>/dev/null || true
+            if [ -n "$src" ] && [ -d "$src" ]; then
+              _kb=$(du -sk "$src" 2>/dev/null | cut -f1)
+              case "${_kb:-}" in ''|*[!0-9]*) _kb=$(sudo du -sk "$src" 2>/dev/null | cut -f1) ;; esac
+              case "${_kb:-}" in ''|*[!0-9]*) _kb=0 ;; esac
+              src_gb=$(( _kb / 1048576 ))
+            fi
+            need_gb=$(( src_gb + src_gb / 10 + 2 ))
+            [ "$need_gb" -lt "$min_gb" ] && need_gb="$min_gb"
+            avail_gb=$(( $(df --output=avail -k /tmp | tail -1) / 1048576 ))
+            if [ "$avail_gb" -lt "$need_gb" ]; then
+              echo "archive_no_space avail=${avail_gb}G need=${need_gb}G src=${src:-unknown}" >&2
+              return 1
+            fi
+            echo "archive_space_ok avail=${avail_gb}G need=${need_gb}G src=${src:-unknown}" >&2
+          }
+
 
           OUTPUT_TAR="${1:-}"
           if [ -z "$OUTPUT_TAR" ]; then
@@ -4170,6 +4374,7 @@ jobs:
           find "$STAGE_DIR/auths" -name '._*' -delete 2>/dev/null || true
           cp -a "$SRC_DIR/sql/." "$STAGE_DIR/sql/" 2>/dev/null || true
 
+          archive_space_guard "$SRC_DIR" 8 || exit 1
           tar -C "$STAGE_DIR" -czf "$OUTPUT_TAR" .
           chmod 644 "$OUTPUT_TAR" 2>/dev/null || true
 
@@ -4200,6 +4405,46 @@ jobs:
           cat > /tmp/create-rsstt-archive.sh <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
+          # ── 全局串行锁（2026-12-16）──────────────────────────────────────
+          # 8 个归档共用同一块根分区余量（≈30G）。此前只有 per-object 锁，
+          # openclaw（源树 6.5G+ stage）与 AI 后端包可同时 stage，把对方挤到
+          # ENOSPC —— 2026-12-16 22:55 CLIProxyAPI 归档 "gzip: stdout: No space"
+          # 即此形态。统一在脚本入口自锁：同一时刻只允许一个归档脚本跑。
+          # OC_ARCHIVE_LOCKED 防递归；等锁超时输出 archive_lock_busy，不静默挂起。
+          if [ -z "${OC_ARCHIVE_LOCKED:-}" ]; then
+            export OC_ARCHIVE_LOCKED=1
+            _oc_lock_rc=0
+            flock -w 600 -E 200 /tmp/oc-archive-global.lock bash "$0" "$@" || _oc_lock_rc=$?
+            [ "$_oc_lock_rc" -eq 200 ] && echo "archive_lock_busy" >&2
+            exit "$_oc_lock_rc"
+          fi
+
+          # ── 空间闸门（2026-12-16）────────────────────────────────────────
+          # 峰值 = 源树 + staging 副本 + 压缩包；根盘只有 ~30G 浮动，必须先算再打，
+          # 否则打到一半 ENOSPC（当天 CLIProxyAPI 只写出 10KB 就失败）。
+          # 顺序：清崩溃残留 → 判余量 → 不足直接退出，绝不产出半截包覆盖云端好包。
+          # 判据用 ctime 而非 mtime：rsync -a 会把源目录旧 mtime 回填进 stage，mmin 会误杀自己。
+          archive_space_guard() {
+            local src="${1:-}" min_gb="${2:-8}" src_gb=0 need_gb avail_gb
+            find /tmp -maxdepth 1 -name '*-archive-stage.*' -cmin +360 -print0 2>/dev/null \
+              | xargs -0 -r sudo rm -rf 2>/dev/null || true
+            find /tmp -maxdepth 1 \( -name '*-periodic.tar.gz' -o -name '*-final.tar.gz' \) -cmin +90 -delete 2>/dev/null || true
+            if [ -n "$src" ] && [ -d "$src" ]; then
+              _kb=$(du -sk "$src" 2>/dev/null | cut -f1)
+              case "${_kb:-}" in ''|*[!0-9]*) _kb=$(sudo du -sk "$src" 2>/dev/null | cut -f1) ;; esac
+              case "${_kb:-}" in ''|*[!0-9]*) _kb=0 ;; esac
+              src_gb=$(( _kb / 1048576 ))
+            fi
+            need_gb=$(( src_gb + src_gb / 10 + 2 ))
+            [ "$need_gb" -lt "$min_gb" ] && need_gb="$min_gb"
+            avail_gb=$(( $(df --output=avail -k /tmp | tail -1) / 1048576 ))
+            if [ "$avail_gb" -lt "$need_gb" ]; then
+              echo "archive_no_space avail=${avail_gb}G need=${need_gb}G src=${src:-unknown}" >&2
+              return 1
+            fi
+            echo "archive_space_ok avail=${avail_gb}G need=${need_gb}G src=${src:-unknown}" >&2
+          }
+
 
           # rss-to-telegram 数据归档（2026-10-06 新增）：
           # 该包原先**只在 job 收尾打一次**（Final Archive 步骤，if: always()）。
@@ -4306,6 +4551,7 @@ jobs:
           exit 4
           fi
 
+          archive_space_guard "$SRC_ROOT" 8 || exit 1
           sudo nice -n 19 ionice -c3 tar -C "$STAGE_DIR" -czf "$OUTPUT_TAR" .
           sudo chmod 644 "$OUTPUT_TAR" 2>/dev/null || true
           # 2026-11-11：把属主交还 runner —— sudo 产出的包在 /tmp（带 sticky 位）下
@@ -4337,6 +4583,46 @@ jobs:
           cat > /tmp/create-omc-archive.sh <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
+          # ── 全局串行锁（2026-12-16）──────────────────────────────────────
+          # 8 个归档共用同一块根分区余量（≈30G）。此前只有 per-object 锁，
+          # openclaw（源树 6.5G+ stage）与 AI 后端包可同时 stage，把对方挤到
+          # ENOSPC —— 2026-12-16 22:55 CLIProxyAPI 归档 "gzip: stdout: No space"
+          # 即此形态。统一在脚本入口自锁：同一时刻只允许一个归档脚本跑。
+          # OC_ARCHIVE_LOCKED 防递归；等锁超时输出 archive_lock_busy，不静默挂起。
+          if [ -z "${OC_ARCHIVE_LOCKED:-}" ]; then
+            export OC_ARCHIVE_LOCKED=1
+            _oc_lock_rc=0
+            flock -w 600 -E 200 /tmp/oc-archive-global.lock bash "$0" "$@" || _oc_lock_rc=$?
+            [ "$_oc_lock_rc" -eq 200 ] && echo "archive_lock_busy" >&2
+            exit "$_oc_lock_rc"
+          fi
+
+          # ── 空间闸门（2026-12-16）────────────────────────────────────────
+          # 峰值 = 源树 + staging 副本 + 压缩包；根盘只有 ~30G 浮动，必须先算再打，
+          # 否则打到一半 ENOSPC（当天 CLIProxyAPI 只写出 10KB 就失败）。
+          # 顺序：清崩溃残留 → 判余量 → 不足直接退出，绝不产出半截包覆盖云端好包。
+          # 判据用 ctime 而非 mtime：rsync -a 会把源目录旧 mtime 回填进 stage，mmin 会误杀自己。
+          archive_space_guard() {
+            local src="${1:-}" min_gb="${2:-8}" src_gb=0 need_gb avail_gb
+            find /tmp -maxdepth 1 -name '*-archive-stage.*' -cmin +360 -print0 2>/dev/null \
+              | xargs -0 -r sudo rm -rf 2>/dev/null || true
+            find /tmp -maxdepth 1 \( -name '*-periodic.tar.gz' -o -name '*-final.tar.gz' \) -cmin +90 -delete 2>/dev/null || true
+            if [ -n "$src" ] && [ -d "$src" ]; then
+              _kb=$(du -sk "$src" 2>/dev/null | cut -f1)
+              case "${_kb:-}" in ''|*[!0-9]*) _kb=$(sudo du -sk "$src" 2>/dev/null | cut -f1) ;; esac
+              case "${_kb:-}" in ''|*[!0-9]*) _kb=0 ;; esac
+              src_gb=$(( _kb / 1048576 ))
+            fi
+            need_gb=$(( src_gb + src_gb / 10 + 2 ))
+            [ "$need_gb" -lt "$min_gb" ] && need_gb="$min_gb"
+            avail_gb=$(( $(df --output=avail -k /tmp | tail -1) / 1048576 ))
+            if [ "$avail_gb" -lt "$need_gb" ]; then
+              echo "archive_no_space avail=${avail_gb}G need=${need_gb}G src=${src:-unknown}" >&2
+              return 1
+            fi
+            echo "archive_space_ok avail=${avail_gb}G need=${need_gb}G src=${src:-unknown}" >&2
+          }
+
 
           OUTPUT_TAR="${1:-}"
           [ -n "$OUTPUT_TAR" ] || { echo "Usage: $0 /path/to/output.tar.gz" >&2; exit 2; }
@@ -4397,6 +4683,7 @@ jobs:
             exit 4
           fi
 
+          archive_space_guard "" 8 || exit 1
           sudo tar -C "$STAGE_DIR" -czf "$OUTPUT_TAR" ./oh-my-cpa.db
           sudo chmod 644 "$OUTPUT_TAR" 2>/dev/null || true
           # sudo 产出包在 /tmp（sticky）下 runner 删不掉，源头归还属主
@@ -4421,6 +4708,46 @@ jobs:
           cat > /tmp/create-zcode2api-data-archive.sh <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
+          # ── 全局串行锁（2026-12-16）──────────────────────────────────────
+          # 8 个归档共用同一块根分区余量（≈30G）。此前只有 per-object 锁，
+          # openclaw（源树 6.5G+ stage）与 AI 后端包可同时 stage，把对方挤到
+          # ENOSPC —— 2026-12-16 22:55 CLIProxyAPI 归档 "gzip: stdout: No space"
+          # 即此形态。统一在脚本入口自锁：同一时刻只允许一个归档脚本跑。
+          # OC_ARCHIVE_LOCKED 防递归；等锁超时输出 archive_lock_busy，不静默挂起。
+          if [ -z "${OC_ARCHIVE_LOCKED:-}" ]; then
+            export OC_ARCHIVE_LOCKED=1
+            _oc_lock_rc=0
+            flock -w 600 -E 200 /tmp/oc-archive-global.lock bash "$0" "$@" || _oc_lock_rc=$?
+            [ "$_oc_lock_rc" -eq 200 ] && echo "archive_lock_busy" >&2
+            exit "$_oc_lock_rc"
+          fi
+
+          # ── 空间闸门（2026-12-16）────────────────────────────────────────
+          # 峰值 = 源树 + staging 副本 + 压缩包；根盘只有 ~30G 浮动，必须先算再打，
+          # 否则打到一半 ENOSPC（当天 CLIProxyAPI 只写出 10KB 就失败）。
+          # 顺序：清崩溃残留 → 判余量 → 不足直接退出，绝不产出半截包覆盖云端好包。
+          # 判据用 ctime 而非 mtime：rsync -a 会把源目录旧 mtime 回填进 stage，mmin 会误杀自己。
+          archive_space_guard() {
+            local src="${1:-}" min_gb="${2:-8}" src_gb=0 need_gb avail_gb
+            find /tmp -maxdepth 1 -name '*-archive-stage.*' -cmin +360 -print0 2>/dev/null \
+              | xargs -0 -r sudo rm -rf 2>/dev/null || true
+            find /tmp -maxdepth 1 \( -name '*-periodic.tar.gz' -o -name '*-final.tar.gz' \) -cmin +90 -delete 2>/dev/null || true
+            if [ -n "$src" ] && [ -d "$src" ]; then
+              _kb=$(du -sk "$src" 2>/dev/null | cut -f1)
+              case "${_kb:-}" in ''|*[!0-9]*) _kb=$(sudo du -sk "$src" 2>/dev/null | cut -f1) ;; esac
+              case "${_kb:-}" in ''|*[!0-9]*) _kb=0 ;; esac
+              src_gb=$(( _kb / 1048576 ))
+            fi
+            need_gb=$(( src_gb + src_gb / 10 + 2 ))
+            [ "$need_gb" -lt "$min_gb" ] && need_gb="$min_gb"
+            avail_gb=$(( $(df --output=avail -k /tmp | tail -1) / 1048576 ))
+            if [ "$avail_gb" -lt "$need_gb" ]; then
+              echo "archive_no_space avail=${avail_gb}G need=${need_gb}G src=${src:-unknown}" >&2
+              return 1
+            fi
+            echo "archive_space_ok avail=${avail_gb}G need=${need_gb}G src=${src:-unknown}" >&2
+          }
+
 
           # zcode2api 数据快照归档（2026-10-06 新增）：与 rsstt 同一类问题 ——
           # 原先只在 Final Archive 打一次，cancel / 强杀即整轮跳过。实测云端
@@ -4514,6 +4841,7 @@ jobs:
 
           # 包内布局与 Final Archive 段完全一致（解包即得 .env + data/），
           # 两侧互相 restores 无差异
+          archive_space_guard "$SRC_ROOT" 8 || exit 1
           nice -n 19 ionice -c3 tar -C "$STAGE_DIR" -czf "$OUTPUT_TAR" .env data
 
           actual_size=$(stat -c%s "$OUTPUT_TAR" 2>/dev/null || echo 0)
@@ -5186,7 +5514,14 @@ jobs:
                 send_telegram_alert "$AI_LABEL" "归档跳过 · 退出码 $rc" "本地部署/数据目录缺失 · 通常表示网关容器启动步骤被跳过或失败" "${ai_archive_output:-AI 本地部署/数据目录缺失}"
               else
                 echo "[$(date '+%F %T')] ⚠️ ${AI_LABEL} archive failed in periodic archive (rc=$rc): ${ai_archive_output}"
-                send_telegram_alert "${AI_LABEL}.tar.gz" "归档失败 · 退出码 $rc" "归档脚本执行失败，详见原始输出" "${ai_archive_output:-归档脚本无输出}"
+                case "$ai_archive_output" in
+                  *archive_no_space*)
+                    send_telegram_alert "${AI_LABEL}.tar.gz" "归档跳过 · 磁盘空间不足" "根分区可用空间低于归档所需峰值，未产出包、云端旧包未覆盖" "${ai_archive_output}" ;;
+                  *archive_lock_busy*)
+                    send_telegram_alert "${AI_LABEL}.tar.gz" "归档跳过 · 全局锁忙" "另一个归档脚本正在运行（10 分钟未释放），本轮跳过" "${ai_archive_output}" ;;
+                  *)
+                    send_telegram_alert "${AI_LABEL}.tar.gz" "归档失败 · 退出码 $rc" "归档脚本执行失败，详见原始输出" "${ai_archive_output:-归档脚本无输出}" ;;
+                esac
               fi
             fi
 
