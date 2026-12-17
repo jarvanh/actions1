@@ -14,6 +14,7 @@ setup_case() { # $1=dir
   cat > "$T/bin/rclone" <<'EOS'
 #!/bin/bash
 case "$1" in
+  copyto) echo "copyto $2 $3" >> "${RCLONE_LOG:-/dev/null}"; exit 0 ;;
   cat)    exit 1 ;;
   rcat)   cat >/dev/null 2>&1; exit 0 ;;
   copyto) exit 0 ;;
@@ -60,7 +61,7 @@ EOS
 }
 
 run_case() { # $1=dir
-  ( cd "$1" && PATH="$1/bin:$PATH" GITHUB_WORKSPACE="$1/gw" GITHUB_RUN_ID=999 \
+  ( cd "$1" && PATH="$1/bin:$PATH" RCLONE_LOG="$1/rclone.log" GITHUB_WORKSPACE="$1/gw" GITHUB_RUN_ID=999 \
       HANDOFF_RSYNC_PORT=8730 bash "$1/ai-archives.sh" >/dev/null 2>&1 )
   echo "  rc=$? backend.rc=$(cat "$1/payload/backend.rc" 2>/dev/null || echo MISSING)" \
        "rsstt.rc=$(cat "$1/payload/rsstt.rc" 2>/dev/null || echo MISSING)" \
@@ -73,6 +74,7 @@ setup_case /tmp/handoff-test/A; run_case /tmp/handoff-test/A
 [ "$(cat /tmp/handoff-test/A/payload/backend.rc)" = 0 ] && ok "backend.rc=0 不被 z2a 拖累" || ng "backend.rc 应为 0"
 [ "$(cat /tmp/handoff-test/A/payload/z2a.rc)" = 1 ] && ok "z2a.rc=1 如实记录" || ng "z2a.rc 应为 1"
 [ -f /tmp/handoff-test/A/archives.ok ] && ok "旁路失败仍写 ai.json marker" || ng "marker 应已写"
+grep -q "ai-gateway/cliproxyapi.tar.gz" /tmp/handoff-test/A/rclone.log && ok "cliproxyapi early 投递权威路径" || ng "cliproxyapi 未投到 ai-gateway/"
 grep -q "旁路数据未直传就绪" /tmp/handoff-test/A/archives.log && ok "解耦告警已记录" || ng "缺少解耦告警"
 grep -q "z2a\|archive_upload" /tmp/handoff-test/A/archives.log && ok "打包错误已留证" || ng "缺少打包日志"
 
