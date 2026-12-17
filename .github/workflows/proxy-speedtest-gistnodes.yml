@@ -219,8 +219,10 @@ jobs:
           # 新流程改为在 Sub-Store 容器内由 http-meta 对去重后全部节点测活；
           # 几千节点的 POST /start 超 1mb 会 "request entity too large" 被静默跳过，
           # 抬到 20mb 后由下面的就绪探测断言这一行确实生效。
+          # 9876 给脚本做预检：把节点真实装进内核，摘掉会让整份配置加载失败的节点
           docker run -d --name sub-store \
             -p 127.0.0.1:3000:3000 \
+            -p 127.0.0.1:9876:9876 \
             -e SUB_STORE_BODY_JSON_LIMIT=16mb \
             -e BODY_JSON_LIMIT=20mb \
             -e SUB_STORE_FRONTEND_BACKEND_PATH=/ \

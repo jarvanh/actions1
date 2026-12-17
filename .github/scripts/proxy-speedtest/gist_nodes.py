@@ -182,6 +182,7 @@ import os
 import pathlib
 import random
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -226,6 +227,10 @@ DEFAULT_QUERIES = 'ss://,vless://,vmess://,trojan://,hysteria2://,tuic://'
 # 404 `Cannot GET /api/subs` —— 2026-09-14 run 34831792493 就栽在这（那是抓取段收口修好
 # 之后，这条链路**第一次**真正走到 Sub-Store 段）。
 DEFAULT_SUB_STORE = 'http://127.0.0.1:3000'
+# 容器内 http-meta 的 HTTP 服务：预检用它装载内核，判断整份配置能不能被 mihomo 接受。
+# workflow 把 9876 发布到宿主机回环（-p 127.0.0.1:9876:9876），脚本才能从 host 侧直连。
+DEFAULT_HTTP_META = 'http://127.0.0.1:9876'
+DEFAULT_SS_CONTAINER = 'sub-store'
 # 单次调用超时。**刻意保持 300 不动**：我们没有任何一次真实的 Sub-Store 分段耗时
 # （这条链路至今没跑完整过），压小它只是把「合法但慢」的取回误杀成失败，而「一次调用
 # 最多能拖多久」这个上界已经由下面的阶段预算兜住了。留着大值反而更好：取回的解析工作
@@ -479,6 +484,139 @@ def ss_download(base, collection, target, timeout):
     if status != 200:
         raise SubStoreError(f'产出 {collection} ({target}) 失败：HTTP {status} {body[:300]}')
     return body
+
+
+def _docker_exec(args, timeout=10):
+    """在 Sub-Store 容器里执行命令（只用于读 http-meta 的内核日志与端口）。
+
+    失败一律返回空串：预检是增益项，读不到就降级，绝不能因为它把整轮拖垮。
+    """
+    try:
+        r = subprocess.run(['docker', 'exec', DEFAULT_SS_CONTAINER] + args,
+                           capture_output=True, text=True, timeout=timeout)
+        return r.stdout
+    except Exception:
+        return ''
+
+
+def meta_http(path, payload=None, timeout=15):
+    """调容器内 http-meta 的管理接口（/start /stop）。"""
+    url = DEFAULT_HTTP_META.rstrip('/') + path
+    data = json.dumps(payload).encode('utf-8') if payload is not None else None
+    headers = {'Content-Type': 'application/json'} if data is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers,
+                                 method='POST' if data is not None else 'GET')
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode('utf-8', 'ignore')
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode('utf-8', 'ignore')
+
+
+def meta_reachable():
+    try:
+        meta_http('/', timeout=3)
+        return True
+    except Exception:
+        return False
+
+
+def _meta_log_path(pid):
+    """按 pid 找这次 /start 对应的内核日志，避免读到上一个实例的日志。"""
+    out = _docker_exec(['cat', '/tmp/http-meta.json'])
+    try:
+        inst = (json.loads(out).get('instances') or {}).get(str(pid)) or {}
+    except Exception:
+        return ''
+    return inst.get('log') or ''
+
+
+def _meta_fatal_index(pid):
+    """读本次内核日志里的 fatal 行，返回 (代理下标, 原因) 或 None。
+
+    mihomo 的报错形如 `Parse config error: proxy 3482: '' has unset fields: port`，
+    下标就是本次 /start 数组里的位置——因此可以精确摘掉坏节点、不用二分。
+    """
+    log = _meta_log_path(pid)
+    if not log:
+        return None
+    out = _docker_exec(['tail', '-3', log])
+    for line in reversed(out.splitlines()):
+        if 'level=fatal' not in line:
+            continue
+        m = re.search(r'Parse config error: proxy (\d+): (.*?)"?$', line)
+        if m:
+            return int(m.group(1)), m.group(2)[:160]
+        return None
+    return None
+
+
+def _meta_ports_listening(ports):
+    if not ports:
+        return False
+    out = _docker_exec(['sh', '-c', 'netstat -lnt 2>/dev/null'])
+    return any(f':{p} ' in out for p in ports[:3])
+
+
+def preflight_nodes(nodes, env, max_drops=60):
+    """用容器内 http-meta 把节点集真实装载一遍，摘掉会让整份配置加载失败的节点。
+
+    为什么必须做：mihomo 对配置是「全有或全无」。一个缺 port/cipher 或非法
+    cipher/key 的残片，就让内核一个端口都不监听，后续测活/测速全部 `connection
+    refused`，最终产出 0（2026-12-17 事故）。形状清洗（_sanitize_operator）只能挡住
+    已知类型，这里用真内核做最终判据，任何类型的坏节点都能定位。
+
+    返回 (clean, dropped, status)。基础设施问题（9876 没开、读不到日志）一律原样返回，
+    由调用方降级——绝不因为预检自身故障误删节点。
+    """
+    dropped = []
+    if not nodes:
+        return nodes, dropped, 'empty'
+    if env_str(env, 'GIST_NODES_PREFLIGHT', '1').lower() in ('0', 'false', 'no'):
+        return nodes, dropped, 'disabled'
+    if not meta_reachable():
+        return nodes, dropped, 'unreachable'
+    for _ in range(max_drops):
+        try:
+            status, body = meta_http('/start', {'proxies': nodes, 'timeout': 120000}, timeout=60)
+        except Exception as e:
+            return nodes, dropped, f'start-failed: {e}'
+        if status != 200:
+            return nodes, dropped, f'start-http-{status}'
+        try:
+            info = json.loads(body)
+        except Exception:
+            return nodes, dropped, 'bad-start-response'
+        pid = info.get('pid')
+        ports = info.get('ports') or []
+        if not pid or not ports:
+            return nodes, dropped, 'start-rejected'
+        fatal = None
+        listen = False
+        for _ in range(32):
+            time.sleep(0.25)
+            fatal = _meta_fatal_index(pid)
+            if fatal:
+                break
+            if _meta_ports_listening(ports):
+                listen = True
+                break
+        try:
+            meta_http('/stop', {'pid': [pid]}, timeout=10)
+        except Exception:
+            pass
+        if fatal:
+            idx, msg = fatal
+            if not (0 <= idx < len(nodes)):
+                return nodes, dropped, 'fatal-index-out-of-range'
+            dropped.append({'index': idx, 'reason': msg})
+            log_progress('gist_nodes_preflight_drop', index=idx, reason=msg)
+            nodes.pop(idx)
+            continue
+        if listen:
+            return nodes, dropped, 'ok'
+        return nodes, dropped, 'no-fatal-no-listen'
+    return nodes, dropped, 'max-drops'
 
 
 def strip_nonprintable(text):
@@ -1020,7 +1158,7 @@ def _exclude_cf_operator(v4_cidrs, v6_cidrs):
     return {'type': 'Script Operator', 'args': {'mode': 'script', 'content': content}}
 
 
-def build_process(max_nodes, cf_v4, cf_v6, env_speed_on=True):
+def build_process(max_nodes, cf_v4, cf_v6, env_speed_on=True, with_links=True):
     """清理 / 剔除不要的节点 / 去重 / 限量，全部用 Sub-Store 内置算子
     （名字即 process 里的 type）。
 
@@ -1069,19 +1207,20 @@ def build_process(max_nodes, cf_v4, cf_v6, env_speed_on=True):
     # 注意 http-meta 的 body 上限由容器 env BODY_JSON_LIMIT 控制（默认 1mb），几千节点
     # 会 "request entity too large" 整段被跳过，workflow 的 docker run 已设 20mb。
     # 探活目标与 status 与线上 sub-store 订阅保持一致，便于对照。
-    process.append({
-        'type': 'Script Operator',
-        'args': {
-            'mode': 'link',
-            'content': ('https://raw.githubusercontent.com/xream/scripts/main/surge/modules/'
-                        'sub-store-scripts/check/http_meta_availability.js'
-                        '#concurrency=200&http_meta_host=127.0.0.1&http_meta_port=9876'
-                        '&http_meta_protocol=http&http_meta_proxy_timeout=10000'
-                        '&http_meta_start_delay=3000&keep_incompatible=false&retries=2'
-                        '&retry_delay=1000&show_latency=true&status=204&timeout=3000'
-                        '&url=http%3A%2F%2Fconnectivitycheck.platform.hicloud.com%2Fgenerate_204'),
-        },
-    })
+    if with_links:
+        process.append({
+            'type': 'Script Operator',
+            'args': {
+                'mode': 'link',
+                'content': ('https://raw.githubusercontent.com/xream/scripts/main/surge/modules/'
+                            'sub-store-scripts/check/http_meta_availability.js'
+                            '#concurrency=200&http_meta_host=127.0.0.1&http_meta_port=9876'
+                            '&http_meta_protocol=http&http_meta_proxy_timeout=10000'
+                            '&http_meta_start_delay=3000&keep_incompatible=false&retries=2'
+                            '&retry_delay=1000&show_latency=true&status=204&timeout=3000'
+                            '&url=http%3A%2F%2Fconnectivitycheck.platform.hicloud.com%2Fgenerate_204'),
+            },
+        })
     if max_nodes > 0:
         # 限量为什么必须有：下游 mihomo 的 provider 配的是非 lazy 健康检查，订阅里有
         # 多少节点就在启动时探多少个。gist 抓来的聚合列表去重后常有几千个，会让每轮
@@ -1103,18 +1242,19 @@ def build_process(max_nodes, cf_v4, cf_v6, env_speed_on=True):
     # 相对排序/剔除明显慢节点，不代表国内体验。
     # 用开关 GIST_NODES_SPEED（默认 1）控制，便于出问题时快速退回「只测活不测速」。
     if env_speed_on:
-        process.append({
-            'type': 'Script Operator',
-            'args': {
-                'mode': 'link',
-                'content': ('https://raw.githubusercontent.com/xream/scripts/main/surge/modules/'
-                            'sub-store-scripts/check/http_meta_speed.js'
-                            '#size=5&concurrency=50&timeout=10000&retries=1&show_speed=true'
-                            '&http_meta_host=127.0.0.1&http_meta_port=9876'
-                            '&http_meta_protocol=http&http_meta_proxy_timeout=10000'
-                            '&http_meta_start_delay=3000&keep_incompatible=true'),
-            },
-        })
+        if with_links:
+            process.append({
+                'type': 'Script Operator',
+                'args': {
+                    'mode': 'link',
+                    'content': ('https://raw.githubusercontent.com/xream/scripts/main/surge/modules/'
+                                'sub-store-scripts/check/http_meta_speed.js'
+                                '#size=5&concurrency=50&timeout=10000&retries=1&show_speed=true'
+                                '&http_meta_host=127.0.0.1&http_meta_port=9876'
+                                '&http_meta_protocol=http&http_meta_proxy_timeout=10000'
+                                '&http_meta_start_delay=3000&keep_incompatible=true'),
+                },
+            })
     return process
 
 
@@ -1591,19 +1731,76 @@ def main():
     # 测速开关（默认开）：GIST_NODES_SPEED=0 可退回「只测活不测速」。
     env_speed_on = env_str(env, 'GIST_NODES_SPEED', '1').lower() not in ('0', 'false', 'no')
     process = build_process(max_nodes, cf_v4, cf_v6, env_speed_on=env_speed_on)
+
+    # 预检（2026-12-17 事故修复）：先把「去重集」真实装进 http-meta 内核一遍，摘掉会让
+    # mihomo 整份配置加载失败的节点，再交给带测活/测速的主组合。否则一个坏节点就让内核
+    # 一个端口都不监听，测活全部 connection refused、产出 0。
+    preflight_report = None
+    main_subnames = subnames
+    if env_str(env, 'GIST_NODES_PREFLIGHT', '1').lower() not in ('0', 'false', 'no'):
+        try:
+            dedupe_process = build_process(max_nodes, cf_v4, cf_v6,
+                                           env_speed_on=env_speed_on, with_links=False)
+            ss_create_collection(ss_base, f'{collection}-dedupe', subnames, dedupe_process,
+                                 ss_call_timeout('建去重集（预检用）'))
+            dedupe_json = ss_download(ss_base, f'{collection}-dedupe', 'JSON',
+                                      ss_call_timeout('取回去重集'))
+            nodes = json.loads(dedupe_json or '[]')
+            before = len(nodes)
+            clean, dropped, pf_status = preflight_nodes(nodes, env)
+            preflight_report = {'deduped': before, 'dropped': len(dropped),
+                                'status': pf_status, 'dropped_items': dropped[:20]}
+            log_progress('gist_nodes_preflight', deduped=before,
+                         dropped=len(dropped), status=pf_status)
+            if clean and len(clean) < before:
+                clean_text = yaml.safe_dump({'proxies': clean}, allow_unicode=True,
+                                            sort_keys=False)
+                ss_create_sub(ss_base, f'{collection}-clean', clean_text, ss_timeout)
+                main_subnames = [f'{collection}-clean']
+                log_progress('gist_nodes_preflight_cleaned', nodes=len(clean),
+                             sub=f'{collection}-clean')
+        except SubStoreError as e:
+            log_progress('gist_nodes_preflight_failed', error=str(e)[:200])
+        except Exception as e:
+            log_progress('gist_nodes_preflight_failed',
+                         error=f'{type(e).__name__}: {e}'[:200])
+
+    yaml_text = ''
+    raw_json = '[]'
+    download_error = ''
+    fallback_used = False
+
+    def produce_collection(subs, name):
+        ss_create_collection(ss_base, name, subs, process, ss_call_timeout(f'建 {name}'))
+        return ss_download(ss_base, name, 'ClashMeta', ss_call_timeout(f'取回 {name}'))
+
     try:
         # 参照组：同样的订阅但不带去重，用来给出「解析后 N → 去重后 M」这个可核对的口径。
         # Sub-Store 对未知算子只记日志、不报错，没有这个参照组就无从判断去重是否真生效。
         ss_create_collection(ss_base, f'{collection}-raw', subnames, [],
                              ss_call_timeout('建 -raw 参照组'))
-        ss_create_collection(ss_base, collection, subnames, process,
-                             ss_call_timeout('建主组合'))
-        yaml_text = ss_download(ss_base, collection, 'ClashMeta',
-                                ss_call_timeout('取回 ClashMeta YAML'))
+        yaml_text = produce_collection(main_subnames, collection)
         raw_json = ss_download(ss_base, f'{collection}-raw', 'JSON',
                                ss_call_timeout('取回参照组 JSON'))
     except SubStoreError as e:
-        fail(str(e))
+        download_error = str(e)
+        log_progress('gist_nodes_main_failed', error=download_error[:200])
+
+    def carryover_fallback(suffix):
+        name = f'{collection}-fallback{suffix}'
+        text = produce_collection([subnames[0]], name)
+        log_progress('gist_nodes_fallback_carryover', collection=name)
+        return text
+
+    can_fallback = bool(carryover) and bool(subnames) and subnames[0] == f'{collection}-000'
+    if not yaml_text and can_fallback:
+        try:
+            yaml_text = carryover_fallback('')
+            fallback_used = True
+        except SubStoreError as e:
+            fail(f'{download_error or "主组合无产出"}；carryover 回退也失败：{e}')
+    elif not yaml_text:
+        fail(download_error or 'Sub-Store 主组合没有产出')
 
     ss_elapsed = round(time.monotonic() - ss_started, 1)
     log_progress('gist_nodes_substore_phase', elapsed=ss_elapsed, budget=ss_budget,
@@ -1625,7 +1822,17 @@ def main():
     except Exception as e:
         fail(f'Sub-Store 产出的 YAML 解析失败：{e}')
     if not proxies:
-        fail('Sub-Store 产出的订阅里一个节点都没有')
+        if can_fallback and not fallback_used:
+            try:
+                yaml_text = carryover_fallback('-only')
+                fallback_used = True
+                yaml_text, _ = strip_nonprintable(yaml_text)
+                proxies = (yaml.safe_load(yaml_text) or {}).get('proxies') or []
+                log_progress('gist_nodes_fallback_used', nodes=len(proxies))
+            except Exception as e:
+                log_progress('gist_nodes_fallback_failed', error=str(e)[:200])
+        if not proxies:
+            fail('Sub-Store 产出的订阅里一个节点都没有')
     # 原样留一份：过滤后的 YAML 若被判「不该动」就要回退到它，而 `yaml.safe_dump`
     # 与原文本不可能逐字相同（注释、引号风格、键序都变了）。见下面 `proxies is all_proxies`。
     all_proxies = proxies
@@ -1721,6 +1928,7 @@ def main():
         'node_count': len(proxies),
         'alive_filter': alive_report,
         'trial_load': trial_report,
+        'preflight': preflight_report,
     }, ensure_ascii=False, indent=2), encoding='utf-8')
 
     sub_url = ''
