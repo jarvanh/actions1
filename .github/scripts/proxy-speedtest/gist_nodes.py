@@ -875,6 +875,50 @@ def collect_all(candidates, token, timeout, max_file_bytes, workers):
 # ---------------------------------------------------------------------------
 # Sub-Store 处理链
 # ---------------------------------------------------------------------------
+def _sanitize_operator():
+    """丢掉字段残缺、会让 http-meta/mihomo 内核整份配置加载失败的节点。
+
+    为什么必须放在链路最前（2026-12-17 事故）：Sub-Store 的测活/测速是把**整批节点**
+    交给一个 http-meta 内核，而 mihomo 对配置是「全有或全无」——一个缺 port/cipher 的
+    垃圾节点就让内核对所有端口拒绝连接，测活结果全灭，最终产出 0 个节点。
+    实测来源：`ss://` 里塞 vmess base64 JSON 的坏订阅，被 Sub-Store 解析成
+    `server="forwardv2ray", "port": 443...`、`cipher="{\"add\""` 之类的残片。
+
+    只做「形状」校验，不猜协议细节：type/server/port 必须齐全，server 只允许主机名/IP
+    字符集，凭据字段非空且不含空白/引号/反斜杠，ss/ssr 的 cipher 只允许方法名字符集。
+    真实节点不会因此被误删，残片一定过不了。
+    """
+    return {
+        'type': 'Script Operator',
+        'args': {'mode': 'script', 'content':
+                 'function operator(proxies) {\n'
+                 '  var hostRe = /^[A-Za-z0-9._:\\[\\]-]+$/;\n'
+                 '  var tokRe = /^[^\\s"\\\\]+$/;\n'
+                 '  var need = { ss: ["cipher", "password"], ssr: ["cipher", "password"],\n'
+                 '               vmess: ["uuid"], vless: ["uuid"], trojan: ["password"],\n'
+                 '               snell: ["psk"], wireguard: ["private-key"] };\n'
+                 '  return (Array.isArray(proxies) ? proxies : []).filter(function (p) {\n'
+                 '    if (!p || typeof p !== "object") return false;\n'
+                 '    var type = String(p.type || "").toLowerCase();\n'
+                 '    var server = String(p.server == null ? "" : p.server).trim();\n'
+                 '    var port = parseInt(String(p.port == null ? "" : p.port).trim(), 10);\n'
+                 '    if (!type || !hostRe.test(server) || !(port > 0 && port < 65536)) return false;\n'
+                 '    var req = need[type];\n'
+                 '    if (req) {\n'
+                 '      for (var i = 0; i < req.length; i++) {\n'
+                 '        var v = String(p[req[i]] == null ? "" : p[req[i]]).trim();\n'
+                 '        if (!v || !tokRe.test(v)) return false;\n'
+                 '      }\n'
+                 '    }\n'
+                 '    if (type === "ss" || type === "ssr") {\n'
+                 '      var c = String(p.cipher == null ? "" : p.cipher).trim();\n'
+                 '      if (!/^[A-Za-z0-9._-]+$/.test(c)) return false;\n'
+                 '    }\n'
+                 '    return true;\n'
+                 '  });\n'
+                 '}' }}
+
+
 def _exclude_types_operator():
     """剔掉 EXCLUDE_NODE_TYPES 里的协议（明文 http / socks5）。
 
@@ -990,6 +1034,8 @@ def build_process(max_nodes, cf_v4, cf_v6, env_speed_on=True):
     cf_v4 / cf_v6 是 CF 段表，由调用方实时拉取后传入（见 fetch_cf_cidrs）。
     """
     process = [
+        # 先清残片：缺 port/cipher 的垃圾节点会让 http-meta 内核整份配置加载失败
+        _sanitize_operator(),
         # 先剥掉上一轮留下的标记：carryover 会把上一轮的 providers.yaml 当源重新投喂，
         # 而那个文件里的名字已带 `[NN M]`（测速）与 `[NNN]`（延迟）前缀。不剥就会每轮再叠
         # 一组（实测 2026-12-16：1160 个节点里 842 个叠了 3 组），且名字不同会让
