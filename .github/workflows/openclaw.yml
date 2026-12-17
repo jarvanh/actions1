@@ -481,6 +481,17 @@ jobs:
           rc=$?
           if [ "$rc" -eq 0 ] && [ -s "$P/${NAME}.tar.gz.part" ]; then
             mv "$P/${NAME}.tar.gz.part" "$P/${NAME}.tar.gz"
+            # 2026-12-17: 存在 manifest 时必须 sha 一致，否则视为失败（回落同步下载）
+            _mf="${_src%.tar.gz}.manifest.json"
+            if rclone cat "$_mf" > "$P/${KEY}-manifest.json" 2>/dev/null; then
+              _want=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("sha256",""))' "$P/${KEY}-manifest.json" 2>/dev/null || true)
+              _got=$(sha256sum "$P/${NAME}.tar.gz" 2>/dev/null | awk '{print $1}')
+              if [ -n "${_want:-}" ] && [ "${_want}" != "${_got}" ]; then
+                echo "manifest sha mismatch for ${NAME}: want=${_want} got=${_got}" >&2
+                rm -f "$P/${NAME}.tar.gz"
+                rc=7
+              fi
+            fi
             # 2026-11-07（主人拍板）：每次部署拉最新版，预取已固定拉 :latest；
             # 不再从归档 compose 解析旧 pin tag 写 omniroute-image.txt（已废弃）。
           else
@@ -494,7 +505,7 @@ jobs:
           # fetch_via_prefetch 会无条件收货这份 ≤20min 前的周期包，绕过「等旧轮最终
           # 归档」闸门，把陈旧数据当新鲜用（零丢失破口）。继任轮的 OmniRoute 数据
           # 统一由 gate 放行后的同步恢复路径取旧轮死线后的最终归档。
-          _pf_list="OmniRoute"
+          _pf_list="OmniRoute CliRelay CLIProxyAPI"
           [ -n "${HANDOFF_OF:-}" ] && _pf_list=""
           for _pf_name in ${_pf_list}; do
             _pf_key="$(printf '%s' "$_pf_name" | tr 'A-Z' 'a-z')"
@@ -5499,6 +5510,18 @@ jobs:
               ai_upload_output=""
               if ai_upload_output=$(nice -n 19 ionice -c3 timeout 30m rclone copyto "$AI_ARCHIVE_TAR" "$AI_ARCHIVE_DEST" 2>&1); then
                 echo "[$(date '+%F %T')] ${AI_LABEL} upload ok"
+                # 2026-12-17: 写 manifest（提交记录；失败不阻断归档）
+                _ai_mf="${AI_ARCHIVE_DEST%.tar.gz}.manifest.json"
+                _ai_sha=$(sha256sum "$AI_ARCHIVE_TAR" 2>/dev/null | awk '{print $1}')
+                _ai_size=$(stat -c%s "$AI_ARCHIVE_TAR" 2>/dev/null || echo 0)
+                if [ -n "${_ai_sha:-}" ] && [ "${_ai_size:-0}" -gt 0 ]; then
+                  _ai_tmp_mf=$(mktemp)
+                  printf '{"schema":1,"name":"%s","path":"%s","size":%s,"sha256":"%s","packed_at":"%s","source":"periodic","required_members":[]}\n' \
+                    "$AI_LABEL" "${AI_ARCHIVE_DEST#*self-hosted/}" "${_ai_size}" "${_ai_sha}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$_ai_tmp_mf"
+                  nice -n 19 ionice -c3 rclone copyto "$_ai_tmp_mf" "$_ai_mf" >/dev/null 2>&1 \
+                    || echo "[$(date '+%F %T')] ⚠️ ${AI_LABEL} manifest 写入失败（不阻断归档）"
+                  rm -f "$_ai_tmp_mf"
+                fi
                 if [ "$AI_SUDO_RM" = "yes" ]; then sudo rm -f "$AI_ARCHIVE_TAR"; else rm -f "$AI_ARCHIVE_TAR"; fi
               else
                 rc=$?
@@ -6282,6 +6305,8 @@ jobs:
               send_archive_alert "$obj" "归档失败" "压缩包小于最小阈值 · 放弃覆盖云端数据" "size=$size min=$min_size output=$tar_path"
               return 1
             fi
+            # 2026-12-17: 删除本地包前先算好 sha（manifest 用）
+            _sha=$(sha256sum "$tar_path" 2>/dev/null | awk '{print $1}')
             # 逐目标上传：任一失败不短路，剩余目标照样尝试；本地包延后统一删除
             for _dest in "$3" "${@:5}"; do
               if out=$(nice -n 19 ionice -c3 rclone copyto "$tar_path" "$_dest" -v --dropbox-chunk-size 128M 2>&1); then
@@ -6295,6 +6320,16 @@ jobs:
             # 包可能由 root 产出（rsstt / CLIProxyAPI 用 sudo tar），普通 rm 会失败
             rm -f "$tar_path" 2>/dev/null || sudo rm -f "$tar_path" 2>/dev/null || true
             if [ "$_failed" = 0 ]; then
+              # 2026-12-17: 写 manifest（唯一完整性凭据；manifest 失败不阻断归档）
+              _mf="${3%.tar.gz}.manifest.json"
+              if [ -n "${_sha:-}" ] && [ "${size:-0}" -gt 0 ]; then
+                _tmp_mf=$(mktemp)
+                printf '{"schema":1,"name":"%s","path":"%s","size":%s,"sha256":"%s","packed_at":"%s","source":"final","required_members":[]}\n' \
+                  "$obj" "${3#*self-hosted/}" "$size" "$_sha" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$_tmp_mf"
+                nice -n 19 ionice -c3 rclone copyto "$_tmp_mf" "$_mf" >/dev/null 2>&1 \
+                  || echo "⚠️ ${obj} manifest 写入失败（不阻断归档）"
+                rm -f "$_tmp_mf"
+              fi
               record_archive_result "$obj" ok "$size"
               return 0
             else
@@ -6588,7 +6623,7 @@ jobs:
                 if [ -f "${CLIRELAY_DIR:-/tmp/local_CliRelay}/docker-compose.yml" ] || [ -f /tmp/local_CliRelay/docker-compose.yml ]; then
                   CLIRELAY_FINAL_TAR="/tmp/CliRelay-final.tar.gz"
                   if clirelay_final_output=$(flock -w 600 -E 200 "$LOCK_AIGW" timeout 40m bash /tmp/create-clirelay-archive.sh "$CLIRELAY_FINAL_TAR" 2>&1); then
-                    upload_final_archive "CliRelay.tar.gz" "$CLIRELAY_FINAL_TAR" "dropbox:self-hosted/ai-gateway/clirelay.tar.gz" "$MIN_SIZE" "dropbox:self-hosted/CliRelay.tar.gz" || true
+                    upload_final_archive "CliRelay.tar.gz" "$CLIRELAY_FINAL_TAR" "dropbox:self-hosted/ai-gateway/clirelay.tar.gz" "$MIN_SIZE" || true
                   else
                     rc=$?
                     echo "⚠️ final CliRelay.tar.gz archive failed (rc=$rc): ${clirelay_final_output}"
@@ -6608,7 +6643,7 @@ jobs:
                 if [ -d /tmp/local_CLIPProxyAPI ]; then
                   CLIPROXYAPI_FINAL_TAR="/tmp/CLIProxyAPI-final.tar.gz"
                   if cliproxyapi_final_output=$(flock -w 600 -E 200 "$LOCK_AIGW" timeout 40m bash /tmp/create-cliproxyapi-archive.sh "$CLIPROXYAPI_FINAL_TAR" 2>&1); then
-                    upload_final_archive "CLIProxyAPI.tar.gz" "$CLIPROXYAPI_FINAL_TAR" "dropbox:self-hosted/ai-gateway/cliproxyapi.tar.gz" "$MIN_SIZE" "dropbox:self-hosted/CLIProxyAPI.tar.gz" || true
+                    upload_final_archive "CLIProxyAPI.tar.gz" "$CLIPROXYAPI_FINAL_TAR" "dropbox:self-hosted/ai-gateway/cliproxyapi.tar.gz" "$MIN_SIZE" || true
                     # OMC 独立归档（2026-12-14 照 rsstt）：独立脚本独立成包独立上传，
                     # 不再内嵌在主脚本/重复实现。rc=3 跳过、rc=4 失败均不覆盖云端好包。
                     if omc_final_output=$(flock -w 600 -E 200 "$LOCK_AIGW" timeout 10m bash /tmp/create-omc-archive.sh /tmp/omc-final.tar.gz 2>&1); then
@@ -6667,7 +6702,7 @@ jobs:
                   fi
                   OMNIROUTE_FINAL_TAR="/tmp/OmniRoute-final.tar.gz"
                   if omniroute_final_output=$(flock -w 600 -E 200 "$LOCK_AIGW" timeout 40m bash /tmp/create-omniroute-archive.sh "$OMNIROUTE_FINAL_TAR" 2>&1); then
-                    upload_final_archive "OmniRoute.tar.gz" "$OMNIROUTE_FINAL_TAR" "dropbox:self-hosted/ai-gateway/omniroute.tar.gz" "$MIN_SIZE" "dropbox:self-hosted/OmniRoute.tar.gz" || true
+                    upload_final_archive "OmniRoute.tar.gz" "$OMNIROUTE_FINAL_TAR" "dropbox:self-hosted/ai-gateway/omniroute.tar.gz" "$MIN_SIZE" || true
                   else
                     rc=$?
                     echo "⚠️ final OmniRoute.tar.gz archive failed (rc=$rc): ${omniroute_final_output}"

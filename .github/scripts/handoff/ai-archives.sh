@@ -200,11 +200,11 @@ archive_upload() { # <脚本> <本地包> <远端对象> <标签> [payload名] [
 case "${ACTIVE_BACKEND:-omniroute}" in
   clirelay)
     archive_upload /tmp/create-clirelay-archive.sh /tmp/CliRelay-early.tar.gz \
-      ${_pfx}/CliRelay.tar.gz CliRelay clirelay.tar.gz backend.package.rc
+      ${_pfx}/ai-gateway/clirelay.tar.gz CliRelay clirelay.tar.gz backend.package.rc
     ;;
   cliproxyapi)
     archive_upload /tmp/create-cliproxyapi-archive.sh /tmp/CLIProxyAPI-early.tar.gz \
-      ${_pfx}/CLIProxyAPI.tar.gz CLIProxyAPI cliproxyapi.tar.gz backend.package.rc
+      ${_pfx}/ai-gateway/cliproxyapi.tar.gz CLIProxyAPI cliproxyapi.tar.gz backend.package.rc
     # oh-my-cpa 数据独立投递（2026-12-14 照 rsstt）：独立脚本独立成包，
     # rc=3（无卷/空库）跳过、rc=4 失败保留云端好包、不拖主包状态。
     # 2026-12-14 明细拆分：独立写 omc-data.rc / .size 状态文件，供收尾阶段

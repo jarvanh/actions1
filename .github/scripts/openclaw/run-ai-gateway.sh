@@ -99,6 +99,10 @@ done
 
 set -euo pipefail
 
+# 2026-12-17: 统一归档 manifest 库（与 restore_* 共用一套 publish/fetch 契约）
+_AL_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/archive-lib.sh"
+if [ -f "$_AL_LIB" ]; then . "$_AL_LIB"; fi
+
 # 2026-10-11 网关迁移：CliRelay（compose 全栈）/ CLIProxyAPI（回退）→ OmniRoute 单后端。
 # 部署形态：/home/runner/omniroute（compose + .env 密钥）+ 命名卷 omniroute_omniroute-data
 # （storage.sqlite：全部渠道/入站 key/combo；server.env：STORAGE_ENCRYPTION_KEY）。
@@ -544,6 +548,31 @@ sys.exit(0)
 PY
 }
 
+# 2026-12-17: CLIProxyAPI 归档来源统一
+#   权威 = dropbox:self-hosted/ai-gateway/cliproxyapi.tar.gz（manifest 校验）
+#   legacy 根包仅作只读兜底（已冻结，不再刷新）
+_cpa_fetch_archive() {
+  local dest="${1:-/tmp/CLIProxyAPI.tar.gz}"
+  local canon="dropbox:self-hosted/ai-gateway/cliproxyapi.tar.gz"
+  if rclone lsf "$canon" >/dev/null 2>&1; then
+    if command -v al_fetch >/dev/null 2>&1; then
+      if al_fetch "$canon" "$dest" CLIProxyAPI "config.yaml"; then
+        return 0
+      fi
+      echo "⚠️ 权威包 manifest 校验未通过，尝试无校验直取" >&2
+    fi
+    if rclone copyto "$canon" "$dest" >/dev/null 2>&1 && tar -tzf "$dest" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  if rclone copyto dropbox:self-hosted/CLIProxyAPI.tar.gz "$dest" >/dev/null 2>&1 \
+     && tar -tzf "$dest" >/dev/null 2>&1; then
+    echo "⚠️ 使用 legacy 根包兜底（已冻结，仅应急）" >&2
+    return 0
+  fi
+  return 1
+}
+
 restore_cliproxyapi_data() {
   local _gaps=""
   if [ -f "$CLIPROXYAPI_RUN_DIR/config.yaml" ] && _gaps=$(cliproxyapi_plugin_gaps "$CLIPROXYAPI_RUN_DIR"); then
@@ -561,8 +590,7 @@ restore_cliproxyapi_data() {
         if fetch_via_prefetch CLIProxyAPI "$CLIPROXYAPI_TAR" \
            && tar -tzf "$CLIPROXYAPI_TAR" >/dev/null 2>&1; then
           tar -xzf "$CLIPROXYAPI_TAR" -C "$_patch_dir" && _ok=1
-        elif rclone copyto dropbox:self-hosted/CLIProxyAPI.tar.gz /tmp/CLIProxyAPI.tar.gz >/dev/null 2>&1 \
-             && tar -tzf /tmp/CLIProxyAPI.tar.gz >/dev/null 2>&1; then
+        elif _cpa_fetch_archive /tmp/CLIProxyAPI.tar.gz; then
           tar -xzf /tmp/CLIProxyAPI.tar.gz -C "$_patch_dir" && _ok=1
         fi
         mkdir -p "$CLIPROXYAPI_RUN_DIR/plugins"
@@ -604,9 +632,8 @@ restore_cliproxyapi_data() {
       echo "⚠️ rsync CLIProxyAPI 快照校验失败，回落 Dropbox"
     fi
   fi
-  if [ "$restored" != 1 ] && rclone ls dropbox:self-hosted/CLIProxyAPI.tar.gz > /dev/null 2>&1; then
+  if [ "$restored" != 1 ] && _cpa_fetch_archive /tmp/CLIProxyAPI.tar.gz; then
     echo "📦 Found CLIProxyAPI.tar.gz! Downloading and extracting..."
-    rclone copyto dropbox:self-hosted/CLIProxyAPI.tar.gz /tmp/CLIProxyAPI.tar.gz
     archive_kb=$(du -sk /tmp/CLIProxyAPI.tar.gz | awk '{print $1}')
     if [ -z "${archive_kb:-}" ] || [ "$archive_kb" -le 0 ]; then
       echo "❌ CLIProxyAPI extract preflight: unable to calculate archive size" >&2
