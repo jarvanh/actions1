@@ -4918,6 +4918,32 @@ jobs:
           # 2026-10-11 恢复自动降级：回退后端归档恢复刷新（生效后端的数据才进对应包）
           TMP_OMNIROUTE_TAR="/tmp/OmniRoute-periodic.tar.gz"
           TMP_CLIRELAY_TAR="/tmp/CliRelay-periodic.tar.gz"
+          # 2026-12-17: 统一归档契约 —— 上传后写 manifest（提交记录，恢复端 sha 校验）
+          _pkg_manifest() {
+            local tar="$1" remote="$2" name="$3"
+            [ -f "$tar" ] || return 0
+            local sha size tmp mf
+            sha=$(sha256sum "$tar" 2>/dev/null | awk '{print $1}')
+            size=$(stat -c%s "$tar" 2>/dev/null || echo 0)
+            [ -n "$sha" ] || return 0
+            mf="${remote%.tar.gz}.manifest.json"
+            tmp=$(mktemp)
+            printf '{"schema":1,"name":"%s","path":"%s","size":%s,"sha256":"%s","packed_at":"%s","source":"periodic","required_members":[]}\n' \
+              "$name" "${remote#*self-hosted/}" "$size" "$sha" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$tmp"
+            rclone copyto "$tmp" "$mf" >/dev/null 2>&1 || echo "[$(date '+%F %T')] ⚠️ ${name} manifest 写入失败"
+            rm -f "$tmp"
+          }
+          _pkg_manifest_remote() {
+            local remote="$1" name="$2" size tmp mf
+            size=$(rclone lsjson "$remote" 2>/dev/null | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d[0]["Size"] if d else 0)' 2>/dev/null || echo 0)
+            [ "${size:-0}" -gt 0 ] || return 0
+            mf="${remote%.tar.gz}.manifest.json"
+            tmp=$(mktemp)
+            printf '{"schema":1,"name":"%s","path":"%s","size":%s,"sha256":"","packed_at":"%s","source":"periodic","required_members":[]}\n' \
+              "$name" "${remote#*self-hosted/}" "$size" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$tmp"
+            rclone copyto "$tmp" "$mf" >/dev/null 2>&1 || echo "[$(date '+%F %T')] ⚠️ ${name} manifest 写入失败"
+            rm -f "$tmp"
+          }
           TMP_CLIPROXYAPI_TAR="/tmp/CLIProxyAPI-periodic.tar.gz"
           TMP_ZCODE_TAR="/tmp/zcode.tar.gz"
           # 2026-10-06 新增：rsstt / zcode2api-data 原先只在 job 收尾打一次，
@@ -5415,6 +5441,7 @@ jobs:
                   fi
                   if [ "$OC_STREAM_GOOD" = "1" ] && rclone moveto "$OC_STREAM_DEST" "$ARCHIVE_DEST" >"$OC_STREAM_MOVE_LOG" 2>&1; then
                     echo "[$(date '+%F %T')] openclaw stream upload ok bytes=$OC_STREAM_BYTES"
+                    _pkg_manifest_remote dropbox:self-hosted/openclaw.tar.gz openclaw
                     echo "${_oc_arch_start:-0}" > /tmp/openclaw-archive-marker.openclaw
                     OC_STREAM_RC=0
                   else
@@ -5441,6 +5468,7 @@ jobs:
                   if OC_FALLBACK_OUTPUT=$(flock -E 200 -n "$LOCK_OPENCLAW" timeout 40m bash /tmp/create-openclaw-archive.sh "$TMP_OPENCLAW_TAR" 2>&1); then
                     if OC_FALLBACK_UPLOAD=$(nice -n 19 ionice -c3 timeout 30m rclone copyto "$TMP_OPENCLAW_TAR" "$ARCHIVE_DEST" --dropbox-chunk-size 128M 2>&1); then
                       echo "[$(date '+%F %T')] openclaw fallback upload ok"
+                      _pkg_manifest_remote dropbox:self-hosted/openclaw.tar.gz openclaw
                       echo "${_oc_arch_start:-0}" > /tmp/openclaw-archive-marker.openclaw
                       rm -f "$TMP_OPENCLAW_TAR"
                       OC_STREAM_RC=0
@@ -5557,6 +5585,7 @@ jobs:
                 echo "[$(date '+%F %T')] oh-my-cpa archive ok, uploading... $_omc_out"
                 if nice -n 19 ionice -c3 timeout 10m rclone copyto /tmp/omc-periodic.tar.gz dropbox:self-hosted/ai-gateway/omc-data.tar.gz 2>/dev/null; then
                   echo "[$(date '+%F %T')] oh-my-cpa upload ok"
+                  _pkg_manifest /tmp/omc-periodic.tar.gz dropbox:self-hosted/ai-gateway/omc-data.tar.gz omc-data
                 else
                   echo "[$(date '+%F %T')] ⚠️ oh-my-cpa upload failed"
                   send_telegram_alert "oh-my-cpa.tar.gz" "上传失败" "OMC 数据卷上传失败" "${_omc_out:-无输出}"
@@ -5579,6 +5608,7 @@ jobs:
                 zcode_upload_output=""
                 if zcode_upload_output=$(nice -n 19 ionice -c3 timeout 30m rclone copyto "$TMP_ZCODE_TAR" "dropbox:self-hosted/zcode.tar.gz" 2>&1); then
                   echo "[$(date '+%F %T')] zcode upload ok"
+                  _pkg_manifest "$TMP_ZCODE_TAR" dropbox:self-hosted/zcode.tar.gz zcode
                   rm -f "$TMP_ZCODE_TAR"
                 else
                   rc=$?
@@ -5610,6 +5640,7 @@ jobs:
             rsstt_upload_output=""
             if rsstt_upload_output=$(nice -n 19 ionice -c3 timeout 20m rclone copyto "$TMP_RSSTT_TAR" "dropbox:self-hosted/rsstt.tar.gz" 2>&1); then
               echo "[$(date '+%F %T')] rsstt upload ok"
+              _pkg_manifest "$TMP_RSSTT_TAR" dropbox:self-hosted/rsstt.tar.gz rsstt
               sudo rm -f "$TMP_RSSTT_TAR"
             else
               rc=$?
@@ -5641,6 +5672,7 @@ jobs:
             z2a_upload_output=""
             if z2a_upload_output=$(nice -n 19 ionice -c3 timeout 20m rclone copyto "$TMP_Z2A_DATA_TAR" "dropbox:self-hosted/zcode2api-data.tar.gz" 2>&1); then
               echo "[$(date '+%F %T')] zcode2api-data upload ok"
+              _pkg_manifest "$TMP_Z2A_DATA_TAR" dropbox:self-hosted/zcode2api-data.tar.gz zcode2api-data
               rm -f "$TMP_Z2A_DATA_TAR"
             else
               rc=$?
