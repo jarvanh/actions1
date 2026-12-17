@@ -75,10 +75,13 @@ al_publish() {
   rm -f "$rmf"
 
   # 原子写：.part → moveto；manifest 最后写（提交记录）
+  rclone deletefile "${remote}.part" >/dev/null 2>&1 || true   # 清理上次失败残留
   if ! rclone copyto "$tar" "${remote}.part" --dropbox-chunk-size 128M >/dev/null 2>&1; then
+    rclone deletefile "${remote}.part" >/dev/null 2>&1 || true
     echo "al_publish: upload .part failed" >&2; rm -f "$tmp_mf"; return 5
   fi
   if ! rclone moveto "${remote}.part" "$remote" >/dev/null 2>&1; then
+    rclone deletefile "${remote}.part" >/dev/null 2>&1 || true
     echo "al_publish: moveto failed" >&2; rm -f "$tmp_mf"; return 6
   fi
   rsize=$(rclone size --json "$remote" 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin).get("bytes",0))' 2>/dev/null || echo 0)
