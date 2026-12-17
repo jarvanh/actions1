@@ -95,5 +95,13 @@ jobs:
             echo "❌ 云端对象小于本地包 95%，拒绝视为成功" >&2
             exit 1
           fi
+          # 2026-12-17: 统一归档契约 —— 写 manifest（提交记录，恢复端 sha 校验）
+          sha="$(sha256sum /tmp/actions-repo-final.tar.gz | awk '{print $1}')"
+          tmp_mf="$(mktemp)"
+          printf '{"schema":1,"name":"actions","path":"actions.tar.gz","size":%s,"sha256":"%s","packed_at":"%s","source":"final","required_members":[]}\n' \
+            "$size" "$sha" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$tmp_mf"
+          rclone copyto "$tmp_mf" dropbox:self-hosted/actions.manifest.json >/dev/null 2>&1 \
+            || echo "⚠️ actions manifest 写入失败（不阻断归档）"
+          rm -f "$tmp_mf"
           rm -f /tmp/actions-repo-final.tar.gz
           echo "✅ actions.tar.gz 已上传 dropbox:self-hosted/actions.tar.gz (${size} bytes)"
