@@ -113,7 +113,8 @@ al_fetch() {
   tar -tzf "$dest" >/dev/null 2>&1 || { echo "al_fetch: bad tar" >&2; return 6; }
   if [ -n "$members" ]; then
     for m in ${members//,/ }; do
-      if ! tar -tzf "$dest" 2>/dev/null | grep -qx "./$m" && ! tar -tzf "$dest" 2>/dev/null | grep -qx "$m"; then
+      # 成员匹配：接受文件或目录前缀（如 google-chrome 目录、config/db.sqlite3 文件）
+      if ! tar -tzf "$dest" 2>/dev/null | grep -Eq "(^\./)?${m%%/}(/|$)"; then
         echo "al_fetch: missing required member: $m" >&2; return 7
       fi
     done
