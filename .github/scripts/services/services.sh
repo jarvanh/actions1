@@ -476,15 +476,19 @@ StartLimitBurst=0
 # Type=notify + WatchdogSec：防「进程活着但不干活」的假死（2026-10-05）。
 # 主循环用 except Exception 吞异常、永不退出，这类故障 Restart=always 看不见；
 # board.py 每完整跑完一轮发一次 WATCHDOG=1，卡在 cycle() 内就喂不上狗，
-# 超时后由 systemd 重启。POLL_SECS=60，180s 留足三轮余量（避免采集中小抖动误杀）。
+# 超时后由 systemd 重启。POLL_SECS=60，360s 留足六轮余量（避免采集+告警高峰抖动误杀）。
 Type=notify
-WatchdogSec=180
+# 2026-12-18 加固：180s 对「采集 + TG 批量告警」高峰偏紧，实测 16:22 被 watchdog
+# KILL（单轮拖过 180s 喂不上狗）。放宽到 360s 仍远小于「假死 6min」的可感知阈值，
+# 但足以容纳一次告警批量发送（代码内注释：单批可达 160s）。
+WatchdogSec=360
 # 2026-11-17 复核补：Type=notify 下 READY=1 必须在 TimeoutStartSec 内到达，
 # 默认 90s 对「新 VM 首轮采集 3 个网关 + TG 菜单重建」偏紧（交接后实例尤甚）——
 # 实测被判超时杀掉、Restart=always 反复重启，表现为「看板时有时无」
 # （2026-11-16 17:30 的「服务入口未就绪 7/8：quota-board(8321)」就是它）。
-# 300s 与 Dropbox 真源口径一致。
-TimeoutStartSec=300
+# 2026-12-18：watchdog 杀掉后首次重启首轮采集叠加 TG 重建，300s 实测仍不够
+# （16:29 result=timeout），放宽到 420s 避免重启循环空窗。
+TimeoutStartSec=420
 # 复用全局敏感变量：TELEGRAM_BOT_TOKEN_*、TELEGRAM_CHAT_ID、TRAE2API_KEY
 # 2026-10-30 R4 去耦：`-` 前缀容忍缺失（配合 board.py 无头降级，见其 main()）
 EnvironmentFile=-%h/.openclaw/.env
