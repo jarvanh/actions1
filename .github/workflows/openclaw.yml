@@ -3518,7 +3518,17 @@ jobs:
             echo "openclaw_archive_config_check_skipped (openclaw not on PATH)" >&2
           fi
 
-          archive_space_guard "$SRC_DIR" 8 || exit 1
+          # 2026-12-24 流式闸门误杀修复：此守卫在 staging rsync **之后**，
+          # 12G 副本已落地扣减 avail，再按文件模式公式（源+10%+2G，为「还要
+          # 落一个压缩包」设计）要 15G 必然常态误杀 —— 流式 tar|pigz 直接
+          # rcat，不落本地压缩包，剩余磁盘需求近零。实测 12-24：预检 20G≥18G
+          # 放行 → rsync 后剩 7G → 此处 15G → rc=1 告警、主包冻结 09:35 旧版。
+          # 流式仍调守卫保留 /tmp 残留清理，need 降为保底 2G；文件模式不变。
+          if [ "$OUTPUT_TAR" = "-" ]; then
+            archive_space_guard "" 1 || exit 1
+          else
+            archive_space_guard "$SRC_DIR" 8 || exit 1
+          fi
           # 2026-10-22 流式模式（下线优化）：OUTPUT_TAR="-" 时把 gzip 流直接写 stdout，
           # 供调用方 `rclone rcat` 边压边传 —— 把「打包 318s → 上传 380s」的串行改成
           # max(打包, 上传)。元信息走 stderr，不污染数据流；完整性由调用方按
