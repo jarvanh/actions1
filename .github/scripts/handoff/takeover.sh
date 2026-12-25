@@ -104,6 +104,17 @@ OLD_TS_IP="$(rclone cat "$HANDOFF_OLD_REMOTE" 2>/dev/null | jq -r '.old_ts_ip //
 case "${OLD_TS_IP:-}" in ''|*[!0-9.]*) abort_takeover "handing_over 缺 old_ts_ip" ;; esac
 echo "🤝 [takeover] 旧轮已交出（rsync 源 ${OLD_TS_IP}:${HANDOFF_RSYNC_PORT}）"
 
+# ── 3.5 AI 整包直取：拿到 handing_over 源地址后立即启动 ──
+# 原先放在 oc/zc 增量同步之后。主包通常要数十秒到数分钟，期间旧轮可能已经
+# 收到 serving 并关闭 rsyncd，导致 AI 直取晚到、整轮回退 Dropbox。AI 接收只写
+# 独立的 payload/prefetch 目录，与 oc/zc 传输无写冲突，因此提前并行是安全的。
+if [ -f "$here/ai-payload-fetch.sh" ]; then
+  setsid nohup bash "$here/ai-payload-fetch.sh" "${OLD_TS_IP}" "${AI_BACKEND_PREFERRED:-}" \
+    >/dev/null 2>&1 < /dev/null &
+  disown 2>/dev/null || true
+  echo "🚀 [takeover] AI 整包后台直取已提前启动（与 oc/zc 增量同步并行）"
+fi
+
 # ── 4. 增量直传（oc ∥ zc 两路并行；基座是 ≤20min 前的周期包，实际传的是 delta）──
 handoff_put "$HANDOFF_NEW_REMOTE" "$(handoff_new_json rsync_started)"
 # 2026-11-11 二次实证（推翻上一条误判）：**排除 cli/rollout，安全**。
@@ -170,17 +181,6 @@ case "$_zc_rc" in
 esac
 # 零丢失兜底：无论 rc 如何，真源库必须落到继任者盘上
 [ -s "$HOME/.zcode/cli/db/db.sqlite" ] || abort_takeover "zcode 真源库缺失（cli/db/db.sqlite）"
-
-# ── 4.5 Phase 2：AI 整包直取（**后台**，不占聊天路径）──
-# 关键：这段绝不能同步等 —— 旧轮要先停 AI 栈再打包，最坏 2-3 分钟；
-# 放在关键路径上会直接拖长聊天路径的下线时长（本末倒置）。
-# 后台取到就播种 prefetch（AI 栈跳过 Dropbox 下载），取不到 gate 自动回退。
-if [ -f "$here/ai-payload-fetch.sh" ]; then
-  setsid nohup bash "$here/ai-payload-fetch.sh" "${OLD_TS_IP}" "${AI_BACKEND_PREFERRED:-}" \
-    >/dev/null 2>&1 < /dev/null &
-  disown 2>/dev/null || true
-  echo "🚀 [takeover] AI 整包后台直取已启动（不阻塞上线）"
-fi
 
 # ── 5. 一致性校验：主 state 库 inline 快查（其余 agent 库由 serving 侧后台查）──
 _qc="$(timeout 60 sqlite3 "$HOME/.openclaw/state/openclaw.sqlite" 'PRAGMA quick_check;' 2>&1 | head -n 1 || true)"

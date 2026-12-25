@@ -70,6 +70,41 @@ check_gateway_ready() {
   [ -f /tmp/ai-gateway-started ] && skip_fast "AI 网关已启动，停止直取"
 }
 
+# 旧轮 handing_over 后 rsyncd 通常已经监听，但 Tailscale/daemon 交接存在一个
+# 很短的可达性窗口。先做一次轻量模块探测：源在宽限期内仍不可达就立即让 gate
+# 走 Dropbox，避免原来每 3 秒重复整次 rsync、直到 600s 才报 backend_payload_timeout。
+# 2026-12-25：提前启动后（takeover 3.5 段）旧轮可能仍在打包，ai-archives 发布
+# backend.package.rc 前模块列表可能为空或连接被拒 —— 探测只认“连接建立”（rc 0
+# 或 rc 23/24 这类“已连上但列不到内容”），拒绝连接才计入宽限。
+AI_RSYNC_PROBE_GRACE_SEC="${AI_RSYNC_PROBE_GRACE_SEC:-90}"
+case "$AI_RSYNC_PROBE_GRACE_SEC" in ''|*[!0-9]*) AI_RSYNC_PROBE_GRACE_SEC=90 ;; esac
+AI_RSYNC_PROBE_TIMEOUT_SEC="${AI_RSYNC_PROBE_TIMEOUT_SEC:-8}"
+case "$AI_RSYNC_PROBE_TIMEOUT_SEC" in ''|*[!0-9]*) AI_RSYNC_PROBE_TIMEOUT_SEC=8 ;; esac
+
+_probe_deadline=$(( $(date +%s) + AI_RSYNC_PROBE_GRACE_SEC ))
+_probe_ok=0
+_probe_attempt=0
+while [ "$(date +%s)" -lt "$_probe_deadline" ]; do
+  check_gateway_ready
+  _probe_attempt=$(( _probe_attempt + 1 ))
+  _probe_rc=0
+  timeout "${AI_RSYNC_PROBE_TIMEOUT_SEC}s" rsync --list-only \
+    --timeout="$AI_RSYNC_PROBE_TIMEOUT_SEC" \
+    "rsync://${OLD_TS_IP}:${HANDOFF_RSYNC_PORT}/ai/" \
+    >/tmp/handoff-ai-rsync-probe.log 2>&1 || _probe_rc=$?
+  case "$_probe_rc" in
+    0|23|24)
+      _probe_ok=1
+      echo "[$(date '+%F %T')] rsync 源探测成功（第 ${_probe_attempt} 次，rc=${_probe_rc}）" >>/tmp/handoff-ai-fetch.log
+      break
+      ;;
+  esac
+  echo "[$(date '+%F %T')] rsync 源暂不可达（第 ${_probe_attempt} 次，rc=${_probe_rc}），继续宽限" \
+    >>/tmp/handoff-ai-fetch.log
+  sleep 3
+done
+[ "$_probe_ok" = "1" ] || fail_fast rsync_source_unreachable
+
 fresh() {
   local f="$1" m
   [ -f "$f" ] || return 1

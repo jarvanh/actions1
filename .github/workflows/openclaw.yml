@@ -1773,6 +1773,12 @@ jobs:
               # 但只等 AI 快照，不等整段最终归档。
               _gate=ai_archives_done; [ "${OPENCLAW_AI_EARLY:-}" != "1" ] && _gate=archives_done
               bash "$GITHUB_WORKSPACE/.github/scripts/handoff/gate.sh" "$_gate" || true
+              # 2026-12-25：直传失败时不要等 run-ai-gateway 再串行下载 Dropbox。
+              # gate 已确认快路径命中或旧轮数据已可回退，后台预取当前粘性后端的
+              # 归档包；run-ai-gateway.sh 的 fetch_via_prefetch 会原子收货，失败仍
+              # 走原同步下载。预取脚本自行做空间门和重复任务门。
+              bash "$GITHUB_WORKSPACE/.github/scripts/handoff/ai-archive-prefetch.sh" \
+                || echo "::warning::[ai-priority] AI Dropbox 预取未启动（保留原同步回退）"
               _dispatched=0
           # 2026-11-15 改真并行（修复 B）：原前台串行把 6 个部署脚本逐个跑完才进等齐门，
           # 总时长 = Σ(各脚本)，而 P5b 等齐门等待的又是同一批 rc —— 串行除了拉长
