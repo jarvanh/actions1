@@ -156,13 +156,19 @@
               #    一旦上游启用 access token「铸造时间」分钟级校验（switch 在
               #    2.0.2 网关实测过），静态票会 401 且**没有第二个号可换**时
               #    整个池子全 401（今天 07:02–07:53 就是这么熔断的）。
-              if AUTOCLAW_AUTH_EMIT_REFRESH=1 python3 "$RUN_DIR/app/autoclaw_auth.py" refresh \
+              # ⚠️ 2026-12-25 实锤修复（/opt/logs/upstream-autoclaw.log）：refresh/
+              # checkin/claim/openclaw.json 此前引用 $RUN_DIR/app/（= Dropbox 数据
+              # 目录），但 2026-11-17 代码/数据分离后 Dropbox app/ 已下线 →
+              # python3: can't open file ... No such file or directory，refresh 与
+              # 签到连续静默空跑 38 天（12-25 早晨四号全 401 凭据过期 + 余额 0 熔断）。
+              # 代码真源在 $CODE_DIR/app/（每轮 clone 覆盖），统一改指它。
+              if AUTOCLAW_AUTH_EMIT_REFRESH=1 python3 "$CODE_DIR/app/autoclaw_auth.py" refresh \
                    --snapshot "$RUN_DIR/snapshot.json" \
                    --accounts-out "$RUN_DIR/accounts.json"; then
                 echo "refresh: 直刷通过"
               else
                 echo "refresh: 直刷失败，尝试 -f 强刷"
-                AUTOCLAW_AUTH_EMIT_REFRESH=1 python3 "$RUN_DIR/app/autoclaw_auth.py" refresh -f \
+                AUTOCLAW_AUTH_EMIT_REFRESH=1 python3 "$CODE_DIR/app/autoclaw_auth.py" refresh -f \
                   --snapshot "$RUN_DIR/snapshot.json" \
                   --accounts-out "$RUN_DIR/accounts.json" || true
               fi
@@ -189,7 +195,7 @@
               #    write_unit 直接拒绝生成单元（比原来的「运行期降级回环」更严，不起假服务）。
               mkdir -p "$HOME/.openclaw-autoclaw"
               [ -f "$HOME/.openclaw-autoclaw/openclaw.json" ] \
-                || cp "$RUN_DIR/app/openclaw.json" "$HOME/.openclaw-autoclaw/openclaw.json"
+                || cp "$CODE_DIR/app/openclaw.json" "$HOME/.openclaw-autoclaw/openclaw.json"
               AC_SERVICES="${GITHUB_WORKSPACE}/.github/scripts/services/services.sh"
               if [ -f "$AC_SERVICES" ]; then
                 AUTOCLAW_RUN_DIR="$CODE_DIR" \
@@ -220,7 +226,7 @@
               AC_CHECKIN=""
               # 脚本在 stdout 末尾打 "--- summary ---" 单行摘要（多账号明细同行），
               # awk 取分隔行之后的内容作为通知摘要；签到 rc=1（有账号失败）不阻断反代。
-              CHECKIN_OUT="$(python3 "$RUN_DIR/app/autoclaw_auth.py" checkin \
+              CHECKIN_OUT="$(python3 "$CODE_DIR/app/autoclaw_auth.py" checkin \
                    --snapshot "$RUN_DIR/snapshot.json" \
                    --results-out "$RUN_DIR/checkin-results.json" 2>&1 || true)"
               AC_CHECKIN="$(printf '%s\n' "$CHECKIN_OUT" | awk 'f{print} /^--- summary ---$/{f=1}' | tail -n 1)"
@@ -248,7 +254,7 @@
                 # 单行 python -c（run: | 块内多行内嵌会破坏 YAML 块标量缩进）
                 AC_CLAIM_DONE="$(python3 -c "import json,os;print(json.load(open('$AC_CLAIM_MARK')).get('$AC_CLAIM_SLOT','') if os.path.exists('$AC_CLAIM_MARK') else '')" 2>/dev/null)"
                 if [ "$AC_CLAIM_DONE" != "$AC_CLAIM_TODAY" ]; then
-                  CLAIM_OUT="$(python3 "$RUN_DIR/app/autoclaw_auth.py" claim \
+                  CLAIM_OUT="$(python3 "$CODE_DIR/app/autoclaw_auth.py" claim \
                        --snapshot "$RUN_DIR/snapshot.json" 2>&1 || true)"
                   AC_CLAIM="$(printf '%s\n' "$CLAIM_OUT" | awk 'f{print} /^--- summary ---$/{f=1}' | tail -n 1)"
                   if [ -n "$AC_CLAIM" ]; then
