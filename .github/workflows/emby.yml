@@ -611,7 +611,7 @@ jobs:
           PRIMARY_LIVE_DEST="${EMBY_BACKUP_DEST:-onedrive:backup/emby/live}"
           PRIMARY_LIVE_UNREADABLE=0
           LIVE_DEST="$PRIMARY_LIVE_DEST"
-          LIVE_BYTES=$(rclone size "$LIVE_DEST" --json 2>/dev/null | jq -r '.bytes // 0' || echo 0)
+          LIVE_BYTES=$(timeout 120 rclone size "$LIVE_DEST" --json 2>/dev/null | jq -r '.bytes // 0' || echo 0)
           if [ "${LIVE_BYTES:-0}" -gt 0 ]; then
             echo "✅ 发现增量备份目录 $LIVE_DEST（$(( LIVE_BYTES / 1048576 ))MB），尝试恢复关键数据..."
             require_free_kb /tmp $(( LIVE_BYTES / 1024 + 2 * 1024 * 1024 )) "emby live-restore preflight (/tmp)"
@@ -622,7 +622,10 @@ jobs:
             # （快照原为 2820 个文件 / 95% 是 metadata 小图；增量备份排除
             #  metadata/library 后只剩 ~160 个文件，并发配置保持不变作余量。）
             # --onedrive-no-versions 省掉每个文件的版本查询请求。
-            if ! rclone copy "$LIVE_DEST" /tmp/emby-live-restore --fast-list \
+            # 挂死看门狗：rclone copy 写入 /tmp/emby-live-restore，字节零增长 900s 即杀
+            # （2026-12-24 run 51629351154 就是它挂满 6h 烧掉整轮；详见 lib.sh 注释）
+            if ! run_guarded /tmp/emby-live-restore "$RCLONE_STALL_SEC" \
+                 rclone copy "$LIVE_DEST" /tmp/emby-live-restore --fast-list \
                  --transfers 16 --checkers 32 --low-level-retries 20 \
                  --onedrive-no-versions -v; then
               echo "::warning::增量目录 $LIVE_DEST 读取失败（源不可用）"
@@ -661,8 +664,8 @@ jobs:
           # 成功的结果抹掉，导致下面的 `if [ -z "$RESTORED_FROM" ]` 恒真 → 每轮都再做一次
           # 整包流式恢复，**并用旧包把刚恢复的新增量数据覆盖掉**（4 轮日志全部复现）。
           # 现在：① 与 ② 是互补关系，② 的分支据此判断"只补图缓存"还是"整包恢复"。
-          if rclone lsf onedrive:backup/emby/$BACKUP_NAME 2>/dev/null | grep -q "$BACKUP_NAME"; then
-              BK_BYTES=$(rclone lsl onedrive:backup/emby/$BACKUP_NAME 2>/dev/null | awk '{print $1}')
+          if timeout 120 rclone lsf onedrive:backup/emby/$BACKUP_NAME 2>/dev/null | grep -q "$BACKUP_NAME"; then
+              BK_BYTES=$(timeout 120 rclone lsl onedrive:backup/emby/$BACKUP_NAME 2>/dev/null | awk '{print $1}')
               # 图片缓存实际多大只有解压后才知道，所以按"包体 + 预留"动态判定，不写死经验值；
               # 根分区只承接元数据（缓存已软链到 /mnt），2GB 足够。
               echo "/mnt 状态: 剩余 $(( $(mnt_free_kb) / 1048576 ))G / VFS 已用 $(( $(dir_used_kb /mnt/vfs/onedrive) / 1048576 ))G"
@@ -683,7 +686,11 @@ jobs:
                       # mv 在同一文件系统内是 rename，不额外占空间。
                       CACHE_TMP=/mnt/emby-cache-restore
                       sudo rm -rf "$CACHE_TMP" && sudo mkdir -p "$CACHE_TMP"
-                      if rclone cat onedrive:backup/emby/$BACKUP_NAME | sudo tar -I zstd -xf - -C "$CACHE_TMP" ./cache \
+                      # 挂死看门狗：流式恢复写 /var/lib/emby（缓存版写入 CACHE_TMP），
+                      # 零增长 900s 即杀；备份名/目标目录经 $1/$2 传入，避免引号嵌套出错
+                      if run_guarded /mnt/emby-cache-restore "$RCLONE_STALL_SEC" \
+                           bash -c 'rclone cat "onedrive:backup/emby/$1" | sudo tar -I zstd -xf - -C "$2" ./cache' _ \
+                           "$BACKUP_NAME" "$CACHE_TMP" \
                          && [ -d "$CACHE_TMP/cache" ]; then
                           sudo rm -rf /mnt/emby-cache
                           sudo mv "$CACHE_TMP/cache" /mnt/emby-cache
@@ -696,7 +703,10 @@ jobs:
                       fi
                       sudo rm -rf "$CACHE_TMP"
                   fi
-              elif rclone cat onedrive:backup/emby/$BACKUP_NAME | sudo tar -I zstd -xf - -C /var/lib/emby/ && sudo chown -R emby:emby /var/lib/emby && validate_emby_data /var/lib/emby; then
+              elif run_guarded /var/lib/emby "$RCLONE_STALL_SEC" \
+                   bash -c 'rclone cat "onedrive:backup/emby/$1" | sudo tar -I zstd -xf - -C /var/lib/emby/' _ \
+                   "$BACKUP_NAME" \
+                   && sudo chown -R emby:emby /var/lib/emby && validate_emby_data /var/lib/emby; then
                   echo "🎉 OneDrive 备份流式恢复并校验成功（增量不可用，整包恢复）"
                   RESTORED_FROM=onedrive
               else
@@ -706,8 +716,8 @@ jobs:
           fi
           # Dropbox 兜底同样走流式：30GB 级 tarball 一旦落到 /tmp（根分区 ≈14GB）必然撑爆，
           # 所以与 OneDrive 一级保持同一形态——rclone cat 直接管道进 tar，全程不落本地盘。
-          if [ -z "$RESTORED_FROM" ] && rclone lsf dropbox:self-hosted/$BACKUP_NAME 2>/dev/null | grep -q "$BACKUP_NAME"; then
-              BK_BYTES=$(rclone lsl dropbox:self-hosted/$BACKUP_NAME 2>/dev/null | awk '{print $1}')
+          if [ -z "$RESTORED_FROM" ] && timeout 120 rclone lsf dropbox:self-hosted/$BACKUP_NAME 2>/dev/null | grep -q "$BACKUP_NAME"; then
+              BK_BYTES=$(timeout 120 rclone lsl dropbox:self-hosted/$BACKUP_NAME 2>/dev/null | awk '{print $1}')
               if [ -z "${BK_BYTES:-}" ] || [ "$BK_BYTES" -le 0 ]; then
                   echo "❌ emby extract preflight: unable to calculate archive size" >&2
                   exit 1
@@ -717,7 +727,9 @@ jobs:
               require_free_kb /mnt $(( BK_BYTES / 1024 + MNT_RESERVE_KB )) "emby cache extract preflight (/mnt)"
               require_free_kb /var/lib/emby $((2 * 1024 * 1024)) "emby data extract preflight (root)"
               echo "✅ 发现 Dropbox 备份，流式解压..."
-              if rclone cat dropbox:self-hosted/$BACKUP_NAME | sudo tar -I zstd -xf - -C /var/lib/emby/ \
+              if run_guarded /var/lib/emby "$RCLONE_STALL_SEC" \
+                   bash -c 'rclone cat "dropbox:self-hosted/$1" | sudo tar -I zstd -xf - -C /var/lib/emby/' _ \
+                   "$BACKUP_NAME" \
                  && sudo chown -R emby:emby /var/lib/emby && validate_emby_data /var/lib/emby; then
                   echo "🎉 Dropbox 压缩备份流式恢复并校验成功"
                   RESTORED_FROM=dropbox
@@ -732,7 +744,7 @@ jobs:
               echo "⚠️ 未发现压缩备份，尝试从 Dropbox 目录备份恢复..."
               # 目录级恢复无法流式（必须先落到本地目录），所以按远端体量预检 /tmp：
               # 根分区 ≈14GB 容不下 30GB 级缓存，宁可明确失败，也不要等磁盘撑爆后再炸。
-              DIR_BYTES=$(rclone size dropbox:self-hosted/emby --json 2>/dev/null | jq -r '.bytes // 0' || echo 0)
+              DIR_BYTES=$(timeout 120 rclone size dropbox:self-hosted/emby --json 2>/dev/null | jq -r '.bytes // 0' || echo 0)
               if [ -z "${DIR_BYTES:-}" ] || [ "$DIR_BYTES" -le 0 ]; then
                   echo "❌ emby dir-restore preflight: unable to calculate remote size" >&2
                   exit 1
@@ -741,7 +753,7 @@ jobs:
               RESTORE_DIR=/tmp/emby-dir-restore
               rm -rf "$RESTORE_DIR"
               mkdir -p "$RESTORE_DIR"
-              rclone copy dropbox:self-hosted/emby "$RESTORE_DIR" -vv
+              run_guarded "$RESTORE_DIR" "$RCLONE_STALL_SEC" rclone copy dropbox:self-hosted/emby "$RESTORE_DIR" -vv
               sudo rm -rf /var/lib/emby/*
               sudo cp -a "$RESTORE_DIR"/. /var/lib/emby/
               # 上面的 rm -rf 会把 cache 软链本身也删掉；不重建，Emby 就会把缓存写进根分区
