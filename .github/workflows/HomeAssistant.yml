@@ -54,9 +54,12 @@ jobs:
           # 启动前整目录拉到本地盘 → docker 卷指向本地目录 → 结束回传。
           # 改造后整条链路不再需要 FUSE，故不再挂载 /dropbox
           # （数据操作一律直接走 dropbox: 远端，与 openlist.yml 一致）。
+          # 挂死看门狗（同 emby 2026-12-24 事故防护）：零增长 900s 即杀
+          source "$GITHUB_WORKSPACE/.github/scripts/lib/rclone_guard.sh"
           sudo mkdir -p /opt/ha-config
           sudo chmod 0777 /opt/ha-config
-          rclone copy dropbox:self-hosted/HomeAssistant /opt/ha-config \
+          run_guarded /opt/ha-config "$RCLONE_STALL_SEC" \
+            rclone copy dropbox:self-hosted/HomeAssistant /opt/ha-config \
             --exclude "home-assistant_v2.db-wal" \
             --exclude "home-assistant_v2.db-shm" \
             --exclude "home-assistant_v2.db-journal" \
@@ -108,10 +111,10 @@ jobs:
                   print(f"HA retention.copies 已是 {old}")
           PY
           # 立即同步到远端，不等数小时后的收尾回传；HA 运行中不读这个文件，安全。
-          rclone copyto /opt/ha-config/.storage/backup dropbox:self-hosted/HomeAssistant/.storage/backup \
+          timeout 300 rclone copyto /opt/ha-config/.storage/backup dropbox:self-hosted/HomeAssistant/.storage/backup \
             || echo "::warning::远端 .storage/backup 同步失败，收尾回传时会再试"
           DIR="dropbox:self-hosted/HomeAssistant/backups"
-          rclone lsf "$DIR" --files-only | sort > /tmp/ha-backups.txt
+          timeout 300 rclone lsf "$DIR" --files-only | sort > /tmp/ha-backups.txt
           total=$(grep -c . /tmp/ha-backups.txt || true)
           echo "当前备份 $total 份，保留上限 $KEEP 份"
           if [ "${total:-0}" -le "$KEEP" ]; then
@@ -124,11 +127,11 @@ jobs:
             [ -n "$f" ] || continue
             # 先删本地，保证本轮 sync 不会把它传回去
             sudo rm -f "/opt/ha-config/backups/$f"
-            if rclone deletefile "$DIR/$f"; then
+            if timeout 120 rclone deletefile "$DIR/$f"; then
               n=$((n + 1))
             fi
           done < /tmp/ha-prune.txt
-          echo "清理完成：删除 $n 份，剩余 $(rclone lsf "$DIR" --files-only | grep -c . || true) 份"
+          echo "清理完成：删除 $n 份，剩余 $(timeout 300 rclone lsf "$DIR" --files-only | grep -c . || true) 份"
 
       # -----------------------------------------------------------
       # 清理 configuration.yaml 里遗留的 http 块
@@ -194,7 +197,7 @@ jobs:
           sudo chown -R runner:runner ~/.cloudflared
           # 尝试从网盘恢复 cloudflared 证书 (如果需要)
           # rclone 同样以 runner 身份运行：root 运行会在 token 刷新时回写 rclone.conf 属主
-          rclone copy dropbox:self-hosted/.cloudflared ~/.cloudflared -vv
+          timeout 300 rclone copy dropbox:self-hosted/.cloudflared ~/.cloudflared -vv
           
           bash "$GITHUB_WORKSPACE/.github/scripts/cloudflared/install_cloudflared.sh"
 
@@ -306,7 +309,7 @@ jobs:
               sudo chmod 644 /tmp/ha.db.snapshot 2>/dev/null || true
               NEW_MD5=$(md5sum /tmp/ha.db.snapshot 2>/dev/null | awk '{print $1}' || echo "")
               if [ -n "$NEW_MD5" ] && [ "$NEW_MD5" != "$LAST_MD5" ]; then
-                if rclone copyto /tmp/ha.db.snapshot dropbox:self-hosted/HomeAssistant/home-assistant_v2.db; then
+                if timeout 300 rclone copyto /tmp/ha.db.snapshot dropbox:self-hosted/HomeAssistant/home-assistant_v2.db; then
                   LAST_MD5="$NEW_MD5"
                   echo "[$(date -u +'%H:%M:%SZ')] db 已变化，热备回传完成 ($NEW_MD5)"
                 else
@@ -335,16 +338,20 @@ jobs:
           # 2026-11-21 修：HA 容器以 root 运行，会在 .storage 下留 root:root 600 文件；
           # runner 身份 rclone sync 读不了 → 先把本地副本属主交给 runner（只动本地 /opt 副本）
           sudo chown -R runner:runner /opt/ha-config
-          rclone sync /opt/ha-config dropbox:self-hosted/HomeAssistant \
+          # 上传方向看门狗无效，timeout 限体量上限：HA 配置通常 <50MB，10 分钟足够；
+          # 超时/失败不阻断收尾（拒绝回传已有哨兵，自续 if:always() 会接上）
+          if ! timeout 600 rclone sync /opt/ha-config dropbox:self-hosted/HomeAssistant \
             --exclude "home-assistant_v2.db-wal" \
             --exclude "home-assistant_v2.db-shm" \
             --exclude "home-assistant_v2.db-journal" \
-            --exclude "*.log*" --exclude "deps/**" --exclude "tts/**"
+            --exclude "*.log*" --exclude "deps/**" --exclude "tts/**"; then
+            echo "::warning::回传 sync 超时/失败（上限 600s）——本轮配置未回传，服务照常接力"
+          fi
           # sync 的 exclude 不会删远端对应文件，显式清理可能残留的撕裂源
-          rclone delete dropbox:self-hosted/HomeAssistant \
+          timeout 120 rclone delete dropbox:self-hosted/HomeAssistant \
             --include "home-assistant_v2.db-wal" --include "home-assistant_v2.db-shm" \
             --include "home-assistant_v2.db-journal" 2>/dev/null || true
-          echo "回传完成: $(rclone lsf --files-only --recursive dropbox:self-hosted/HomeAssistant 2>/dev/null | wc -l) 个文件"
+          echo "回传完成: $(timeout 300 rclone lsf --files-only --recursive dropbox:self-hosted/HomeAssistant 2>/dev/null | wc -l) 个文件"
 
       # ===== 自续触发（下轮接力）=====
       # 放在最后一步：数据已回传完才派下一轮，避免下一轮开机时读到半份数据。

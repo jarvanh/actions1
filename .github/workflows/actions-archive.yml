@@ -86,9 +86,9 @@ jobs:
         run: |
           set -euo pipefail
           size="$(stat -c%s /tmp/actions-repo-final.tar.gz)"
-          rclone copyto /tmp/actions-repo-final.tar.gz dropbox:self-hosted/actions.tar.gz \
+          timeout 3600 rclone copyto /tmp/actions-repo-final.tar.gz dropbox:self-hosted/actions.tar.gz \
             --dropbox-chunk-size 128M
-          remote="$(rclone size --json dropbox:self-hosted/actions.tar.gz | jq -r '.bytes // 0')"
+          remote="$(timeout 300 rclone size --json dropbox:self-hosted/actions.tar.gz | jq -r '.bytes // 0')"
           case "$remote" in ''|*[!0-9]*) remote=0 ;; esac
           echo "local=${size} remote=${remote}"
           if [ "$remote" -lt $((size * 95 / 100)) ]; then
@@ -100,7 +100,7 @@ jobs:
           tmp_mf="$(mktemp)"
           printf '{"schema":1,"name":"actions","path":"actions.tar.gz","size":%s,"sha256":"%s","packed_at":"%s","source":"final","required_members":[]}\n' \
             "$size" "$sha" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$tmp_mf"
-          rclone copyto "$tmp_mf" dropbox:self-hosted/actions.manifest.json >/dev/null 2>&1 \
+          timeout 300 rclone copyto "$tmp_mf" dropbox:self-hosted/actions.manifest.json >/dev/null 2>&1 \
             || echo "⚠️ actions manifest 写入失败（不阻断归档）"
           rm -f "$tmp_mf"
           rm -f /tmp/actions-repo-final.tar.gz

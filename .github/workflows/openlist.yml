@@ -432,15 +432,15 @@ jobs:
           # dropbox:/onedrive: 远端（见下一节的 rclone copy），挂载点全程零读写，
           # 只是白占一个 FUSE 挂载与持续的 token 刷新。已移除。
           echo "==========onedrive==========="
-          rclone lsf onedrive:
+          timeout 120 rclone lsf onedrive:
           echo "==========dropbox==========="
-          rclone lsf dropbox:
+          timeout 120 rclone lsf dropbox:
           # gd 同步对恢复（2026-11-06）: 注册表中含 gd: 目标，前置校验必须覆盖，
           # 否则凭据失效要到轮转到该同步对时才暴露，白白浪费整轮预算。
           if rclone listremotes 2>/dev/null | grep -qxF 'gd:'; then
             echo "==========gd==========="
-            rclone lsf gd: || { echo "::error::gd: 远端列举失败"; exit 1; }
-            rclone about gd: || true   # 容量快照只作留痕，不阻断（配额口径含 Other）
+            timeout 120 rclone lsf gd: || { echo "::error::gd: 远端列举失败"; exit 1; }
+            timeout 120 rclone about gd: || true   # 容量快照只作留痕，不阻断（配额口径含 Other）
           fi
 
       - name: 拉起 OpenList 容器（数据库本地化）
@@ -451,7 +451,10 @@ jobs:
           # 随后的周期热备及会话结束都会回传同步此数据库。
           sudo mkdir -p /opt/openlist-data
           sudo chmod 0777 /opt/openlist-data
-          rclone copy dropbox:self-hosted/openlist/data /opt/openlist-data \
+          # 挂死看门狗（同 emby 2026-12-24 事故防护）：零增长 900s 即杀
+          source "$GITHUB_WORKSPACE/.github/scripts/lib/rclone_guard.sh"
+          run_guarded /opt/openlist-data "$RCLONE_STALL_SEC" \
+            rclone copy dropbox:self-hosted/openlist/data /opt/openlist-data \
             --exclude "data.db-wal" --exclude "data.db-shm" --exclude "data.db-journal" \
             --exclude "log/**" --exclude "temp/**"
           echo "拉取完成: $(ls -la /opt/openlist-data/ | tail -n +2 | wc -l) 个条目"
@@ -480,7 +483,8 @@ jobs:
             echo "⚠️ 第 $i 次未就绪（多为 data.db 半写快照），重建容器后重试..."
             docker rm -f openlist 2>/dev/null || true
             sudo rm -rf /opt/openlist-data; sudo mkdir -p /opt/openlist-data; sudo chmod 0777 /opt/openlist-data
-            rclone copy dropbox:self-hosted/openlist/data /opt/openlist-data \
+            run_guarded /opt/openlist-data "$RCLONE_STALL_SEC" \
+              rclone copy dropbox:self-hosted/openlist/data /opt/openlist-data \
               --exclude "data.db-wal" --exclude "data.db-shm" --exclude "data.db-journal" \
               --exclude "log/**" --exclude "temp/**"
             docker run -d --restart=unless-stopped -v /opt/openlist-data:/opt/openlist/data \
@@ -517,7 +521,7 @@ jobs:
           sudo mkdir -p ~/.cloudflared
           sudo chown -R runner:runner ~/.cloudflared
           # rclone 以 runner 身份运行：root 运行会在 token 刷新时回写 rclone.conf 属主
-          rclone copy dropbox:self-hosted/.cloudflared ~/.cloudflared
+          timeout 300 rclone copy dropbox:self-hosted/.cloudflared ~/.cloudflared
           # 下载加固（2026-11-08，run 42444338186 实证）: 原 `wget -q <latest 直链>`
           # 静默网络失败（wget rc=4），step 直接 exit 4，同步 step 被 skip、整轮
           # 零产出（且 pending 接棒轮跟着空转一轮）。现统一走仓库内固定版本 +
@@ -592,9 +596,10 @@ jobs:
         run: |
           set -u
           echo "=== 刷新 apt 索引（失败不中止）==="
-          sudo apt-get update -qq || echo "⚠️ apt-get update 失败（继续，install 会再报）"
+          # apt 铁律（同 emby）：必须带超时，镜像源不可达挂住会烧掉整轮
+          timeout 300 sudo apt-get update -qq || echo "⚠️ apt-get update 失败（继续，install 会再报）"
           echo "=== 安装依赖 ==="
-          if sudo apt-get install -y ffmpeg jq coreutils bc p7zip-full; then
+          if timeout 600 sudo apt-get install -y ffmpeg jq coreutils bc p7zip-full; then
             echo "✅ 依赖安装成功"
           else
             echo "⚠️ apt-get install 失败（多为上游包 404 / 索引与镜像不同步），转入能力复核"
@@ -823,7 +828,7 @@ jobs:
           echo "=== 修复优先轮修复成效: $(cat /tmp/ol_round_stats.env 2>/dev/null || echo '无统计数据') ==="
           # 收尾持久化（公共收尾 step 只挂同步模式，修复记录须自行镜像+打包）
           echo "镜像 sync_state → dropbox..."
-          rclone sync "${SYNC_STATE_DIR:-dropbox:self-hosted/openlist/sync_state}" dropbox:sync_state_mirror --create-empty-src-dirs 2>&1 | tail -2 || true
+          timeout 1200 rclone sync "${SYNC_STATE_DIR:-dropbox:self-hosted/openlist/sync_state}" dropbox:sync_state_mirror --create-empty-src-dirs 2>&1 | tail -2 || echo "⚠️ sync_state 镜像超时/失败（不阻断）"
           if backup_sync_state_to_dropbox; then
             echo "marker 打包备份成功"
           else
@@ -1242,7 +1247,7 @@ jobs:
               sudo chmod 644 /tmp/data.db.snapshot 2>/dev/null || true
               NEW_MD5=$(md5sum /tmp/data.db.snapshot 2>/dev/null | awk '{print $1}' || echo "")
               if [ -n "$NEW_MD5" ] && [ "$NEW_MD5" != "$LAST_MD5" ]; then
-                if rclone copyto /tmp/data.db.snapshot dropbox:self-hosted/openlist/data/data.db; then
+                if timeout 300 rclone copyto /tmp/data.db.snapshot dropbox:self-hosted/openlist/data/data.db; then
                   LAST_MD5="$NEW_MD5"
                   echo "[$(date -u +'%H:%M:%SZ')] db 已变化，热备回传完成 ($NEW_MD5)"
                 else
@@ -1274,13 +1279,15 @@ jobs:
           else
             echo "db 已变化（${OPENLIST_DB_MD5_PULL:-none} → ${CUR_MD5}），sync 回传..."
             # 排除 -wal/-shm/-journal 后 sync 镜像（本地为权威副本）
-            rclone sync /opt/openlist-data dropbox:self-hosted/openlist/data \
+            if ! timeout 600 rclone sync /opt/openlist-data dropbox:self-hosted/openlist/data \
               --exclude "data.db-wal" --exclude "data.db-shm" --exclude "data.db-journal" \
-              --exclude "log/**" --exclude "temp/**"
+              --exclude "log/**" --exclude "temp/**"; then
+              echo "::warning::db 回传 sync 超时/失败（上限 600s）——本轮 db 未回传"
+            fi
             # sync 的 exclude 不会删远端对应文件，显式清理可能残留的撕裂源
-            rclone delete dropbox:self-hosted/openlist/data \
+            timeout 120 rclone delete dropbox:self-hosted/openlist/data \
               --include "data.db-wal" --include "data.db-shm" --include "data.db-journal" 2>/dev/null || true
-            echo "回传完成: $(rclone lsl dropbox:self-hosted/openlist/data 2>/dev/null | grep -c .) 个文件"
+            echo "回传完成: $(timeout 300 rclone lsl dropbox:self-hosted/openlist/data 2>/dev/null | grep -c .) 个文件"
           fi
 
       # ===== 自续触发（P2 接力机制）=====

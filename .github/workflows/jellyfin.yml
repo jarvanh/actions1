@@ -151,9 +151,13 @@ jobs:
         run: |
           set -e
           # 挂载点 /content/drive/MyDrive/my/j 即 j:，故 datadir 在远端是 j:jellyfin
+          # 挂死看门狗（同 emby 2026-12-24 事故防护）：rclone copy 写 /opt/jellyfin，
+          # 零字节增长 RCLONE_STALL_SEC(900s) 即杀，避免静默挂到 6h 硬上限烧掉整轮
+          source "$GITHUB_WORKSPACE/.github/scripts/lib/rclone_guard.sh"
           sudo mkdir -p /opt/jellyfin
           sudo chmod 0777 /opt/jellyfin
-          rclone copy "j:jellyfin" /opt/jellyfin \
+          run_guarded /opt/jellyfin "$RCLONE_STALL_SEC" \
+            rclone copy "j:jellyfin" /opt/jellyfin \
             --exclude "data/jellyfin.db-wal" \
             --exclude "data/jellyfin.db-shm" \
             --exclude "data/jellyfin.db-journal" \
@@ -237,7 +241,10 @@ jobs:
           # jellyfin 以 root 运行，本地副本属 root；回传前放开读权限给 runner 身份的 rclone
           sudo chmod -R a+rX /opt/jellyfin 2>/dev/null || true
           echo "回传前 db 指纹: $(sudo md5sum /opt/jellyfin/data/jellyfin.db 2>/dev/null | awk '{print $1}' || echo none)（拉取时 ${JELLYFIN_DB_MD5_PULL:-none}）"
-          rclone sync /opt/jellyfin "j:jellyfin" \
+          # 上传方向看门狗无效（本地目录不变），用 timeout 加体量上限：
+          # 本地副本只有 SQLite/配置级小文件（排除 metadata/cache 后通常 <100MB），
+          # 20 分钟足够；超时失败不阻断收尾（自续 if:always() 会接上，数据留在本地报废）
+          if ! timeout 1200 rclone sync /opt/jellyfin "j:jellyfin" \
             --exclude "data/jellyfin.db-wal" \
             --exclude "data/jellyfin.db-shm" \
             --exclude "data/jellyfin.db-journal" \
@@ -246,9 +253,11 @@ jobs:
             --exclude "data/keyframes/**" \
             --exclude "cache/**" \
             --exclude "log/**" \
-            --exclude "transcodes/**"
+            --exclude "transcodes/**"; then
+            echo "::warning::回传 sync 超时/失败（上限 1200s）——本轮数据未回传，服务照常接力"
+          fi
           # sync 的 exclude 不会删远端对应文件，显式清理可能残留的撕裂源
-          rclone delete "j:jellyfin" \
+          timeout 120 rclone delete "j:jellyfin" \
             --include "data/jellyfin.db-wal" --include "data/jellyfin.db-shm" \
             --include "data/jellyfin.db-journal" 2>/dev/null || true
           echo "回传完成"

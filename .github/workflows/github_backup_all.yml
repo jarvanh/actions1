@@ -263,13 +263,13 @@ jobs:
 
           echo "正在上传到 OneDrive backup/ ..."
           rc=0
-          rclone copy "$ARCHIVE_NAME" "onedrive:backup/" --retries 3 >/dev/null 2>"$ERR_SINK" || rc=$?
+          timeout 3600 rclone copy "$ARCHIVE_NAME" "onedrive:backup/" --retries 3 >/dev/null 2>"$ERR_SINK" || rc=$?
           if [ "$rc" -ne 0 ]; then
             echo "❌ upload_failed archive rc=${rc}" >&2
             exit 1
           fi
           rc=0
-          rclone copy "$ARCHIVE_SHA256" "onedrive:backup/" --retries 3 >/dev/null 2>"$ERR_SINK" || rc=$?
+          timeout 300 rclone copy "$ARCHIVE_SHA256" "onedrive:backup/" --retries 3 >/dev/null 2>"$ERR_SINK" || rc=$?
           if [ "$rc" -ne 0 ]; then
             echo "❌ upload_failed sha256 rc=${rc}" >&2
             exit 1
@@ -277,7 +277,7 @@ jobs:
 
           # A3：只保留最新一份 —— 删掉除了本次包以外的所有 github_repos_*.tar.gz
           echo "正在清理其它历史备份（只保留 ${KEEP_COPIES} 份）..."
-          rclone lsf "onedrive:backup/" --files-only --include "github_repos_*.tar.gz" 2>"$ERR_SINK" | sort -u > "$GREP_OUT" || true
+          timeout 300 rclone lsf "onedrive:backup/" --files-only --include "github_repos_*.tar.gz" 2>"$ERR_SINK" | sort -u > "$GREP_OUT" || true
           while IFS= read -r old; do
             [ -n "$old" ] || continue
             [ "$old" = "$ARCHIVE_NAME" ] && continue

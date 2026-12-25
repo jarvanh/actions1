@@ -53,7 +53,7 @@ jobs:
           ARCHIVE_NAME="self-hosted_latest.tar.gz"
           
           echo "Phase 1: Initial full download..."
-          rclone sync "dropbox:self-hosted" "./self-hosted" -P --retries 5 --retries-sleep 10s --low-level-retries 20 \
+          timeout 3600 rclone sync "dropbox:self-hosted" "./self-hosted" -P --retries 5 --retries-sleep 10s --low-level-retries 20 \
             --exclude "**/logs/**" \
             --exclude "**/cache/**" \
             --exclude "**/.cache/**" \
@@ -63,7 +63,7 @@ jobs:
             
           echo "Phase 2: Catch-up sync 1 (Delta)..."
           sleep 5
-          rclone sync "dropbox:self-hosted" "./self-hosted" -P --retries 5 --retries-sleep 10s --low-level-retries 20 \
+          timeout 3600 rclone sync "dropbox:self-hosted" "./self-hosted" -P --retries 5 --retries-sleep 10s --low-level-retries 20 \
             --exclude "**/logs/**" \
             --exclude "**/cache/**" \
             --exclude "**/.cache/**" \
@@ -73,7 +73,7 @@ jobs:
             
           echo "Phase 3: Catch-up sync 2 (Final Delta)..."
           sleep 5
-          rclone sync "dropbox:self-hosted" "./self-hosted" -P --retries 5 --retries-sleep 10s --low-level-retries 20 \
+          timeout 3600 rclone sync "dropbox:self-hosted" "./self-hosted" -P --retries 5 --retries-sleep 10s --low-level-retries 20 \
             --exclude "**/logs/**" \
             --exclude "**/cache/**" \
             --exclude "**/.cache/**" \
@@ -107,7 +107,7 @@ jobs:
           
           echo "Uploading archive to OneDrive backup/ (Overwriting latest)..."
           # 💡 修改：使用 copy 命令上传同名文件，会自动覆盖 OneDrive backup/ 下的旧包
-          rclone copy "$ARCHIVE_NAME" "onedrive:backup/" -P --retries 3
+          timeout 3600 rclone copy "$ARCHIVE_NAME" "onedrive:backup/" -P --retries 3
           rm -f "$ARCHIVE_NAME"
           
       - name: Send Telegram Notification

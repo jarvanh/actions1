@@ -41,7 +41,8 @@ jobs:
       - name: Run Notion backup
         run: |
           set -euo pipefail
-          rclone copyto \
+          # 元数据级小文件：timeout 防挂死（同 emby 2026-12-24 事故防护口径）
+          timeout 300 rclone copyto \
             "dropbox:self-hosted/notion-backup/notion-cookies.json" \
             /tmp/notion-cookies.json
           python "$GITHUB_WORKSPACE/.github/scripts/notion/backup_notion.py" \

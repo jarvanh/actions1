@@ -447,7 +447,7 @@ jobs:
                         -d '{"path":"/onedrive","page":1,"per_page":10}' | jq -e '.code == 200' >/dev/null; then
                   echo "OpenList OneDrive storage provisioned"
                   tar -I 'zstd -3 -T0' -cf /tmp/openlist-data.tar.zst -C /opt/openlist . \
-                    && rclone copyto /tmp/openlist-data.tar.zst dropbox:self-hosted/openlist-data.tar.zst -vv \
+                    && timeout 300 rclone copyto /tmp/openlist-data.tar.zst dropbox:self-hosted/openlist-data.tar.zst -vv \
                     && rm -f /tmp/openlist-data.tar.zst \
                     || echo "::warning::provision persist failed"
                 else
@@ -831,7 +831,9 @@ jobs:
           RST=/tmp/emby-images-restore
           DST=/var/lib/emby/metadata/library
           rm -rf "$RST" && mkdir -p "$RST"
-          if ! rclone copy "onedrive:backup/emby/images" "$RST" --fast-list \
+          # 挂死看门狗（后台脚本同源防护）：零增长 900s 即杀；失败只告警不阻断
+          source "$GITHUB_WORKSPACE/.github/scripts/lib/rclone_guard.sh"
+          if ! run_guarded "$RST" "$RCLONE_STALL_SEC" rclone copy "onedrive:backup/emby/images" "$RST" --fast-list \
                --transfers 16 --checkers 32 --low-level-retries 20 \
                --onedrive-no-versions --ignore-existing -v; then
             echo "::warning::海报原图下载失败（不影响播放，Emby 会按需重新生成）"
@@ -2336,10 +2338,12 @@ jobs:
             # 与启动恢复侧同口径：小文件多，瓶颈在 OneDrive 的逐文件请求延迟而非带宽
             # metadata/library 同样在这里再排一道：rsync 不可用时的 cp 兜底分支
             # （只拷 config/plugins/metadata/root）不会经过上面的 exclude
-            rclone copy "$STAGE" "$DEST" --fast-list --transfers 16 --checkers 32 \
+            # 挂死看门狗：上传方向本地目录不变，改为 timeout 硬上限（快照 ~160 文件小数据，
+            # 20 分钟足够）；失败只告警，收尾备份会再试
+            if timeout 1200 rclone copy "$STAGE" "$DEST" --fast-list --transfers 16 --checkers 32 \
               --low-level-retries 20 --onedrive-no-versions \
               --exclude 'cache/**' --exclude 'logs/**' --exclude 'transcoding-temp/**' \
-              --exclude 'metadata/library/**' -v
+              --exclude 'metadata/library/**' -v; then
           }
 
           once() {
@@ -2426,7 +2430,7 @@ jobs:
             # 海报原图后台补回的结果：补没补成功只有这里能看到（它不进核心快照，
             # 失败也不影响播放），顺手带上云，最迟 10 分钟可查
             [ -f /opt/logs/img-restore.log ] && tail -c 4096 /opt/logs/img-restore.log > "$T/img-restore.log" || true
-            if rclone copy "$T" "$DEST" --fast-list --low-level-retries 10 \
+            if timeout 300 rclone copy "$T" "$DEST" --fast-list --low-level-retries 10 \
                  >> /opt/logs/status-sync.log 2>&1; then
               echo "$(date '+%F %T') 状态上云完成"
             else
@@ -2773,7 +2777,7 @@ jobs:
               rm -rf /tmp/ol-persist && mkdir -p /tmp/ol-persist
               cp /opt/openlist/config.json /tmp/ol-persist/ 2>/dev/null || true
               cp /opt/openlist/data.db /tmp/ol-persist/ 2>/dev/null || true
-              rclone sync /tmp/ol-persist dropbox:self-hosted/openlist-emby/data/ -vv 2>/dev/null \
+              timeout 600 rclone sync /tmp/ol-persist dropbox:self-hosted/openlist-emby/data/ -vv 2>/dev/null \
                 && echo "OpenList 数据已同步到 openlist-emby（config.json+data.db，无日志）" \
                 || echo "[WARNING] OpenList data persist failed"
               rm -rf /tmp/ol-persist
@@ -2851,11 +2855,13 @@ jobs:
               # zstd 工作内存与 rclone 缓冲，1GB 足够；写死 4GB 只会在根分区紧张时误杀。
               require_free_kb /var/lib/emby $((1024 * 1024)) "emby archive preflight (root, 流式不落盘)"
               # 流式：tar 直接管道进 rcat 上传 OneDrive（含图片缓存），30GB 级 tarball 不落本地盘
-              if sudo tar -I 'zstd -3 -T0' -chf - \
-                --exclude='logs' \
-                --exclude='transcoding-temp' \
+              # 上传方向看门狗无效，用 timeout 加 2× ETA 硬上限（ETA 2700s/实测 25~47min）；
+              # 收尾处预算检查已保障不会超 6h，这里是最后一段保险
+              if timeout 5400 bash -c 'sudo tar -I "zstd -3 -T0" -chf - \
+                --exclude=logs \
+                --exclude=transcoding-temp \
                 -C /var/lib/emby . \
-                | rclone rcat onedrive:backup/emby/emby-backup.tar.zst -v
+                | rclone rcat onedrive:backup/emby/emby-backup.tar.zst -v'
               then
                 echo "📤 全量备份已流式上传 OneDrive:emby-backup/"
                 printf '%s · 全量完成\n' "$(cat /tmp/emby-backup-result 2>/dev/null)" > /tmp/emby-backup-result.tmp

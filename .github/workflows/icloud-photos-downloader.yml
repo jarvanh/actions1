@@ -35,8 +35,9 @@ jobs:
           bash "$GITHUB_WORKSPACE/.github/scripts/rclone/setup_rclone.sh" config
       - name: rclone-run
         run: |
-          sudo apt-get update
-          sudo apt-get install -y fuse3
+          # apt 铁律（同 emby）：必须带超时，镜像源不可达挂住会烧掉整轮
+          timeout 300 sudo apt-get update
+          timeout 300 sudo apt-get install -y fuse3
           sudo mkdir -p /dropbox /mnt/vfs/dropbox /opt/logs
           sudo chown runner:runner /dropbox /mnt/vfs/dropbox /opt/logs
           # 挂载改用 runner 用户（与 emby.yml 一致）：root 身份挂载时 rclone 刷新 token 会把
@@ -133,8 +134,8 @@ jobs:
           APPLE_ID: ${{ secrets.APPLEID }}
           APPLE_PASSWORD: ${{ secrets.APPLEPASSWORD }}
         run: |
-          sudo apt-get update
-          pip install icloudpd
+          timeout 300 sudo apt-get update
+          timeout 600 pip install icloudpd
           icloudpd --list-libraries --cookie-directory /dropbox/self-hosted/iCloudPhotosCookie --username "$APPLE_ID" --password "$APPLE_PASSWORD" --auto-delete
           icloudpd --library SharedSync-6D80D39D-BDF2-49D1-9E6C-1EE9B681177F --directory /openlist/123panCrypt1/iCloudPhotosShared --cookie-directory /dropbox/self-hosted/iCloudPhotosCookie --username "$APPLE_ID" --password "$APPLE_PASSWORD" --auto-delete
           icloudpd --library PrimarySync --directory /openlist/123panCrypt1/iCloudPhotosPersonal --cookie-directory /dropbox/self-hosted/iCloudPhotosCookie --username "$APPLE_ID" --password "$APPLE_PASSWORD" --auto-delete
