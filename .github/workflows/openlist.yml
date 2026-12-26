@@ -394,7 +394,11 @@ jobs:
       # 为空串，兜底留 1 会让定时轮退回串行，并发提速只在手动轮生效。
       OPENLIST_SUBDIR_PARALLEL: ${{ inputs.subdir_parallel || '2' }}
       OPENLIST_PAIR_PARALLEL: ${{ inputs.pair_parallel || '2' }}
-    concurrency: openlist-singleton
+    # 同步轮单例：新手动/定时轮启动时取消旧轮，避免旧轮长时间 session_hold 占住 runner，
+    # 让新一轮提速验证/接力立即获得执行槽位。
+    concurrency:
+      group: openlist-singleton
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     # actions:write 供「自续触发」step 用 GITHUB_TOKEN dispatch 下一轮
     # （workflow_dispatch 是 GITHUB_TOKEN 触发新 run 的两种例外事件之一）
