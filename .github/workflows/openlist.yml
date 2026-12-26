@@ -464,7 +464,7 @@ jobs:
           OPENLIST_DB_MD5_PULL="${OPENLIST_DB_MD5_PULL:-none}"
           echo "OPENLIST_DB_MD5_PULL=$OPENLIST_DB_MD5_PULL" >> "$GITHUB_ENV"
           echo "db 拉取指纹: $OPENLIST_DB_MD5_PULL"
-          docker run -d --restart=unless-stopped -v /opt/openlist-data:/opt/openlist/data -p 5244:5244 -e PUID=0 -e PGID=0 -e UMASK=022 --name="openlist" openlistteam/openlist:beta
+          docker run -d --restart=unless-stopped -v /opt/openlist-data:/opt/openlist/data -p 5244:5244 -e PUID=0 -e PGID=0 -e UMASK=022 --name="openlist" ghcr.io/jarvanh/openlist-concurrent:beta
 
       - name: 校验 OpenList 容器运行状态（失败自动重建，最多 3 次）
         run: |
@@ -489,7 +489,7 @@ jobs:
               --exclude "log/**" --exclude "temp/**"
             docker run -d --restart=unless-stopped -v /opt/openlist-data:/opt/openlist/data \
               -p 5244:5244 -e PUID=0 -e PGID=0 -e UMASK=022 \
-              --name=openlist openlistteam/openlist:beta
+              --name=openlist ghcr.io/jarvanh/openlist-concurrent:beta
             sleep 30
           done
           echo "❌ 重建 3 次后 OpenList 仍未就绪"
