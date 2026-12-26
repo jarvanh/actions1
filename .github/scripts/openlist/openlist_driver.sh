@@ -544,6 +544,39 @@ _ol_refresh_path_cache() {
   sleep "${OPENLIST_FS_REFRESH_WAIT:-5}"
 }
 
+# 目标目录串行预热（2026-12-26 提速）: rclone transfers=6 的多 worker 并发给同一
+# 个不存在目录发 MKCOL → OpenList WebDAV 返回 409 竞争（灰度轮 51885186935
+# 实测 36 个 409 全部集中在新目录开建的前 16 秒）。传前用管理 API 串行建一次：
+#   - 已存在（code 200 或 130007/其他失败含「已存在」）→ 幂等成功
+#   - 上游敏感词拒绝（4444 包装成 500）→ 不挡同步（rclone 走修复管线折叠，
+#     与预热前行为一致）
+# 只预热 dest_path 这一层；子目录由 rclone 逐层建（其重试 retries=3 可消化零星竞争）。
+_ol_prewarm_dest_dir() {
+  local dest="$1" log_file="${2:-}"
+  [[ "$dest" == openlist:* ]] || return 0
+  # 只在 dest 比 remote 根多出路径时才有意义（纯根目录挂载点必然存在）
+  local rel="${dest#openlist:}"
+  rel="${rel#/}"
+  [ -n "$rel" ] || return 0
+  local ol_token mkdir_code
+  ol_token=$(_get_openlist_token 2>/dev/null || true)
+  [ -n "$ol_token" ] || return 0
+  mkdir_code=$(curl -s -m 30 -X POST "http://127.0.0.1:5244/api/fs/mkdir" \
+    -H "Authorization: $ol_token" \
+    -H "Content-Type: application/json" \
+    -d "$(jq -cn --arg p "/${rel}" '{path:$p}')" 2>/dev/null \
+    | jq -r '.code // 0' 2>/dev/null || echo 0)
+  if [ "$mkdir_code" = "200" ]; then
+    echo "📂 目标目录预热: /${rel} 已就绪（新建）" | tee -a "$log_file" 2>/dev/null
+  elif [ "$mkdir_code" = "0" ]; then
+    echo "⚠️ 目标目录预热: API 不可达，跳过（rclone 会自行建目录）" | tee -a "$log_file" 2>/dev/null
+  else
+    # 500（敏感词 4444 包装）/130007（已存在）等: 已存在是常态，失败走原路径
+    echo "📂 目标目录预热: /${rel} 返回 ${mkdir_code}（已存在或由修复管线处理）" | tee -a "$log_file" 2>/dev/null
+  fi
+  return 0
+}
+
 _backend_write_probe() {
   [ "${OPENLIST_BACKEND_WRITE_PROBE:-1}" = "0" ] && return 0
   [[ "$1" == openlist:* ]] || return 0
@@ -718,13 +751,14 @@ _refresh_openlist_cache() {
   # 完成"，赌错会让 diff 读到 stale 列表、把已落盘文件当缺失 → 白重传 + 修复管线空跑，
   # 所以**不要默默调小**: 要跑一轮对比"缺失文件数 / 修复触发量 / 重传量"再定。
   # 0 = 不等（仅调试用）。
-  # 默认 60 → **40**（2026-09-15 实测依据）: 对比轮 `34949253305`（sleep=30，6 次调用
-  # = 3min）与基线轮（sleep=60，14 次 = 14min）相比，**「重启前后列表不一致」两侧都是 0**
-  # ⇒ 30s 未观察到 stale 症状；取 40 留 1/3 余量（14 次 × 40s ≈ 9min，省 ~5min/轮）。
-  # 进一步压缩的判定条件: 在**高写入轮**（传输量 ≫ 2GB）里若出现"缺失数/修复触发量异常
-  # 抬升"或「重启前后列表不一致」，即说明递归刷新 40s 不够，回退 60。
-  local _rsleep="${OPENLIST_FS_REFRESH_SLEEP:-40}"
-  [[ "$_rsleep" =~ ^[0-9]+$ ]] || _rsleep=40
+  # 默认 60 → 40 → **30**（2026-12-26 提速）: 对比轮 `34949253305`（sleep=30）实测
+  # 「重启前后列表不一致」两侧都是 0 ⇒ 30s 无 stale 症状；灰度轮 51885186935（并发镜像、
+  # 传输 3.97GB）missing 仅 6，进一步佐证刷新等待有裕度。30s × ~13 次/轮 ≈ 6.5min，
+  # 比 40s 省 ~2.2min/轮。
+  # 回退判定条件: 高写入轮（传输量 ≫ 2GB）若出现"缺失数/修复触发量异常抬升"或
+  # 「重启前后列表不一致」抬升，说明 30s 不够，回退 40。
+  local _rsleep="${OPENLIST_FS_REFRESH_SLEEP:-30}"
+  [[ "$_rsleep" =~ ^[0-9]+$ ]] || _rsleep=30
   echo "等待缓存刷新完成 (${_rsleep}s)..."
   [ "$_rsleep" -gt 0 ] && sleep "$_rsleep"
 

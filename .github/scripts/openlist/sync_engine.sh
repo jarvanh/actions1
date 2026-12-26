@@ -503,6 +503,16 @@ sync_with_logging() {
       # wopan176 的 OAuth access token 有效期约 5 分钟，长时间同步会过期
       _refresh_ol_drivers "$LOG_FILENAME"
 
+      # 目标目录串行预热（2026-12-26 提速）: 灰度轮 51885186935 实测 36 个
+      # `Update mkParentDir failed: Conflict: 409` 全部集中在一个新目录的
+      # 前 16 秒内 —— rclone transfers=6 的多个 worker 同时给同一个「不存在的
+      # 目标目录」发 MKCOL，OpenList WebDAV 对并发建目录返回 409 竞争。
+      # 传前用 API 串行建一次（幂等：已存在返回 200/130007 均视为成功），
+      # 让 rclone 落到「目录已存在」路径，消掉这批 409 及其 3 次重试。
+      if declare -F _ol_prewarm_dest_dir >/dev/null 2>&1; then
+        _ol_prewarm_dest_dir "$dest_path" "$LOG_FILENAME"
+      fi
+
       # 二次预检熔断：驱动刷新方法1 load_all 失败后走容器重启时，"重启成功"只证明
       # 容器活了，不证明后端驱动登录有效（run 33026674750: baidupan 登录
       # 失效，重启容器判成功后放行，rclone PUT 全部 409 Conflict 并空转

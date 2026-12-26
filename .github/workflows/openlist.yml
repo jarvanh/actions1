@@ -161,16 +161,17 @@ on:
           - "3"
           - "4"
       fs_refresh_sleep:
-        # 缓存刷新等待秒数（默认 40；2026-09-14 由 60 调低）。可调是为了**可测量地**
+        # 缓存刷新等待秒数（默认 30；2026-12-26 由 40 调低）。可调是为了**可测量地**
         # 优化: 60s 时代一轮被调 ~14 次 ⇒ 60s × 14 = 14min，占 72min 短轮的 19%；
-        # 实测 30s 无 stale 症状后取 40 留余量。
+        # 对比轮 34949253305 实测 30s 无 stale 症状（「重启前后列表不一致」=0）；
+        # 并发镜像灰度轮 51885186935（3.97GB 高写入）missing 仅 6 佐证裕度充足。
         # ⚠️ 调小前必须对比"缺失文件数 / 修复触发量 / 重传量"——这个 sleep 在赌
         # "递归刷新 N 秒内完成"，赌错会让 diff 读到 stale 列表、把已落盘文件当缺失
         # 而白重传。0 = 不等（仅调试）。
-        description: "同步模式: 缓存刷新等待秒数（默认 40；实测 30s 无 stale 症状、取 40 留余量。调到 30 以下需在高写入轮对比缺失数/修复量）"
+        description: "同步模式: 缓存刷新等待秒数（默认 30；实测 30s 无 stale 症状。若高写入轮出现缺失数抬升则回退 40）"
         required: false
         type: number
-        default: 40
+        default: 30
       sync_budget_min:
         # 唯一影响"一轮跑多久"的旋钮（2026-09-15 加）。
         # 调短 = 快速迭代: 完整日志/结论从 5.5h 降到 e.g. 30–90min；生产跑量用默认 320。
@@ -387,7 +388,7 @@ jobs:
       # 兜底值必须与入参默认一致（6）: schedule 触发时 inputs.transfers 为空串，
       # 兜底留旧值会让定时轮退回低并发（并发提速只在手动轮生效）。
       OPENLIST_TRANSFERS: ${{ inputs.transfers || '6' }}
-      OPENLIST_CHECKERS: "8"
+      OPENLIST_CHECKERS: "16"
       # auto-split 顶层子目录并行数（1=串行，行为与历史版本一致）
       # 兜底值必须与入参默认一致（2）: schedule 触发时 inputs.subdir_parallel
       # 为空串，兜底留 1 会让定时轮退回串行，并发提速只在手动轮生效。
@@ -867,7 +868,7 @@ jobs:
           # 生产跑量仍用默认 320。见下方 clamp 与 _budget_scaled 的说明。
           SYNC_BUDGET_MIN: ${{ github.event.inputs.sync_budget_min || '320' }}
           # 缓存刷新等待（默认 40）: 见入参说明
-          FS_REFRESH_SLEEP: ${{ github.event.inputs.fs_refresh_sleep || '40' }}
+          FS_REFRESH_SLEEP: ${{ github.event.inputs.fs_refresh_sleep || '30' }}
         run: |
           source /tmp/load_all.sh
           # P0 趋势: 记录同步工作开始时间（收尾时算本轮历时）
@@ -921,7 +922,7 @@ jobs:
           export OPENLIST_STEP_TAIL_RESERVE_SECONDS="${OPENLIST_STEP_TAIL_RESERVE_SECONDS:-480}"
           # 缓存刷新等待秒数（默认 40，与 input 默认一致；非正整数回落 40）
           case "${FS_REFRESH_SLEEP}" in
-            ''|*[!0-9]*) FS_REFRESH_SLEEP=40 ;;
+            ''|*[!0-9]*) FS_REFRESH_SLEEP=30 ;;
           esac
           export OPENLIST_FS_REFRESH_SLEEP="${FS_REFRESH_SLEEP}"
           export OPENLIST_SYNC_DEADLINE_EPOCH=$(( $(date +%s) + OPENLIST_SYNC_BUDGET_SECONDS ))
