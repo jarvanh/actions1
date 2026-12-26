@@ -295,20 +295,35 @@ for _i in $(seq 1 $(( HANDOFF_SERVING_WAIT_SEC / 5 ))); do
       # 发布 backend.rc；serving 却在 cutoff 后 ~11s 就到，旧窗口在发布前就关闭
       # rsyncd，继任者必然接不到包（run 51868251515 实锤：直取 11s 起跑、探测
       # rc=0，仍因 payload 迟到而 600s 超时）。
-      # 修法：两段式等待 —— ① 先等本机 payload 发布落地（backend.rc/dump.rc
-      # 出现，上限 600s；发布 = 继任者此刻拉才拉得到）；② 发布后仍按 ai-fetch.json
-      # 收尾信号再关 rsyncd（≤180s）。任一段超时都强制关（rsyncd 不是正确性依赖）。
+      # 修法：两段式等待 —— ① 先等本机 payload **终态**落地（上限 900s；
+      # 终态 = backend.package.rc 或 backend.rc 为 0/1，或 dump.rc 为 0/1）；
+      # ② 发布后仍按 ai-fetch.json 收尾信号再关 rsyncd（≤180s）。任一段超时
+      # 都强制关（rsyncd 不是正确性依赖）。
+      # ⚠️ 2026-12-26 run 51935257586 实锤：ai-archives.sh 在第 2.5 段先写
+      # backend.name 与 dump.rc=2（占位「非 OmniRoute」），随后 CPA 打包要
+      # ~14min 才落 backend.package.rc；原判定把占位 dump.rc=2 / 提前出现的
+      # backend.rc 误当成「已发布」，rsyncd 在 serving 后 180s 就关门，继任者
+      # 首探测 rc=0 却再也没拉到包，白等 600s 报 backend_payload_timeout。
+      # 故只认真正的终态文件（rc 为 0 或 1），且上限抬到 900s 覆盖慢打包。
       # 改名让位顺延到 stop_rsyncd 之后（主机名空窗多 ~1 分钟，15s 快轮询可找回）。
       if [ -n "${SID:-}" ]; then
         _PAYLOAD_DIR=/tmp/handoff-ai-payload
         _aiwait=0
         _published=0
-        echo "⏳ [cutover] 等本机 AI payload 发布（backend.rc/dump.rc 出现，≤600s）…"
-        while [ "$_aiwait" -lt 600 ]; do
-          if [ -f "$_PAYLOAD_DIR/backend.rc" ] || [ -f "$_PAYLOAD_DIR/dump.rc" ] \
+        _payload_terminal() {
+          local f="$1" rc
+          [ -f "$f" ] || return 1
+          rc="$(tr -d '[:space:]' < "$f" 2>/dev/null || true)"
+          [ "$rc" = 0 ] || [ "$rc" = 1 ]
+        }
+        echo "⏳ [cutover] 等本机 AI payload 终态发布（backend.package.rc/backend.rc/dump.rc=0|1，≤900s）…"
+        while [ "$_aiwait" -lt 900 ]; do
+          if _payload_terminal "$_PAYLOAD_DIR/backend.package.rc" \
+             || _payload_terminal "$_PAYLOAD_DIR/backend.rc" \
+             || _payload_terminal "$_PAYLOAD_DIR/dump.rc" \
              || [ ! -d "$_PAYLOAD_DIR" ]; then
             _published=1
-            echo "✅ [cutover] 本机 AI payload 已发布（等待 ${_aiwait}s），转入收尾等待"
+            echo "✅ [cutover] 本机 AI payload 终态已发布（等待 ${_aiwait}s），转入收尾等待"
             break
           fi
           # 继任者已提前收尾（快传成功/已放弃）→ 无需再等发布
@@ -320,8 +335,8 @@ for _i in $(seq 1 $(( HANDOFF_SERVING_WAIT_SEC / 5 ))); do
           esac
           sleep 5; _aiwait=$((_aiwait + 5))
         done
-        if [ "$_aiwait" -ge 600 ]; then
-          echo "⚠️ [cutover] payload 发布等待 600s 超时（打包失败/未启用 ai-archives），关闭 rsyncd（保底）"
+        if [ "$_aiwait" -ge 900 ]; then
+          echo "⚠️ [cutover] payload 发布等待 900s 超时（打包失败/未启用 ai-archives），关闭 rsyncd（保底）"
         elif [ "$_published" = "1" ]; then
           _aiwait=0
           echo "⏳ [cutover] 等继任者 AI 快路径收尾（≤180s；dropbox:…/ai-fetch.json）…"
