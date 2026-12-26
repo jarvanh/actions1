@@ -1,7 +1,7 @@
 # OpenList WoPan 并发上传版：源码内编译（CGO_ENABLED=0 静态）+ 官方 beta 基镜像
 FROM golang:1.27-alpine AS builder
 WORKDIR /src
-RUN apk add --no-cache git
+RUN apk add --no-cache git curl jq tar
 COPY .sdk-wopan/ /src/.sdk-wopan/
 COPY go.mod go.sum ./
 RUN sed -i 's#=> ./.sdk-wopan#=> /src/.sdk-wopan#' go.mod
