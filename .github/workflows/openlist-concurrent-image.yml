@@ -1,0 +1,46 @@
+# OpenList WoPan 并发上传版镜像构建（2026-12-26）
+# 把 data7 源码树（含 .sdk-wopan 改造 SDK 与 drivers/wopan patch）打进
+# docker build context，构建静态二进制并推送 ghcr。
+# 镜像基于官方 openlistteam/openlist:beta，仅替换二进制。
+name: openlist-concurrent-image
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [wopan-concurrent-image]
+    paths: ['docker/openlist-concurrent/**']
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency: openlist-concurrent-image
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.ref }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebacffe6e080203c56fd6a71e5b
+
+      - name: Login to GHCR
+        uses: docker/login-action@9780b0c442fbb1117ed291eefefd7332174b1e51
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83
+        with:
+          context: docker/openlist-concurrent
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/openlist-concurrent:beta
+          platforms: linux/amd64
