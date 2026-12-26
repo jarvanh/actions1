@@ -290,22 +290,52 @@ for _i in $(seq 1 $(( HANDOFF_SERVING_WAIT_SEC / 5 ))); do
       # 正从本机 rsyncd 拉取（~30-60s），而 serving 由聊天网关健康触发（常在
       # 90-100s 就到）→ 此前立即 stop_rsyncd 会把快路径掐死（实测 omnivol 只传到
       # 130MB，AI 被迫走 Dropbox 回退）。
-      # 修法：serving 后**先等 AI 传输收尾**再关通道 —— 轮询继任者的
-      # fast.ok（拉完了）或 fail.reason（放弃了），≤180s；超时也关（保底）。
+      # 2026-12-26 事故修复：旧固定 180s 窗口仍有缺口 —— 本机 ai-archives 要先
+      # 打包（cliproxyapi 516MB dashboard.db 实测 6-10min）才向 /tmp/handoff-ai-payload
+      # 发布 backend.rc；serving 却在 cutoff 后 ~11s 就到，旧窗口在发布前就关闭
+      # rsyncd，继任者必然接不到包（run 51868251515 实锤：直取 11s 起跑、探测
+      # rc=0，仍因 payload 迟到而 600s 超时）。
+      # 修法：两段式等待 —— ① 先等本机 payload 发布落地（backend.rc/dump.rc
+      # 出现，上限 600s；发布 = 继任者此刻拉才拉得到）；② 发布后仍按 ai-fetch.json
+      # 收尾信号再关 rsyncd（≤180s）。任一段超时都强制关（rsyncd 不是正确性依赖）。
       # 改名让位顺延到 stop_rsyncd 之后（主机名空窗多 ~1 分钟，15s 快轮询可找回）。
       if [ -n "${SID:-}" ]; then
+        _PAYLOAD_DIR=/tmp/handoff-ai-payload
         _aiwait=0
-        echo "⏳ [cutover] 等继任者 AI 快路径收尾（≤180s；dropbox:…/ai-fetch.json）…"
-        while [ "$_aiwait" -lt 180 ]; do
+        _published=0
+        echo "⏳ [cutover] 等本机 AI payload 发布（backend.rc/dump.rc 出现，≤600s）…"
+        while [ "$_aiwait" -lt 600 ]; do
+          if [ -f "$_PAYLOAD_DIR/backend.rc" ] || [ -f "$_PAYLOAD_DIR/dump.rc" ] \
+             || [ ! -d "$_PAYLOAD_DIR" ]; then
+            _published=1
+            echo "✅ [cutover] 本机 AI payload 已发布（等待 ${_aiwait}s），转入收尾等待"
+            break
+          fi
+          # 继任者已提前收尾（快传成功/已放弃）→ 无需再等发布
           _af="$(rclone cat "${HANDOFF_REMOTE_DIR%/}/ai-fetch.json" 2>/dev/null | jq -r '.ai_fetch // empty' 2>/dev/null)"
           case "$_af" in
             done|giveup|timeout|skipped)
-              echo "✅ [cutover] AI 传输已收尾（ai_fetch=$_af，等待 ${_aiwait}s）"
+              echo "✅ [cutover] 继任者 AI 传输已收尾（ai_fetch=$_af，等待 ${_aiwait}s）"
               break ;;
           esac
           sleep 5; _aiwait=$((_aiwait + 5))
         done
-        [ "$_aiwait" -ge 180 ] && echo "⚠️ [cutover] AI 收尾等待超时 180s，关闭 rsyncd（保底，快路径可能未完成）"
+        if [ "$_aiwait" -ge 600 ]; then
+          echo "⚠️ [cutover] payload 发布等待 600s 超时（打包失败/未启用 ai-archives），关闭 rsyncd（保底）"
+        elif [ "$_published" = "1" ]; then
+          _aiwait=0
+          echo "⏳ [cutover] 等继任者 AI 快路径收尾（≤180s；dropbox:…/ai-fetch.json）…"
+          while [ "$_aiwait" -lt 180 ]; do
+            _af="$(rclone cat "${HANDOFF_REMOTE_DIR%/}/ai-fetch.json" 2>/dev/null | jq -r '.ai_fetch // empty' 2>/dev/null)"
+            case "$_af" in
+              done|giveup|timeout|skipped)
+                echo "✅ [cutover] AI 传输已收尾（ai_fetch=$_af，等待 ${_aiwait}s）"
+                break ;;
+            esac
+            sleep 5; _aiwait=$((_aiwait + 5))
+          done
+          [ "$_aiwait" -ge 180 ] && echo "⚠️ [cutover] AI 收尾等待超时 180s，关闭 rsyncd（保底，快路径可能未完成）"
+        fi
       fi
       stop_rsyncd
       # 让出 openclaw 主机名（改名而非 logout：本机仍在 tailnet，回退可达）
