@@ -957,6 +957,9 @@ jobs:
           # 注册完成后立即刷新，让"总任务"在同步开始前就是全量
           progress_reload
 
+          echo "=== 同步前目录树预建（增量幂等: 原名优先, 敏感词落 hash8）==="
+          bash .github/scripts/openlist/prebuild_dirs.sh --all || echo "⚠️ 目录预建失败（不阻断同步, 折叠管线兜底）"
+
           echo "=== 开始同步所有任务 ==="
           run_all_tasks
           if [ "${SYNC_TIME_EXHAUSTED:-0}" = "1" ]; then
