@@ -2928,17 +2928,38 @@ jobs:
           IP_LOC="$(printf '%s' "${IP_INFO}" | jq -r '[.city, .region, (.country_code // .country)] | map(select(. != null and . != "")) | join(", ")')"
           PUB_IP="${PUB_IP:-未知}"; IP_ISP="${IP_ISP:-未知}"; IP_ASN="${IP_ASN:-}"; IP_ORG="${IP_ORG:-未知}"; IP_LOC="${IP_LOC:-未知}"
 
-          # 当前生效 AI 网关 + 回退原因（状态文件由 AI 网关启动步骤写入）
-          AI_BACKEND="omniroute"
+          # 当前生效 AI 网关 + 回退原因（状态文件由 AI 网关启动步骤收口时原子写入）
+          # 2026-12-27 修正：run-ai-gateway.sh 开头会把 BACKEND_STATE 截断为空（: > $BACKEND_STATE），
+          # 收口时才写终值。继任轮网关由 ai-priority 后台收口，Notify 先跑 —— 旧逻辑对
+          # 空文件回落硬编码默认 omniroute，误报「OmniRoute·本轮起点」（run 52008196508
+          # 实测：实际后端为 CLIProxyAPI）。改为：文件非空 → 权威；空且脚本在跑 →
+          # 如实报「启动中」；空且脚本不在 → 容器实况探测兜底（与 setup-env.sh 的
+          # ACTIVE_BACKEND_REPORT 探测链同口径：容器优先，env/端口殿后）。
+          AI_BACKEND=""
           AI_FALLBACK_REASON=""
-          AI_START_BACKEND="omniroute"
-          if [ -f /tmp/active-ai-backend.env ]; then
+          AI_START_BACKEND=""
+          AI_INFLIGHT=""
+          if [ -s /tmp/active-ai-backend.env ]; then
             AI_BACKEND=$(grep '^ACTIVE_BACKEND=' /tmp/active-ai-backend.env | tail -n 1 | cut -d= -f2- || true)
             AI_FALLBACK_REASON=$(grep '^FALLBACK_REASON=' /tmp/active-ai-backend.env | tail -n 1 | cut -d= -f2- || true)
             AI_START_BACKEND=$(grep '^START_BACKEND=' /tmp/active-ai-backend.env | tail -n 1 | cut -d= -f2- || true)
+          elif pgrep -f 'run-ai-gateway.sh' >/dev/null 2>&1; then
+            AI_INFLIGHT=1
+          else
+            _ai_docker_names() { docker ps --format '{{.Names}}' 2>/dev/null || true; }
+            _ai_port20128() { ss -ltn 2>/dev/null | grep -q ':20128 '; }
+            if _ai_docker_names | grep -qx 'omniroute'; then
+              AI_BACKEND="omniroute"           # OmniRoute 容器在跑（最权威）
+            elif _ai_docker_names | grep -q '^clirelay-'; then
+              AI_BACKEND="clirelay"            # CliRelay 全家桶（compose 项目 clirelay）
+            elif _ai_docker_names | grep -qE '^(cliproxyapi|cli-proxy-api)$'; then
+              AI_BACKEND="cliproxyapi"         # 裸 CLIProxyAPI
+            elif _ai_port20128; then
+              AI_BACKEND="cliproxyapi"         # 无标记但 20128 在听 → CPA 系
+            fi
           fi
-          AI_START_BACKEND="${AI_START_BACKEND:-omniroute}"
-          AI_BACKEND="${AI_BACKEND:-omniroute}"
+          AI_BACKEND="${AI_BACKEND:-unknown}"
+          AI_START_BACKEND="${AI_START_BACKEND:-$AI_BACKEND}"
 
           # 恢复来源（2026-10-23）：主包正常时不必提示；用了历史 revision 必须
           # 告知是哪个版本、创建于何时 —— 否则「悄悄回退」看起来像正常启动。
@@ -3022,25 +3043,30 @@ jobs:
 
           # 三后端显示映射（2026-12-04 改）：状态按「起始 vs 生效」判，
           # 不再把 CliRelay/CLIProxyAPI 一律标成「已降级」—— 起点就是它时是常态。
-          case "$AI_BACKEND" in
-            omniroute)   _ai_backend="OmniRoute" ;;
-            clirelay)    _ai_backend="CliRelay" ;;
-            cliproxyapi) _ai_backend="CLIProxyAPI" ;;
-            *)           _ai_backend="$AI_BACKEND" ;;
-          esac
-          if [ "$AI_BACKEND" = "$AI_START_BACKEND" ]; then
-            _ai_state="本轮起点"
-          else
-            _ai_state="⚠️ 已降级（起始 ${AI_START_BACKEND}）"
-          fi
-          # 后端**标识**是机器值 → <code>；「主用」是自然语言结论 → 裸文本。
-          # 此前二者拼成一个串整段套 <code>，等于让自然语言冒充机器值（规范 · 取值行口径）
+          # 2026-12-27 增「启动中」态：继任轮实况未定时不硬断言后端。
           tg_add_section msg "🤖 AI 网关 · 1"
-          tg_add_block msg "$(tree_lines "后端：<code>$(escape_html "${_ai_backend}")</code> · $(escape_html "${_ai_state}")")"
-          if [ "$AI_START_BACKEND" != "$AI_BACKEND" ]; then
-            tg_add_note msg "起始：${AI_START_BACKEND}（已降级到 ${AI_BACKEND}）"
+          if [ -n "$AI_INFLIGHT" ]; then
+            tg_add_block msg "$(tree_lines "后端：<code>⏳ 启动中</code> · 实况以 AI 网关收口通知为准")"
+            tg_add_note msg "状态文件尚未落定（run-ai-gateway.sh 运行中）"
           else
-            tg_add_note msg "起始：${AI_START_BACKEND}"
+            case "$AI_BACKEND" in
+              omniroute)   _ai_backend="OmniRoute" ;;
+              clirelay)    _ai_backend="CliRelay" ;;
+              cliproxyapi) _ai_backend="CLIProxyAPI" ;;
+              unknown)     _ai_backend="未检出" ;;
+              *)           _ai_backend="$AI_BACKEND" ;;
+            esac
+            if [ "$AI_BACKEND" = "$AI_START_BACKEND" ]; then
+              _ai_state="本轮起点"
+            else
+              _ai_state="⚠️ 已降级（起始 ${AI_START_BACKEND}）"
+            fi
+            tg_add_block msg "$(tree_lines "后端：<code>$(escape_html "${_ai_backend}")</code> · $(escape_html "${_ai_state}")")"
+            if [ "$AI_START_BACKEND" != "$AI_BACKEND" ]; then
+              tg_add_note msg "起始：${AI_START_BACKEND}（已降级到 ${AI_BACKEND}）"
+            else
+              tg_add_note msg "起始：${AI_START_BACKEND}"
+            fi
           fi
           if [ -n "$AI_FALLBACK_REASON" ]; then
             tg_add_note msg "回退原因：${AI_FALLBACK_REASON}"
