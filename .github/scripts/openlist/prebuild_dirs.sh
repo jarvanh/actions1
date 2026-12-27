@@ -58,8 +58,8 @@ ol_exists() { # <path> → 0=存在
   [ "$(echo "$d" | jq -r '.code // 0' 2>/dev/null)" = "200" ]
 }
 
-src_tree() {
-  rclone lsf -R "$1" 2>/dev/null | grep '/$' | sed 's|/$||'
+src_tree() { # <source_remote> [rclone 过滤参数...]
+  rclone lsf -R "$1" "${@:2}" 2>/dev/null | grep '/$' | sed 's|/$||'
 }
 
 # 目标端实际目录全集（BFS 逐层，只走源端有的分支）。Python 子进程用环境变量拿 token。
@@ -93,7 +93,7 @@ def list_dirs(path, tries=2):
 found=set()
 frontier=[""]
 depth=0
-while frontier and depth<8:
+while frontier and depth<16:
     nxt=[]
     with concurrent.futures.ThreadPoolExecutor(max_workers=int(os.environ.get("PREBUILD_PARALLEL","6"))) as ex:
         for rel, dirs in ex.map(lambda r: (r, list_dirs(f"{root}/{r}".rstrip("/"))), frontier):
@@ -107,12 +107,19 @@ print("\n".join(sorted(found)))
 PYEOF
 }
 
-prebuild_pair() { # <source_remote> <dest_mount_path> <label>
-  local src="$1" dst="$2" label="$3"
+prebuild_pair() { # <source_remote> <dest_mount_path> <label> [rclone 过滤参数...]
+  local src="$1" dst="$2" label="$3"; shift 3
+  local -a rclone_filters=()
+  while [ $# -ge 2 ]; do
+    if [ "$1" = "--exclude" ]; then
+      rclone_filters+=("--exclude" "$2"); shift 2; continue
+    fi
+    shift 1
+  done
   local t0=$(date +%s)
   echo "──── 目录预建: $label（$src → $dst）────"
   local src_list="$STATE_DIR/src_${label}.txt"
-  src_tree "$src" > "$src_list"
+  src_tree "$src" "${rclone_filters[@]}" > "$src_list"
   local src_n
   src_n=$(grep -c . "$src_list" 2>/dev/null || echo 0)
   echo "  源端目录: $src_n"
@@ -164,13 +171,25 @@ prebuild_pair() { # <source_remote> <dest_mount_path> <label>
 
 prebuild_all() {
   echo "═══ 同步前目录树预建（增量）═══"
-  local _e _id _src _dst _name label
+  local _e _id _src _dst _name _extra label
+  local -a _filters=()
   for _e in "${SYNC_TASK_REGISTRY[@]}"; do
     # 字段序（task_engine.sh SYNC_TASK_REGISTRY）: id|源端|目标端|任务名|附加参数
-    IFS='|' read -r _id _src _dst _name _ <<< "$_e"
+    IFS='|' read -r _id _src _dst _name _extra <<< "$_e"
     [[ "$_dst" == openlist:* ]] || continue
+    # 附加参数里只取 --exclude 对（预建不应为被排除的子树建目录）
+    _filters=()
+    read -r -a _args <<< "${_extra:-}"
+    _ai=0
+    while [ $_ai -lt ${#_args[@]} ]; do
+      if [ "${_args[$_ai]}" = "--exclude" ] && [ $(( _ai + 1 )) -lt ${#_args[@]} ]; then
+        _filters+=("--exclude" "${_args[$(( _ai + 1 ))]}")
+        _ai=$((_ai + 2)); continue
+      fi
+      _ai=$((_ai + 1))
+    done
     label=$(echo "${_dst#openlist:}" | tr '/' '_')
-    prebuild_pair "$_src" "${_dst#openlist:}" "$label"
+    prebuild_pair "$_src" "${_dst#openlist:}" "$label" "${_filters[@]}"
   done
   echo "═══ 目录预建全部完成 ═══"
 }
