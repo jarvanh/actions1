@@ -25,7 +25,7 @@ set -uo pipefail
 
 PREBUILD_MAX_PER_PAIR="${PREBUILD_MAX_PER_PAIR:-800}"
 PREBUILD_SLEEP="${PREBUILD_SLEEP:-0.15}"
-PREBUILD_PARALLEL="${PREBUILD_PARALLEL:-6}"
+PREBUILD_PARALLEL="${PREBUILD_PARALLEL:-4}"
 STATE_DIR="/tmp/ol_prebuild"
 mkdir -p "$STATE_DIR"
 
@@ -89,7 +89,20 @@ def list_dirs(path, tries=3):
         try:
             d=call(path)
             if d.get("code")==200:
-                return [c["name"] for c in ((d.get("data") or {}).get("content") or []) if c.get("is_dir")]
+                content=(d.get("data") or {}).get("content")
+                if isinstance(content, list) and len(content)>0:
+                    return [c["name"] for c in content if c.get("is_dir")]
+                # code=200 + content=[] 可能只是冷缓存/并发降级空响应。
+                # 用 fs/get 复核路径确实是可读空目录，否则继续重试。
+                if isinstance(content, list) and len(content)==0:
+                    try:
+                        g=urllib.request.Request(f"{API}/api/fs/get", data=json.dumps(
+                            {"path":path,"password":""}).encode(), method="POST",
+                            headers={"Authorization": token, "Content-Type":"application/json"})
+                        with urllib.request.urlopen(g,timeout=90) as r2: gd=json.load(r2)
+                        if gd.get("code")==200 and (gd.get("data") or {}).get("is_dir"):
+                            return []
+                    except Exception: pass
         except Exception: pass
         time.sleep(1.5**i)
     print(f"WARN: BFS branch lost (list failed {tries}x): {path}", file=sys.stderr)
