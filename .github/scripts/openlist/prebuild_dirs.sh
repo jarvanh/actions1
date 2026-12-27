@@ -164,19 +164,24 @@ prebuild_pair() { # <source_remote> <dest_mount_path> <label>
 
 prebuild_all() {
   echo "═══ 同步前目录树预建（增量）═══"
-  local _e _src _dst _name label
+  local _e _id _src _dst _name label
   for _e in "${SYNC_TASK_REGISTRY[@]}"; do
-    IFS='|' read -r _ _ _dst _name _ <<< "$_e"
+    # 字段序（task_engine.sh SYNC_TASK_REGISTRY）: id|源端|目标端|任务名|附加参数
+    IFS='|' read -r _id _src _dst _name _ <<< "$_e"
     [[ "$_dst" == openlist:* ]] || continue
-    IFS='|' read -r _ _ _src _ <<< "$_e"
     label=$(echo "${_dst#openlist:}" | tr '/' '_')
     prebuild_pair "$_src" "${_dst#openlist:}" "$label"
   done
   echo "═══ 目录预建全部完成 ═══"
 }
 
-case "${1:-}" in
-  --all) prebuild_all ;;
-  *) [ $# -ge 2 ] || { echo "用法: prebuild_dirs.sh <src> <dst_mount> | --all"; exit 2; }
-     prebuild_pair "$1" "${2#openlist:}" "$(echo "${2#openlist:}" | tr '/' '_')" ;;
-esac
+# source 模式（workflow 内）由调用方显式调 prebuild_all/prebuild_pair;
+# 直接执行（调试）走 case。set -u 下空注册表给友好报错。
+if [ "${PREBUILD_SOURCED:-0}" != "1" ]; then
+  case "${1:-}" in
+    --all) [ ${#SYNC_TASK_REGISTRY[@]:-0} -gt 0 ] 2>/dev/null || { echo "❌ SYNC_TASK_REGISTRY 未定义（需先 source load_all.sh）"; exit 2; }
+           prebuild_all ;;
+    *) [ $# -ge 2 ] || { echo "用法: prebuild_dirs.sh <src> <dst_mount> | --all"; exit 2; }
+       prebuild_pair "$1" "${2#openlist:}" "$(echo "${2#openlist:}" | tr '/' '_')" ;;
+  esac
+fi

@@ -958,7 +958,9 @@ jobs:
           progress_reload
 
           echo "=== 同步前目录树预建（增量幂等: 原名优先, 敏感词落 hash8）==="
-          bash .github/scripts/openlist/prebuild_dirs.sh --all || echo "⚠️ 目录预建失败（不阻断同步, 折叠管线兜底）"
+          # 必须 source 而非 bash 子进程: 依赖本 shell 的 _get_openlist_token（openlist_api.sh）
+          # 与 SYNC_TASK_REGISTRY（task_engine.sh, bash 数组无法 export）
+          PREBUILD_SOURCED=1 source .github/scripts/openlist/prebuild_dirs.sh; prebuild_all || echo "⚠️ 目录预建失败（不阻断同步, 折叠管线兜底）"
 
           echo "=== 开始同步所有任务 ==="
           run_all_tasks
