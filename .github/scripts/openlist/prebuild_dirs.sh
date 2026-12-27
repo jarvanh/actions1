@@ -81,7 +81,10 @@ def call(path):
         {"path":path,"page":1,"per_page":0,"page_token":"","refresh":False}).encode(),
         method="POST", headers={"Authorization": token, "Content-Type":"application/json"})
     with urllib.request.urlopen(req,timeout=90) as resp: return json.load(resp)
-def list_dirs(path, tries=2):
+def list_dirs(path, tries=3):
+    # tries=3（2026-12-27 复核轮教训）: 冷缓存时 Crypt 层单次 list 可达 90s,
+    #   2 次重试不够 → 分支被误判为缺失 → 白跑一轮 mkdir（幂等无害但费时费配额）。
+    #   失败分支不再静默: stderr 显式警告, 方便从日志识别 BFS 降级。
     for i in range(tries):
         try:
             d=call(path)
@@ -89,6 +92,7 @@ def list_dirs(path, tries=2):
                 return [c["name"] for c in ((d.get("data") or {}).get("content") or []) if c.get("is_dir")]
         except Exception: pass
         time.sleep(1.5**i)
+    print(f"WARN: BFS branch lost (list failed {tries}x): {path}", file=sys.stderr)
     return None
 found=set()
 frontier=[""]
