@@ -25,7 +25,7 @@ set -uo pipefail
 
 PREBUILD_MAX_PER_PAIR="${PREBUILD_MAX_PER_PAIR:-800}"
 PREBUILD_SLEEP="${PREBUILD_SLEEP:-0.15}"
-PREBUILD_PARALLEL="${PREBUILD_PARALLEL:-1}"
+PREBUILD_PARALLEL="${PREBUILD_PARALLEL:-6}"
 STATE_DIR="/tmp/ol_prebuild"
 mkdir -p "$STATE_DIR"
 
@@ -67,7 +67,7 @@ dst_tree() { # <dst_root> <wanted_rels_file>
   local root="$1" wanted="$2"
   OL_ROOT="$root" OL_WANTED="$wanted" OL_TOKEN="${OL_TOKEN:-}" PREBUILD_PARALLEL="$PREBUILD_PARALLEL" \
     python3 <<'PYEOF'
-import json, os, sys, time, urllib.request
+import json, os, sys, time, urllib.request, concurrent.futures
 API="http://127.0.0.1:5244"
 root=os.environ["OL_ROOT"]; wanted_file=os.environ["OL_WANTED"]
 token=os.environ["OL_TOKEN"]
@@ -133,15 +133,14 @@ frontier=[""]
 depth=0
 while frontier and depth<16:
     nxt=[]
-    # 每个分支一次串行请求, 不并发打同一后端（并发会触发空响应/超时降级）。
-    # 列表层之间的分支仍按层推进, 单对总耗时可控且结果可信。
-    for rel in frontier:
-        dirs = list_dirs(f"{root}/{rel}".rstrip("/"))
-        if dirs is None: continue
-        for name in dirs:
-            child=f"{rel}/{name}" if rel else name
-            if child in needed:
-                found.add(child); nxt.append(child)
+    # 按层并发列举（refresh=true 绕开 Crypt 冷缓存空响应; 并发提速 6x）。
+    with concurrent.futures.ThreadPoolExecutor(max_workers=int(os.environ.get("PREBUILD_PARALLEL","6"))) as ex:
+        for rel, dirs in ex.map(lambda r: (r, list_dirs(f"{root}/{r}".rstrip("/"))), frontier):
+            if dirs is None: continue
+            for name in dirs:
+                child=f"{rel}/{name}" if rel else name
+                if child in needed:
+                    found.add(child); nxt.append(child)
     frontier=nxt; depth+=1
 print("\n".join(sorted(found)))
 PYEOF
