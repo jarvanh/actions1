@@ -98,7 +98,7 @@ def list_dirs(path, tries=3):
         return None
     for i in range(tries):
         try:
-            d=call(path)
+            d=call(path, refresh=True)
             if d.get("code")==200:
                 content=(d.get("data") or {}).get("content")
                 if isinstance(content, list):
