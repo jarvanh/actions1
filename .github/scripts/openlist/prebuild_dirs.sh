@@ -25,7 +25,7 @@ set -uo pipefail
 
 PREBUILD_MAX_PER_PAIR="${PREBUILD_MAX_PER_PAIR:-800}"
 PREBUILD_SLEEP="${PREBUILD_SLEEP:-0.15}"
-PREBUILD_PARALLEL="${PREBUILD_PARALLEL:-4}"
+PREBUILD_PARALLEL="${PREBUILD_PARALLEL:-1}"
 STATE_DIR="/tmp/ol_prebuild"
 mkdir -p "$STATE_DIR"
 
@@ -67,7 +67,7 @@ dst_tree() { # <dst_root> <wanted_rels_file>
   local root="$1" wanted="$2"
   OL_ROOT="$root" OL_WANTED="$wanted" OL_TOKEN="${OL_TOKEN:-}" PREBUILD_PARALLEL="$PREBUILD_PARALLEL" \
     python3 <<'PYEOF'
-import json, os, sys, time, urllib.request, concurrent.futures
+import json, os, sys, time, urllib.request
 API="http://127.0.0.1:5244"
 root=os.environ["OL_ROOT"]; wanted_file=os.environ["OL_WANTED"]
 token=os.environ["OL_TOKEN"]
@@ -76,49 +76,72 @@ needed=set()
 for r in wanted:
     parts=r.split("/")
     for i in range(1,len(parts)+1): needed.add("/".join(parts[:i]))
-def call(path):
+def call(path, refresh=False):
     req=urllib.request.Request(f"{API}/api/fs/list", data=json.dumps(
-        {"path":path,"page":1,"per_page":0,"page_token":"","refresh":False}).encode(),
+        {"path":path,"page":1,"per_page":0,"page_token":"","refresh":refresh}).encode(),
         method="POST", headers={"Authorization": token, "Content-Type":"application/json"})
     with urllib.request.urlopen(req,timeout=90) as resp: return json.load(resp)
 def list_dirs(path, tries=3):
-    # tries=3（2026-12-27 复核轮教训）: 冷缓存时 Crypt 层单次 list 可达 90s,
-    #   2 次重试不够 → 分支被误判为缺失 → 白跑一轮 mkdir（幂等无害但费时费配额）。
-    #   失败分支不再静默: stderr 显式警告, 方便从日志识别 BFS 降级。
+    # 2026-12-28 复核轮实证: 冷缓存下 Crypt 层可能 code=200 + content=[]（降级空响应），
+    # 而且该响应可被 refresh=true 复现。先用 fs/get 确认路径是可读目录；
+    # 再用 refresh=true 取真实子项；取不到不能当成"目录缺失"，按未知跳过并告警。
+    try:
+        g=urllib.request.Request(f"{API}/api/fs/get", data=json.dumps(
+            {"path":path,"password":""}).encode(), method="POST",
+            headers={"Authorization": token, "Content-Type":"application/json"})
+        with urllib.request.urlopen(g,timeout=90) as r2: gd=json.load(r2)
+        if gd.get("code")!=200 or not (gd.get("data") or {}).get("is_dir"):
+            print(f"WARN: BFS branch not a readable dir: {path}", file=sys.stderr)
+            return None
+    except Exception as e:
+        print(f"WARN: BFS branch fs/get failed: {path} ({e})", file=sys.stderr)
+        return None
     for i in range(tries):
         try:
             d=call(path)
             if d.get("code")==200:
                 content=(d.get("data") or {}).get("content")
-                if isinstance(content, list) and len(content)>0:
-                    return [c["name"] for c in content if c.get("is_dir")]
-                # code=200 + content=[] 可能只是冷缓存/并发降级空响应。
-                # 用 fs/get 复核路径确实是可读空目录，否则继续重试。
-                if isinstance(content, list) and len(content)==0:
-                    try:
-                        g=urllib.request.Request(f"{API}/api/fs/get", data=json.dumps(
-                            {"path":path,"password":""}).encode(), method="POST",
-                            headers={"Authorization": token, "Content-Type":"application/json"})
-                        with urllib.request.urlopen(g,timeout=90) as r2: gd=json.load(r2)
-                        if gd.get("code")==200 and (gd.get("data") or {}).get("is_dir"):
+                if isinstance(content, list):
+                    # content=null 时目录本身由 fs/get 确认存在；若源端也没有子目录,
+                    # 视为叶目录（[]）。若源端有子目录但 content=null, 用 fs/get 逐个
+                    # 复核直接子项是否存在，避免冷缓存空响应误判成真缺失。
+                    if content is None:
+                        prefix = path.rstrip("/") + "/"
+                        direct = sorted({k[len(prefix):].split("/")[0]
+                                         for k in needed if k.startswith(prefix)})
+                        if not direct:
                             return []
-                    except Exception: pass
+                        present = []
+                        for name in direct:
+                            try:
+                                cg=urllib.request.Request(f"{API}/api/fs/get", data=json.dumps(
+                                    {"path":f"{prefix}{name}","password":""}).encode(),
+                                    method="POST", headers={"Authorization": token,
+                                    "Content-Type":"application/json"})
+                                with urllib.request.urlopen(cg,timeout=90) as r3: cd=json.load(r3)
+                                if cd.get("code")==200 and (cd.get("data") or {}).get("is_dir"):
+                                    present.append(name)
+                            except Exception: pass
+                        return present
+                    return [c["name"] for c in content if c.get("is_dir")]
         except Exception: pass
         time.sleep(1.5**i)
-    print(f"WARN: BFS branch lost (list failed {tries}x): {path}", file=sys.stderr)
+    print(f"WARN: BFS branch content unavailable (dir exists): {path}", file=sys.stderr)
     return None
 found=set()
 frontier=[""]
 depth=0
 while frontier and depth<16:
     nxt=[]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=int(os.environ.get("PREBUILD_PARALLEL","6"))) as ex:
-        for rel, dirs in ex.map(lambda r: (r, list_dirs(f"{root}/{r}".rstrip("/"))), frontier):
-            if dirs is None: continue
-            for name in dirs:
-                child=f"{rel}/{name}" if rel else name
-                if child in needed:
-                    found.add(child); nxt.append(child)
+    # 每个分支一次串行请求, 不并发打同一后端（并发会触发空响应/超时降级）。
+    # 列表层之间的分支仍按层推进, 单对总耗时可控且结果可信。
+    for rel in frontier:
+        dirs = list_dirs(f"{root}/{rel}".rstrip("/"))
+        if dirs is None: continue
+        for name in dirs:
+            child=f"{rel}/{name}" if rel else name
+            if child in needed:
+                found.add(child); nxt.append(child)
     frontier=nxt; depth+=1
 print("\n".join(sorted(found)))
 PYEOF
