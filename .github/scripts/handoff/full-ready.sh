@@ -11,6 +11,8 @@ set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=protocol.sh
 source "$here/protocol.sh"
+# shellcheck source=../lib/run_elapsed.sh
+[ -f "$here/../lib/run_elapsed.sh" ] && . "$here/../lib/run_elapsed.sh"
 
 TIMEOUT=600
 CHECK_ONLY=0
@@ -22,6 +24,15 @@ for a in "$@"; do
   esac
 done
 P0=$(date +%s)
+# 2026-12-28：报「本轮启动」必须用 job 起点（/proc/1 或 JOB_START_MARKER），
+# 不能用 P0 —— P0 是脚本开始时刻，若 8 端口在首次探针前已齐，会报出「0.00 秒」。
+_boot_elapsed() {
+  if command -v run_elapsed_seconds >/dev/null 2>&1; then
+    run_elapsed_seconds
+  else
+    echo $(( $(date +%s) - P0 ))
+  fi
+}
 # 端口 → 服务名（顺序 = 依赖序，便于日志阅读）
 PORTS="18789:openclaw 20128:ai-gateway 8318:workbuddy 8319:zcode2api 8320:qingyan 8322:autoclaw 8790:qoder2api 8321:quota-board"
 
@@ -76,10 +87,10 @@ while :; do
         bash "$here/handoff-notify.sh" full "downtime=$_total" "ai=$_ai" "ai_ready=${_ai_ready}" \
           "run=${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID:-0}" || true
       else
-        echo "★ 整体上线（无停机基准，单看本轮耗时 $(( $(date +%s) - P0 ))s）"
+        echo "★ 整体上线（无停机基准，单看本轮耗时 $(_boot_elapsed)s）"
       fi
     else
-      _elapsed=$(( $(date +%s) - P0 ))
+      _elapsed=$(_boot_elapsed)
       echo "★ 整体上线（普通启动，单看本轮耗时 ${_elapsed}s）"
       bash "$here/handoff-notify.sh" normal "elapsed=$_elapsed" \
         "ai=$(handoff_ai_source_label)" \
