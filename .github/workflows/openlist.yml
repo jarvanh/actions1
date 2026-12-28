@@ -488,6 +488,9 @@ jobs:
             echo "⚠️ 第 $i 次未就绪（多为 data.db 半写快照），重建容器后重试..."
             docker rm -f openlist 2>/dev/null || true
             sudo rm -rf /opt/openlist-data; sudo mkdir -p /opt/openlist-data; sudo chmod 0777 /opt/openlist-data
+            # 重建分支同样要 source 看门狗库（2026-12-28 run 52196371951 实测重建时
+            # run_guarded: command not found → exit 127，自续链断、后台无实例）
+            source "$GITHUB_WORKSPACE/.github/scripts/lib/rclone_guard.sh"
             run_guarded /opt/openlist-data "$RCLONE_STALL_SEC" \
               rclone copy dropbox:self-hosted/openlist/data /opt/openlist-data \
               --exclude "data.db-wal" --exclude "data.db-shm" --exclude "data.db-journal" \
