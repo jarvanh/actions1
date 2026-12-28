@@ -266,12 +266,43 @@
     # 构建定义从 fork 对应 Release tag 的 raw 拉取（不再克隆源码、不再内联 heredoc）：
     # fork 的 Dockerfile 是「alpine + 下载 Release 二进制 + sha256 校验」单阶段构建，
     # compose 透传版本/Release/sha256 三个 build arg。本机无需源码、无需 Go 工具链。
+    # 2026-12-28 事故修复（run 52226846454 / 13:07:44）：raw.githubusercontent.com
+    # 瞬时 503 导致 curl -fsSL 直接 set -e 退出，Release 解析与 SHA256SUMS 虽有 3 次重试，
+    # 这一步却没有 → /tmp/upstream-rc-trae2api=1 挡住收口补跑，整轮 trae2api 缺席。
+    # 同款 3 次重试 + 非空文件校验；全失败才拒绝部署，绝不留下半截 Dockerfile 静默继续。
+    _fetch_raw() {
+      local _name="$1" _out="$2" _try _rc
+      for _try in 1 2 3; do
+        curl -fsSL "https://raw.githubusercontent.com/jarvanh/trae2api/${TRAE_REL}/${_name}" \
+          -o "$_out" 2>/tmp/trae-raw.err && _rc=0 || _rc=$?
+        if [ "$_rc" -eq 0 ] && [ -s "$_out" ]; then
+          if [ "$_try" -gt 1 ]; then echo "   （${_name} 第 ${_try} 次尝试成功）"; fi
+          rm -f /tmp/trae-raw.err
+          return 0
+        fi
+        echo "   ⚠️ ${_name} 第 ${_try}/3 次拉取失败（rc=$_rc），5 秒后重试" >&2
+        cat /tmp/trae-raw.err >&2 || true
+        if [ "$_try" -lt 3 ]; then sleep 5; fi
+      done
+      # 保留最后一次 stderr 供调用方 trae_notify 展示，不在此删除
+      return 1
+    }
     rm -rf "$TRAE_SRC"
     mkdir -p "$TRAE_SRC"
-    curl -fsSL "https://raw.githubusercontent.com/jarvanh/trae2api/${TRAE_REL}/Dockerfile" \
-      -o "$TRAE_SRC/Dockerfile"
-    curl -fsSL "https://raw.githubusercontent.com/jarvanh/trae2api/${TRAE_REL}/docker-compose.yml" \
-      -o "$TRAE_SRC/docker-compose.yml"
+    _fetch_raw Dockerfile "$TRAE_SRC/Dockerfile" || {
+      echo "❌ 无法拉取 ${TRAE_REL}/Dockerfile（已重试 3 次）" >&2
+      trae_notify "❌ trae2api 部署失败" "Dockerfile 拉取失败（已重试 3 次）" "$TRAE_VER" "" \
+        "raw.githubusercontent.com 连续 3 次返回错误（含 503 瞬时抖动）" \
+        "$(cat /tmp/trae-raw.err 2>/dev/null || true)" 0
+      exit 1
+    }
+    _fetch_raw docker-compose.yml "$TRAE_SRC/docker-compose.yml" || {
+      echo "❌ 无法拉取 ${TRAE_REL}/docker-compose.yml（已重试 3 次）" >&2
+      trae_notify "❌ trae2api 部署失败" "docker-compose.yml 拉取失败（已重试 3 次）" "$TRAE_VER" "" \
+        "raw.githubusercontent.com 连续 3 次返回错误（含 503 瞬时抖动）" \
+        "$(cat /tmp/trae-raw.err 2>/dev/null || true)" 0
+      exit 1
+    }
 
     echo "3.5 防御校验：compose 必须固化 Dropbox 挂载..."
     # 挂载在 jarvanh/trae2api eccfc2e 固化为 /dropbox/self-hosted/trae2api/... 绝对路径，
