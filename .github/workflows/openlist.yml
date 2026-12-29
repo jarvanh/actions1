@@ -960,10 +960,15 @@ jobs:
           # 注册完成后立即刷新，让"总任务"在同步开始前就是全量
           progress_reload
 
-          echo "=== 同步前目录树预建（增量幂等: 原名优先, 敏感词落 hash8）==="
-          # 必须 source 而非 bash 子进程: 依赖本 shell 的 _get_openlist_token（openlist_api.sh）
-          # 与 SYNC_TASK_REGISTRY（task_engine.sh, bash 数组无法 export）
-          PREBUILD_SOURCED=1 source .github/scripts/openlist/prebuild_dirs.sh; prebuild_all || echo "⚠️ 目录预建失败（不阻断同步, 折叠管线兜底）"
+          # 2026-12-29 定案: 5720+6413 目录已全量预建并三轮复核零缺失, 每轮再跑全量
+          # BFS 预建纯耗约 1h/轮且曾因根尾斜杠误判白建 800 mkdir/对。保留脚本备用,
+          # 仅当显式 OPENLIST_PREBUILD=1 时启用（手工补建新目录树用）。
+          if [ "${OPENLIST_PREBUILD:-0}" = "1" ]; then
+            echo "=== 同步前目录树预建（OPENLIST_PREBUILD=1）==="
+            # 必须 source 而非 bash 子进程: 依赖本 shell 的 _get_openlist_token（openlist_api.sh）
+            # 与 SYNC_TASK_REGISTRY（task_engine.sh, bash 数组无法 export）
+            PREBUILD_SOURCED=1 source .github/scripts/openlist/prebuild_dirs.sh; prebuild_all || echo "⚠️ 目录预建失败（不阻断同步, 折叠管线兜底）"
+          fi
 
           echo "=== 开始同步所有任务 ==="
           run_all_tasks
