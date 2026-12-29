@@ -77,28 +77,44 @@ for r in wanted:
     parts=r.split("/")
     for i in range(1,len(parts)+1): needed.add("/".join(parts[:i]))
 def call(path, refresh=False):
+    # OpenList fs/list 对 "root/"（尾斜杠）会报 object not found；根路径必须不带尾斜杠。
+    path = path.rstrip("/")
     req=urllib.request.Request(f"{API}/api/fs/list", data=json.dumps(
         {"path":path,"page":1,"per_page":0,"page_token":"","refresh":refresh}).encode(),
         method="POST", headers={"Authorization": token, "Content-Type":"application/json"})
     with urllib.request.urlopen(req,timeout=90) as resp: return json.load(resp)
 def list_dirs(path, tries=3):
-    # 2026-12-28 复核轮实证: 冷缓存下 Crypt 层可能 code=200 + content=[]（降级空响应），
-    # 而且该响应可被 refresh=true 复现。先用 fs/get 确认路径是可读目录；
-    # 再用 refresh=true 取真实子项；取不到不能当成"目录缺失"，按未知跳过并告警。
+    # 2026-12-29 生产根因: 根路径拼接成 "root/"（尾斜杠）→ fs/get 报不可读 →
+    # 已存在的 6000+ 目录被全判"待建" → 白跑 800 mkdir/对、409 886 行。
+    # 修复: 路径统一去尾斜杠；根路径或任一路径 fs/get 失败时，用 fs/list 复核；
+    #   根分支不可读直接返回 []（跳过整对预建），绝不把根失败当成"全部目录缺失"。
+    path = path.rstrip("/")
+    is_root = (path == root.rstrip("/"))
     try:
         g=urllib.request.Request(f"{API}/api/fs/get", data=json.dumps(
             {"path":path,"password":""}).encode(), method="POST",
             headers={"Authorization": token, "Content-Type":"application/json"})
         with urllib.request.urlopen(g,timeout=90) as r2: gd=json.load(r2)
-        if gd.get("code")!=200 or not (gd.get("data") or {}).get("is_dir"):
-            print(f"WARN: BFS branch not a readable dir: {path}", file=sys.stderr)
-            return None
+        readable = gd.get("code")==200 and bool((gd.get("data") or {}).get("is_dir"))
     except Exception as e:
-        print(f"WARN: BFS branch fs/get failed: {path} ({e})", file=sys.stderr)
-        return None
+        readable = False
+    if not readable:
+        # fs/get 失败（如 Crypt 根挂载）不直接判缺失：用 fs/list 复核
+        try:
+            d=call(path)
+            if d.get("code")==200 and isinstance((d.get("data") or {}).get("content"), list):
+                c=d["data"]["content"]
+                if is_root and len(c)==0:
+                    # 根分支列举为空且 fs/get 不可读 ⇒ 整对不可读，不要白建
+                    print(f"WARN: BFS root unreadable, skip pair: {path}", file=sys.stderr)
+                    return []
+                return [x["name"] for x in c if x.get("is_dir")]
+        except Exception: pass
+        print(f"WARN: BFS branch not readable (skip): {path}", file=sys.stderr)
+        return [] if is_root else None
     for i in range(tries):
         try:
-            d=call(path, refresh=True)
+            d=call(path)
             if d.get("code")==200:
                 content=(d.get("data") or {}).get("content")
                 if isinstance(content, list):
