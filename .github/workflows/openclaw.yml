@@ -5900,6 +5900,11 @@ jobs:
               echo "⏰ Keep alive 到达绝对死线，进入最终归档"
               break
             fi
+            # 2026-12-29：持续刷新 serving 存活心跳，供 guard.sh 的终极兜底判定。
+            # 只在真正 serving 的 Keep alive 循环里写；失败不影响主流程。
+            if [ -f "$GITHUB_WORKSPACE/.github/scripts/handoff/serving-beat.sh" ]; then
+              bash "$GITHUB_WORKSPACE/.github/scripts/handoff/serving-beat.sh" "${GITHUB_RUN_ID}" || true
+            fi
             # 2026-11-10 Phase 1：交接 tick —— T-12min 触发继任者、T-4min 就绪看门狗。
             # 失败只告警；下一轮按绝对 epoch 重新计算，tick/API 耗时不会漂移死线。
             timeout 90 bash "$GITHUB_WORKSPACE/.github/scripts/handoff/tick.sh" "$_remain" \
