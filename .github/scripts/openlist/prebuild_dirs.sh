@@ -117,10 +117,10 @@ def list_dirs(path, tries=3):
             d=call(path)
             if d.get("code")==200:
                 content=(d.get("data") or {}).get("content")
-                if isinstance(content, list):
-                    # content=null 时目录本身由 fs/get 确认存在；若源端也没有子目录,
-                    # 视为叶目录（[]）。若源端有子目录但 content=null, 用 fs/get 逐个
-                    # 复核直接子项是否存在，避免冷缓存空响应误判成真缺失。
+                # OpenList Crypt 层冷缓存可能 code=200 + content=null（降级空响应），
+                # 不能当"列表为空"，也不要误判缺失：路径已由 fs/get 确认可读，
+                # 若源端有子目录则逐个 fs/get 复核其存在性。
+                if isinstance(content, list) or content is None:
                     if content is None:
                         prefix = path.rstrip("/") + "/"
                         direct = sorted({k[len(prefix):].split("/")[0]
