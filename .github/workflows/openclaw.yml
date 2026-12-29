@@ -1302,7 +1302,16 @@ jobs:
           # openclaw-1 证书（run 43613385818 的 install 打印 CN=openclaw-1）。
           # install 的 24h 校验只看 *.crt 的 head -1（字母序先命中 openclaw-1），
           # 一旦它先到期，会把仍然有效的 openclaw 证书一并丢弃去现签，白撞 LE 限频。
+          _declined=0
           if [ -f /tmp/openclaw-guard-declined ]; then
+            _mrun="$(head -n 1 /tmp/openclaw-guard-declined 2>/dev/null | awk '{print $1}')"
+            if [ "${_mrun:-}" = "${GITHUB_RUN_ID}" ]; then
+              _declined=1
+            else
+              echo "⚠️ 发现他轮/陈旧 guard 标记（run ${_mrun:-?} ≠ 本轮 ${GITHUB_RUN_ID}），忽略不跳过"
+            fi
+          fi
+          if [ "$_declined" = 1 ]; then
             echo "ℹ️ 本轮由 handoff guard 让位取消，跳过证书回存"
             exit 0
           fi
@@ -2910,7 +2919,16 @@ jobs:
           # 任何服务，VM 数分钟后销毁，通知里的主机名（还会因撞名退化成
           # openclaw-1）当场变成死链（run 43613385818 实测：00:07 发出，00:07:17
           # 被取消）。与收尾两步同口径：落了让位标记就静默跳过。
+          _declined=0
           if [ -f /tmp/openclaw-guard-declined ]; then
+            _mrun="$(head -n 1 /tmp/openclaw-guard-declined 2>/dev/null | awk '{print $1}')"
+            if [ "${_mrun:-}" = "${GITHUB_RUN_ID}" ]; then
+              _declined=1
+            else
+              echo "⚠️ 发现他轮/陈旧 guard 标记（run ${_mrun:-?} ≠ 本轮 ${GITHUB_RUN_ID}），忽略不跳过"
+            fi
+          fi
+          if [ "$_declined" = 1 ]; then
             echo "ℹ️ 本轮由 handoff guard 让位取消（从未部署服务），跳过 SSH 入口通知"
             exit 0
           fi
@@ -3107,7 +3125,16 @@ jobs:
           TG_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           # 让位轮同样不该为「从未部署」的环境发入口失败告警（同 2026-11-15 入口通知）
+          _declined=0
           if [ -f /tmp/openclaw-guard-declined ]; then
+            _mrun="$(head -n 1 /tmp/openclaw-guard-declined 2>/dev/null | awk '{print $1}')"
+            if [ "${_mrun:-}" = "${GITHUB_RUN_ID}" ]; then
+              _declined=1
+            else
+              echo "⚠️ 发现他轮/陈旧 guard 标记（run ${_mrun:-?} ≠ 本轮 ${GITHUB_RUN_ID}），忽略不跳过"
+            fi
+          fi
+          if [ "$_declined" = 1 ]; then
             echo "ℹ️ 本轮由 handoff guard 让位取消，跳过入口失败通知"
             exit 0
           fi
@@ -5905,6 +5932,24 @@ jobs:
             if [ -f "$GITHUB_WORKSPACE/.github/scripts/handoff/serving-beat.sh" ]; then
               bash "$GITHUB_WORKSPACE/.github/scripts/handoff/serving-beat.sh" "${GITHUB_RUN_ID}" || true
             fi
+            # 2026-12-30：后继保底 keeper —— 确保任意时刻 ≥1 个未完成 openclaw run。
+            # GitHub cron 可能整段丢弃（2026-12-29 13:54-16:43Z 实测 2h50m 无 cron），
+            # Trigger next 也可能被跳过；keeper 保证本 run 死后必有轮次接续：
+            #   - 正常交接：继任者未完成 → keeper 不动作
+            #   - keeper 已派发的排队轮：guard 看到继任者 serving 会自行让位
+            # 每 20 个 tick（~5 分钟）查一次；API 失败按「有并存」处理，不重复派发。
+            _keeper_tick=$(( ${_keeper_tick:-0} + 1 ))
+            if [ $((_keeper_tick % 20)) -eq 0 ]; then
+              _others="$(timeout 30 gh run list --repo "${GITHUB_REPOSITORY}" --workflow openclaw.yml --limit 100 \
+                --json databaseId,status \
+                --jq "[.[] | select(.databaseId != ${GITHUB_RUN_ID} and .status != \"completed\")] | length" 2>/dev/null || echo 1)"
+              case "${_others:-0}" in ''|*[!0-9]*) _others=1 ;; esac
+              if [ "$_others" -eq 0 ]; then
+                echo "🛟 [keeper] 无任何未完成的 openclaw run —— 派发保底接力轮"
+                timeout 30 gh workflow run openclaw.yml --repo "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF_NAME:-main}" \
+                  || echo "::warning::[keeper] 派发失败（下个 tick 重试）"
+              fi
+            fi
             # 2026-11-10 Phase 1：交接 tick —— T-12min 触发继任者、T-4min 就绪看门狗。
             # 失败只告警；下一轮按绝对 epoch 重新计算，tick/API 耗时不会漂移死线。
             timeout 90 bash "$GITHUB_WORKSPACE/.github/scripts/handoff/tick.sh" "$_remain" \
@@ -6007,7 +6052,16 @@ jobs:
           # 2026-11-11：guard 让位取消的 cron 轮从未部署任何服务，归档必然全失败并刷
           # 假告警（run 42950865534 实测：OmniRoute/rsstt「未初始化」、zcode 退出码 127）。
           # always() 在取消状态下仍为真，故在此显式跳过。
+          _declined=0
           if [ -f /tmp/openclaw-guard-declined ]; then
+            _mrun="$(head -n 1 /tmp/openclaw-guard-declined 2>/dev/null | awk '{print $1}')"
+            if [ "${_mrun:-}" = "${GITHUB_RUN_ID}" ]; then
+              _declined=1
+            else
+              echo "⚠️ 发现他轮/陈旧 guard 标记（run ${_mrun:-?} ≠ 本轮 ${GITHUB_RUN_ID}），忽略不跳过"
+            fi
+          fi
+          if [ "$_declined" = 1 ]; then
             echo "ℹ️ 本轮由 handoff guard 让位取消（从未部署任何服务），跳过最终归档与告警"
             echo "handoff_done=0" >> "$GITHUB_OUTPUT"
             echo "skip_reason=guard 让位取消（本轮从未部署服务）" >> "$GITHUB_OUTPUT"

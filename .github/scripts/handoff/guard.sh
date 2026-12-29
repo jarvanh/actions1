@@ -50,7 +50,10 @@ _yield() {
   # 2026-11-11：落标记 —— 收尾步骤是 `if: always()`，取消状态照样会跑，
   # 于是会在一台从未部署任何服务的 VM 上执行最终归档，四个对象全「未初始化」
   # 并刷三条失败告警（run 42950865534 实测）。标记让收尾静默跳过。
-  : > /tmp/openclaw-guard-declined
+  # 2026-12-30：标记带本轮 run id + 时间戳。收尾侧只认「本轮亲手写的标记」，
+  # 防止 VM 上残留的他轮/陈旧标记（2026-12-29 52481501395 实测：serving 轮 /tmp
+  # 被污染后收尾整段跳过，不交出、不归档、不触发 → 3 小时断线）。
+  printf '%s %s\n' "${GITHUB_RUN_ID}" "$(date +%s)" > /tmp/openclaw-guard-declined
   timeout "${_gh_timeout}s" gh run cancel "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || true
   # 给取消传播留时间：若 20s 后仍没被取消，走 exit 1 兜底
   #（后续步骤多数带 !cancelled()，取消落地后照常跳过；个别 continue-on-error
