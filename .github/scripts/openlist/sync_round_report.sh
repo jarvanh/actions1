@@ -29,6 +29,7 @@
 
 ROUND_GAP_FILE="/tmp/ol_round_gap.tsv"        # 后端根 	 待传字节 	 待传文件 	 目标端字节 	 目标端文件
 ROUND_ERR_FILE="/tmp/ol_round_err.txt"        # 归类后的错误计数（key 	 count）
+ROUND_ERR_MATRIX_FILE="/tmp/ol_round_err_matrix.tsv"  # 后端 	 类型 	 count
 ROUND_REPORT_LOG="/tmp/ol_round_report.txt"
 
 # 后端根：openlist:xxxCrypt/0/... -> openlist:xxxCrypt；gd:0 -> gd:0
@@ -87,9 +88,12 @@ round_report_capture() {
 }
 
 # ---------- 段二：错误类型归类 ----------
-# 输入: 当轮日志文件列表（stdin 或参数）。输出 key+count 到 ROUND_ERR_FILE。
+# 输入: 当轮日志文件列表（参数）。输出:
+#   ROUND_ERR_FILE         类型 → count（全体合计，向后兼容）
+#   ROUND_ERR_MATRIX_FILE  后端 → 类型 → count（新目标 ④「后端×类型」矩阵）
 round_report_classify_errors() {
   : > "$ROUND_ERR_FILE" 2>/dev/null || true
+  : > "$ROUND_ERR_MATRIX_FILE" 2>/dev/null || true
   # 2026-12-31 修: 实参可能是**未展开的 glob 字面量**（workflow 的 `_sync_*.log`
   #   在 cwd 里没有匹配时，bash 原样传入）。旧代码直接 cat 该字面量（2>/dev/null
   #   吞掉错误）→ 得到空 _cat → 打印「本轮无匹配错误」把整轮 500/409 全部掩盖
@@ -104,11 +108,16 @@ round_report_classify_errors() {
     echo "每轮报告: 无可读日志输入（参数=${*:-无}），错误分布跳过——不代表本轮无错误"
     return 0
   fi
-  local _cat
   # 顺序敏感: unchunked 要在 500 之前判，否则会被归到 5xx
-  _cat=$(
-    cat "${_rrr_logs[@]}" 2>/dev/null | grep -oE \
-      'unchunked simple update failed|object not found|rsp_code[ =:]*1001|HTTP 409|409 Conflict|HTTP 403|403 Forbidden|HTTP 5[0-9][0-9]|code:130004|context deadline exceeded|broken pipe' \
+  local _pat='unchunked simple update failed|object not found|rsp_code[ =:]*1001|HTTP 409|409 Conflict|HTTP 403|403 Forbidden|HTTP 5[0-9][0-9]|code:130004|context deadline exceeded|broken pipe'
+  local _f _dest _bk _cat _t _c _tmpall
+  _tmpall=$(mktemp)
+  for _f in "${_rrr_logs[@]}"; do
+    # 后端归属: 每个任务日志是 per-task 的（sync_engine 的 LOG_FILENAME），
+    #   文件内第一条「开始同步: src -> dest」的 dest 根即该文件的后端
+    _dest=$(grep -m1 -oE '开始同步: [^ ]+ -> [^ ]+' "$_f" 2>/dev/null | sed -E 's/.*-> //')
+    if [ -n "$_dest" ]; then _bk=$(_round_backend_root "$_dest"); else _bk="unknown"; fi
+    _cat=$(grep -oE "$_pat" "$_f" 2>/dev/null \
       | sed -e 's/.*unchunked.*/500 unchunked/' \
             -e 's/.*object not found.*/object not found/' \
             -e 's/.*1001.*/rsp_code 1001/' \
@@ -118,11 +127,24 @@ round_report_classify_errors() {
             -e 's/.*130004.*/130004/' \
             -e 's/.*deadline.*/timeout/' \
             -e 's/.*broken pipe.*/broken pipe/' \
-      | sort | uniq -c | sort -rn
-  )
-  [ -n "$_cat" ] || { echo "每轮报告: 本轮无匹配错误"; return 0; }
-  printf '%s\n' "$_cat" | awk '{c=$1; $1=""; sub(/^ /,""); printf "%s\t%s\n", $0, c}' > "$ROUND_ERR_FILE"
-  echo "每轮报告: 错误类型 $(wc -l < "$ROUND_ERR_FILE") 类"
+      | sort | uniq -c)
+    [ -n "$_cat" ] || continue
+    while read -r _c _t; do
+      [ -n "${_t:-}" ] || continue
+      printf '%s\t%s\t%s\n' "$_bk" "$_t" "$_c" >> "$ROUND_ERR_MATRIX_FILE" 2>/dev/null || true
+      printf '%s\t%s\n' "$_t" "$_c" >> "$_tmpall"
+    done <<< "$_cat"
+  done
+  if [ ! -s "$_tmpall" ]; then
+    rm -f "$_tmpall"
+    echo "每轮报告: 本轮无匹配错误"
+    return 0
+  fi
+  awk -F'\t' '{s[$1]+=$2} END{for(k in s) printf "%s\t%d\n", k, s[k]}' "$_tmpall" \
+    | sort -t$'\t' -k2,2nr > "$ROUND_ERR_FILE"
+  rm -f "$_tmpall"
+  sort -t$'\t' -k3,3nr -k1,1 "$ROUND_ERR_MATRIX_FILE" -o "$ROUND_ERR_MATRIX_FILE" 2>/dev/null || true
+  echo "每轮报告: 错误类型 $(wc -l < "$ROUND_ERR_FILE") 类（后端×类型 $(wc -l < "$ROUND_ERR_MATRIX_FILE") 格）"
 }
 
 # ---------- 段三：汇总 5 项（收尾调用）----------
@@ -218,11 +240,67 @@ for k,v in d.items():
     echo "== ④ 错误类型分布 =="
     if [ -s "$ROUND_ERR_FILE" ]; then
       awk -F'\t' '{printf "  %s: %s\n", $1, $2}' "$ROUND_ERR_FILE"
+      # 新目标(2026-12-31): 「后端 × 类型」矩阵（后端归属见 round_report_classify_errors）
+      if [ -s "$ROUND_ERR_MATRIX_FILE" ]; then
+        echo "  — 按后端 —"
+        awk -F'\t' '{printf "  %s | %s: %s\n", $1, $2, $3}' "$ROUND_ERR_MATRIX_FILE" | head -40
+      fi
     else
       echo "  本轮无匹配错误"
     fi
   } >> "$ROUND_REPORT_LOG" 2>&1
   echo "每轮报告已生成: $ROUND_REPORT_LOG"
+
+  # ===== 新目标(2026-12-31): 报告落 Dropbox（round_report.json）=====
+  # 只在 job 日志里 = 每次要看都得翻 2 万行；落 Dropbox 后随时 rclone cat 可得。
+  # 失败不阻断（报告是旁路）。
+  local _rr_json="/tmp/ol_round_report.json"
+  python3 - "$ROUND_REPORT_LOG" "$ROUND_ERR_FILE" "$ROUND_ERR_MATRIX_FILE" "$ROUND_GAP_FILE" \
+      "$_rr_json" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${GITHUB_RUN_ID:-}" <<'PY' 2>/dev/null || true
+import json, sys
+text_f, err_f, mat_f, gap_f, out, ts, run_id = sys.argv[1:8]
+d = {"ts": ts, "run_id": run_id}
+try:
+    d["report_text"] = open(text_f, encoding="utf-8", errors="ignore").read()
+except Exception:
+    d["report_text"] = ""
+errs = {}
+try:
+    for line in open(err_f, encoding="utf-8", errors="ignore"):
+        p = line.rstrip("\n").split("\t")
+        if len(p) == 2 and p[1].strip().isdigit():
+            errs[p[0]] = int(p[1])
+except Exception:
+    pass
+d["errors"] = errs
+mat = []
+try:
+    for line in open(mat_f, encoding="utf-8", errors="ignore"):
+        p = line.rstrip("\n").split("\t")
+        if len(p) == 3 and p[2].strip().isdigit():
+            mat.append({"backend": p[0], "type": p[1], "count": int(p[2])})
+except Exception:
+    pass
+d["error_matrix"] = mat
+backs = []
+try:
+    for line in open(gap_f, encoding="utf-8", errors="ignore"):
+        p = line.rstrip("\n").split("\t")
+        if len(p) >= 5:
+            def n(x):
+                return int(x) if x.strip().isdigit() else x.strip()
+            backs.append({"backend": p[0], "pending_bytes": n(p[1]), "pending_files": n(p[2]),
+                          "dest_bytes": n(p[3]), "dest_files": n(p[4])})
+except Exception:
+    pass
+d["backends"] = backs
+open(out, "w", encoding="utf-8").write(json.dumps(d, ensure_ascii=False, indent=1))
+PY
+  if [ -s "$_rr_json" ]; then
+    timeout 60 rclone copyto "$_rr_json" dropbox:self-hosted/openlist/round_report.json >/dev/null 2>&1 \
+      && echo "每轮报告已落盘: dropbox:self-hosted/openlist/round_report.json" \
+      || echo "⚠️ 每轮报告落 Dropbox 失败（不阻断）"
+  fi
 }
 
 # 把 5 项压成 Telegram 分节（供 sync_trend.sh 调用）。

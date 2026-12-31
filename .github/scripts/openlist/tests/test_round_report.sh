@@ -85,6 +85,31 @@ round_report_classify_errors "$_fake_sync" >/dev/null 2>&1
 grep -q '^500 unchunked' "$ROUND_ERR_FILE" && ok "9 真实命名 *_sync_*.log 可归类为 500 unchunked" || bad "9 真实 sync 日志未归类"
 rm -rf "$_d8"
 
+# ---- 10-11: 后端×类型矩阵（新目标 ④，2026-12-31）----
+_d10=$(mktemp -d)
+cat > "$_d10/taskX_hash_sync_20261231_000000_1.log" <<'LOG'
+开始同步: onedrive:x -> openlist:wopan175/1
+2026/12/31 01:00:00 ERROR : a.jpg: Failed to copy: unchunked simple update failed: 500 Internal Server Error
+2026/12/31 01:00:01 ERROR : b.jpg: Failed to copy: HTTP 409 Conflict
+LOG
+cat > "$_d10/taskY_hash_sync_20261231_000000_2.log" <<'LOG'
+开始同步: onedrive:y -> openlist:wopan176Crypt/2
+2026/12/31 01:00:02 ERROR : c.jpg: Failed to copy: unchunked simple update failed: 500 Internal Server Error
+LOG
+round_report_classify_errors "$_d10"/taskX_hash_sync_*.log "$_d10"/taskY_hash_sync_*.log >/dev/null 2>&1
+grep -qP '^openlist:wopan175\t500 unchunked\t1$' "$ROUND_ERR_MATRIX_FILE" \
+  && ok "10 矩阵: wopan175×500 unchunked=1（后端归属来自开始同步行）" \
+  || bad "10 矩阵缺 wopan175 行: $(cat "$ROUND_ERR_MATRIX_FILE" 2>/dev/null)"
+grep -qP '^openlist:wopan176Crypt\t500 unchunked\t1$' "$ROUND_ERR_MATRIX_FILE" \
+  && ok "11 矩阵: wopan176Crypt×500 unchunked=1" \
+  || bad "11 矩阵缺 wopan176Crypt 行"
+grep -qP '^500 unchunked\t2$' "$ROUND_ERR_FILE" \
+  && ok "12 类型合计跨后端累加（500 unchunked=2）" \
+  || bad "12 类型合计不对: $(cat "$ROUND_ERR_FILE" 2>/dev/null)"
+_jw=$(grep -c 'gh workflow run openlist-preview.yml' "$_REPO_ROOT/.github/workflows/openlist.yml" 2>/dev/null || true)
+[ "${_jw:-0}" -ge 1 ] && ok "13 收尾自动 dispatch 预览（主指标每轮刷新）" || bad "13 workflow 缺 openlist-preview dispatch"
+rm -rf "$_d10"
+
 rm -f /tmp/_rr.log "$ROUND_GAP_FILE" "$ROUND_ERR_FILE"
 echo "TOTAL PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1

@@ -1386,6 +1386,15 @@ jobs:
           fi
           REPO="${{ github.repository }}"
           SYNC_CONCLUSION="${{ steps.sync.conclusion }}"
+          # ===== 主指标刷新（新目标 2026-12-31）: 每轮收尾自动 dispatch 一次预览 =====
+          # 预览是只读、独立 concurrency 组（openlist-preview），不占主轮预算；cron 被
+          # GitHub 限流到 ~8h 才跑一次 ⇒ 「合计未同步字节」每轮随之更新，逐轮对比才成立。
+          # 失败不阻断接力；已有排队/运行中的预览则自然排队（concurrency 默认不取消在跑）。
+          if gh workflow run openlist-preview.yml -R "$REPO" >/dev/null 2>&1; then
+            echo "✅ 已 dispatch openlist-preview（刷新主指标）"
+          else
+            echo "⚠️ openlist-preview dispatch 失败（不阻断接力）"
+          fi
           # ⚠️ 不要用 ${{ github.run_started_at }} 做算术：该表达式上下文已被平台移除
           # （展开成空串 → date -d "" 退化成"北京时间当天零点"），下面这道护栏会变成
           # "现在是不是 05:50 之前"而不是"本轮跑了多久"。
