@@ -90,11 +90,24 @@ round_report_capture() {
 # 输入: 当轮日志文件列表（stdin 或参数）。输出 key+count 到 ROUND_ERR_FILE。
 round_report_classify_errors() {
   : > "$ROUND_ERR_FILE" 2>/dev/null || true
-  [ "$#" -gt 0 ] || { echo "每轮报告: 无日志输入，错误分布跳过"; return 0; }
+  # 2026-12-31 修: 实参可能是**未展开的 glob 字面量**（workflow 的 `_sync_*.log`
+  #   在 cwd 里没有匹配时，bash 原样传入）。旧代码直接 cat 该字面量（2>/dev/null
+  #   吞掉错误）→ 得到空 _cat → 打印「本轮无匹配错误」把整轮 500/409 全部掩盖
+  #   （run 52839650584 实证: 日志里 20+ 条 unchunked 500，报告却写「无匹配错误」）。
+  # 现在只接受真实存在的文件；一个都没有时明确说「无日志输入」。
+  local -a _rrr_logs=()
+  local _rrr_f
+  for _rrr_f in "$@"; do
+    [ -f "$_rrr_f" ] && _rrr_logs+=("$_rrr_f")
+  done
+  if [ "${#_rrr_logs[@]}" -eq 0 ]; then
+    echo "每轮报告: 无可读日志输入（参数=${*:-无}），错误分布跳过——不代表本轮无错误"
+    return 0
+  fi
   local _cat
   # 顺序敏感: unchunked 要在 500 之前判，否则会被归到 5xx
   _cat=$(
-    cat "$@" 2>/dev/null | grep -oE \
+    cat "${_rrr_logs[@]}" 2>/dev/null | grep -oE \
       'unchunked simple update failed|object not found|rsp_code[ =:]*1001|HTTP 409|409 Conflict|HTTP 403|403 Forbidden|HTTP 5[0-9][0-9]|code:130004|context deadline exceeded|broken pipe' \
       | sed -e 's/.*unchunked.*/500 unchunked/' \
             -e 's/.*object not found.*/object not found/' \

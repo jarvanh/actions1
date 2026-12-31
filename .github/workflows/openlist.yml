@@ -1214,7 +1214,9 @@ jobs:
           # 放在 always() 收尾里: 被 6h 上限取消的 run 也计入趋势，不丢样本
           # 同样加界: 趋势要读远端 trend.jsonl + 发 Telegram，任一卡住都会拖死收尾
           # 每轮必报 5 项: 先归类当轮错误，再汇总五段（只读，不写源端）
-          round_report_classify_errors _sync_*.log 2>/dev/null || true
+          # glob 前缀必须是 *_sync_*.log: sync_engine 的日志名是 <task>_<hash>_sync_<ts>_<pid>.log
+          # （旧写法 _sync_*.log 永远匹配不到 → 分类器静默 0 错误，52839650584 实证）
+          round_report_classify_errors *_sync_*.log 2>/dev/null || true
           round_report_collect 2>/dev/null || true
           # 落盘量取样（2026-12-31 加）: 目标端各挂载 rclone size 总量，供 trend 对比上一轮
           _run_bounded 900 "目标端落盘量取样" trend_capture_target_bytes \

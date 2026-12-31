@@ -70,6 +70,21 @@ case "$_out2" in
   *) bad "7 新鲜记录应报熔断中: $_out2" ;;
 esac
 
+# ---- 8-9: 未展开 glob 不得被当「本轮无匹配错误」（2026-12-31 修，52839650584 实证）----
+#   workflow 传 `_sync_*.log` 但真实文件名是 <task>_<hash>_sync_<ts>_<pid>.log ⇒
+#   旧写法 glob 恒不匹配 → 传入字面量 → cat 失败被 2>/dev/null 吞 → 打印
+#   「本轮无匹配错误」，把整轮 500/409 全掩盖。
+_out_noglob=$(round_report_classify_errors _sync_*.log 2>&1)
+case "$_out_noglob" in
+  *无匹配错误*) bad "8 未展开 glob 被误报为「无匹配错误」" ;;
+  *) ok "8 未展开 glob 明确报『无可读日志输入』（不再冒充无错误）" ;;
+esac
+_d8=$(mktemp -d); _fake_sync="$_d8/taskX_hash_sync_20261231_000000_1.log"
+printf '%s\n' "Failed to copy: unchunked simple update failed: Internal Server Error: 500 Internal Server Error" > "$_fake_sync"
+round_report_classify_errors "$_fake_sync" >/dev/null 2>&1
+grep -q '^500 unchunked' "$ROUND_ERR_FILE" && ok "9 真实命名 *_sync_*.log 可归类为 500 unchunked" || bad "9 真实 sync 日志未归类"
+rm -rf "$_d8"
+
 rm -f /tmp/_rr.log "$ROUND_GAP_FILE" "$ROUND_ERR_FILE"
 echo "TOTAL PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1
