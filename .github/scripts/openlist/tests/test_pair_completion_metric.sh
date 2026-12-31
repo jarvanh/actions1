@@ -33,10 +33,15 @@ grep -q 'skipped) _skipped_n=$((_skipped_n + 1))' "$TE" \
 grep -q '_skipped_n=0' "$TE" && ok "B2 计数器已初始化" || bad "B2 未初始化"
 
 # ===== C. trend 字段与 null 语义 =====
-grep -q 'pairs_total":%s,"pairs_synced":%s' "$TR" \
-  && ok "C1 trend.jsonl 含两个新字段" || bad "C1 字段缺失"
-grep -q '"${_pairs_total:-null}" "${_pairs_synced:-null}"' "$TR" \
-  && ok "C2 无数据时写 null（不写 0 冒充已同步）" || bad "C2 null 兜底缺失"
+# 2026-12-31 更新: 610a9fb 把 trend 记录改成 python3 构造 JSON（加 dest_total_bytes/
+#   landed_bytes 等字段），旧的 grep 锚点（pairs_total":%s 与 ${_pairs_total:-null}）
+#   已不在文件里 ⇒ 这条断言改盯 python 构造段的字段名与 num() 的 null 语义。
+grep -q '"pairs_total": num(ptot)' "$TR" \
+  && grep -q '"pairs_synced": num(psync)' "$TR" \
+  && ok "C1 trend.jsonl 含两个新字段（python 构造段）" || bad "C1 字段缺失"
+grep -q 'isdigit() else None' "$TR" && grep -q 'def num(' "$TR" \
+  && grep -q '"pairs_synced": num(psync)' "$TR" \
+  && ok "C2 无数据时 num() 返回 None → JSON null（不写 0 冒充已同步）" || bad "C2 null 兜底缺失"
 grep -q 'sed -n .s/^PAIRS_SYNCED=//p.' "$TR" \
   && ok "C3 读侧从 /tmp/ol_pair_stats.env 取值" || bad "C3 未读取统计文件"
 

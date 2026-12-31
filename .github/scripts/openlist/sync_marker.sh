@@ -594,10 +594,47 @@ save_sync_marker() {
   #   5 个被拉黑文件全部 already_ok（以短哈希名替代形态落盘并记账），fix-check 判「修好」，
   #   但这里的 dest_count 按原名统计、不计替代名 ⇒ 仍判缺 52 个 ⇒ last_success 永不写。
   #   两套口径冲突是「连续 23 轮缺口」的结构性根因（非同步没做/后端拒收）。
-  #   是否让固定条目抵扣缺口属「什么算同步完成」的数据正确性决策，未获用户认可前不改。
+  # 2026-12-31 主人拍板「允许 fixed 替代名抵扣缺口」: 缺口小于已记账修复条数时视为
+  #   完成（fixed 条目都有目标端真实替代文件与 filter 保护，非凭空记账），写
+  #   marker_completion_basis=fixed_deducted 供追溯；缺口 ≥ 修复条数时照旧拒写。
+  #   默认值 1（生产开）；0 = 旧严格口径（单测/回退用）。
   # 有任何缺失即拒绝 → 下次运行重新同步（rclone --size-only 幂等，已对齐文件直接跳过，无副作用）
+  # （old_marker 在下方 Carry-Forward 段才拉取；抵扣判定前先读一次，两处共用）
+  local old_marker
+  old_marker=$(rclone cat "$marker_path" 2>/dev/null || echo "")
+  # ===== Carry-Forward 机制 =====
+  # 重新同步如果没触发修复，new_fixed_json 会是空数组，但旧 marker 里的修复记录
+  # 仍然有效（目标端以替代名存在、源端原名路径仍未对齐）。这里从旧 marker 继承：
+  #   - 目标端 <dest_path>/<original> 仍不存在的修复记录 → 保留
+  #   - 目标端已经出现原名文件 → 说明这次同步已正常对齐，不再继承
+  # （old_marker 已在抵扣判定前读取，此处不再重复拉取）
+  local carried_json="[]"
+  local carried_count=0
+  if [ -n "$old_marker" ]; then
+    local old_fixed_count
+    old_fixed_count=$(echo "$old_marker" | jq -r '(.fixed_files // []) | length' 2>/dev/null || echo 0)
+    [[ "$old_fixed_count" =~ ^[0-9]+$ ]] || old_fixed_count=0
+    if [ "$old_fixed_count" -gt 0 ]; then
+      local _carry_out
+      _carry_out=$(_carry_forward_fixed "$dest_path" "$old_marker")
+      carried_json=$(echo "$_carry_out" | jq -c '.carried // []' 2>/dev/null || echo "[]")
+      CARRY_DELETED_N=$(echo "$_carry_out" | jq -r '.deleted // 0' 2>/dev/null || echo 0)
+      carried_count=$(echo "$carried_json" | jq 'length' 2>/dev/null || echo 0)
+      [[ "$carried_count" =~ ^[0-9]+$ ]] || carried_count=0
+      echo "旧标记修复记录: ${old_fixed_count} 条，继承有效 ${carried_count} 条，已对齐自动剔除 $((old_fixed_count - carried_count)) 条"
+      [ "${CARRY_DELETED_N:-0}" -gt 0 ] && echo "🧹 已对齐收尾: 共删除冗余替代形态 ${CARRY_DELETED_N} 个（原名已落位，短名孤儿清理）"
+    fi
+  fi
+
   local missing_count=$((source_count - dest_count))
-  if [ "$missing_count" -gt 0 ]; then
+  local fixed_deducted=0
+  if [ "$missing_count" -gt 0 ] \
+    && [ "${OPENLIST_MARKER_FIXED_DEDUCT:-1}" = "1" ] \
+    && [ -n "$old_marker" ] \
+    && [ "${carried_count:-0}" -ge "$missing_count" ]; then
+    fixed_deducted=1
+    echo "ℹ️ 缺口 ${missing_count} 个 ⊆ 已记账修复 ${carried_count} 个（fixed 条目=目标端真实替代文件+filter 保护）⇒ 视为完成，抵扣后写 marker（completion basis=fixed_deducted）"
+  elif [ "$missing_count" -gt 0 ]; then
     echo "⚠️ 拒绝写入同步标记: 目标端文件数 ${dest_count} < 源端 ${source_count}（缺失 ${missing_count} 个）"
     # ===== 缺口归因（2026-11-25 加）: 台账内已知永久失败 vs 台账外新缺口 =====
     # 为什么必须打这一行: 顶层 marker 的判据是「目标端文件数 ≥ 源端」的**精确**校验，
@@ -653,6 +690,11 @@ save_sync_marker() {
     return 1
   fi
 
+  # ===== 获取修复记录（抵扣模式下提前到 marker 组装前）=====
+  # 2026-12-31 搬移（主人拍板「允许 fixed 替代名抵扣缺口」）: 抵扣判定要用
+  #   carried_count（旧 marker 里已记账且原名仍未落位的修复条目数），而这段
+  #   原本在拒写分支**之后**才执行 ⇒ 判定时永远拿不到。提前到此处，让
+  #   「缺口 ⊆ 已记账修复」成为可判定的分支；拒写路径行为不变。
   # 获取顶层目录列表（用于检测目录变化）
   # top_dirs_json: JSON 数组格式，写入 marker
   # top_dirs_lines: 行排序文本格式，兼容旧 marker 读取和对比逻辑
@@ -671,31 +713,6 @@ save_sync_marker() {
     "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scan_fix_signatures.py"; do
     [ -f "$_scan_py" ] && break
   done
-
-  # ===== Carry-Forward 机制 =====
-  # 重新同步如果没触发修复，new_fixed_json 会是空数组，但旧 marker 里的修复记录
-  # 仍然有效（目标端以替代名存在、源端原名路径仍未对齐）。这里从旧 marker 继承：
-  #   - 目标端 <dest_path>/<original> 仍不存在的修复记录 → 保留
-  #   - 目标端已经出现原名文件 → 说明这次同步已正常对齐，不再继承
-  local carried_json="[]"
-  local carried_count=0
-  local old_marker
-  old_marker=$(rclone cat "$marker_path" 2>/dev/null || echo "")
-  if [ -n "$old_marker" ]; then
-    local old_fixed_count
-    old_fixed_count=$(echo "$old_marker" | jq -r '(.fixed_files // []) | length' 2>/dev/null || echo 0)
-    [[ "$old_fixed_count" =~ ^[0-9]+$ ]] || old_fixed_count=0
-    if [ "$old_fixed_count" -gt 0 ]; then
-      local _carry_out
-      _carry_out=$(_carry_forward_fixed "$dest_path" "$old_marker")
-      carried_json=$(echo "$_carry_out" | jq -c '.carried // []' 2>/dev/null || echo "[]")
-      CARRY_DELETED_N=$(echo "$_carry_out" | jq -r '.deleted // 0' 2>/dev/null || echo 0)
-      carried_count=$(echo "$carried_json" | jq 'length' 2>/dev/null || echo 0)
-      [[ "$carried_count" =~ ^[0-9]+$ ]] || carried_count=0
-      echo "旧标记修复记录: ${old_fixed_count} 条，继承有效 ${carried_count} 条，已对齐自动剔除 $((old_fixed_count - carried_count)) 条"
-      [ "${CARRY_DELETED_N:-0}" -gt 0 ] && echo "🧹 已对齐收尾: 共删除冗余替代形态 ${CARRY_DELETED_N} 个（原名已落位，短名孤儿清理）"
-    fi
-  fi
 
   # ===== Fallback: marker 被删除或首次同步时，从目标端扫描"修复特征"文件 =====
   # 只在顶级调用（current_depth=0 或未定义）时扫描，避免 auto-split 子目录重复扫描
@@ -815,13 +832,15 @@ save_sync_marker() {
     --argjson fixed_count "$fixed_count" \
     --argjson fixed_bytes "$fixed_bytes" \
     --argjson stats_filtered true \
+    --argjson fixed_deducted "$fixed_deducted" \
     '. as [$fixed_files, $fix_blacklist]
-    | {last_success: $last_success, source_path: $source_path, dest_path: $dest_path,
+    | (if $fixed_deducted == 1 then {marker_completion_basis: "fixed_deducted"} else {} end) as $basis
+    | ($basis + {last_success: $last_success, source_path: $source_path, dest_path: $dest_path,
        source_bytes: $source_bytes, source_count: $source_count,
        source_meta_bytes: $source_meta_bytes, source_payload_bytes: $source_payload_bytes,
        top_dirs: $top_dirs,
        fixed_files: $fixed_files, fixed_count: $fixed_count, fixed_bytes: $fixed_bytes,
-       fix_blacklist: $fix_blacklist, stats_filtered: $stats_filtered}')
+       fix_blacklist: $fix_blacklist, stats_filtered: $stats_filtered})')
 
   # 上传标记到 OneDrive
   rclone mkdir "$SYNC_STATE_DIR" >/dev/null 2>&1 || true
