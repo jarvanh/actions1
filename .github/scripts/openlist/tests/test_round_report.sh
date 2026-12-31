@@ -108,6 +108,24 @@ grep -qP '^500 unchunked\t2$' "$ROUND_ERR_FILE" \
   || bad "12 类型合计不对: $(cat "$ROUND_ERR_FILE" 2>/dev/null)"
 _jw=$(grep -c 'gh workflow run openlist-preview.yml' "$_REPO_ROOT/.github/workflows/openlist.yml" 2>/dev/null || true)
 [ "${_jw:-0}" -ge 1 ] && ok "13 收尾自动 dispatch 预览（主指标每轮刷新）" || bad "13 workflow 缺 openlist-preview dispatch"
+# ---- 14-15: 后端归属兜底（无「开始同步」行时）与矩阵去重聚合（2026-12-31）----
+_d14=$(mktemp -d)
+cat > "$_d14/taskZ_hash_sync_20261231_010000_1.log" <<'LOG'
+📂 目标目录预热: /wopan175/3/avav 已就绪（新建）
+2026/12/31 01:00:00 ERROR : a.jpg: Failed to copy: unchunked simple update failed: 500 Internal Server Error
+LOG
+cat > "$_d14/taskZ_hash_sync_20261231_010000_2.log" <<'LOG'
+📂 目标目录预热: /wopan175/3/avav 已就绪（新建）
+2026/12/31 01:00:01 ERROR : b.jpg: Failed to copy: unchunked simple update failed: 500 Internal Server Error
+LOG
+round_report_classify_errors "$_d14"/taskZ_hash_sync_*.log >/dev/null 2>&1
+grep -qP '^openlist:wopan175\t500 unchunked\t2$' "$ROUND_ERR_MATRIX_FILE" \
+  && ok "14 无「开始同步」行时按『目标目录预热』归属 + 同(后端,类型)跨文件合并=2" \
+  || bad "14 归属/合并失败: $(cat "$ROUND_ERR_MATRIX_FILE" 2>/dev/null)"
+_dup=$(wc -l < "$ROUND_ERR_MATRIX_FILE")
+[ "$_dup" = "1" ] && ok "15 矩阵无重复行（同一 后端×类型 只一行）" || bad "15 矩阵行数=$_dup"
+rm -rf "$_d14"
+
 rm -rf "$_d10"
 
 rm -f /tmp/_rr.log "$ROUND_GAP_FILE" "$ROUND_ERR_FILE"

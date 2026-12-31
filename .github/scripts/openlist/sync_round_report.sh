@@ -116,7 +116,18 @@ round_report_classify_errors() {
     # 后端归属: 每个任务日志是 per-task 的（sync_engine 的 LOG_FILENAME），
     #   文件内第一条「开始同步: src -> dest」的 dest 根即该文件的后端
     _dest=$(grep -m1 -oE '开始同步: [^ ]+ -> [^ ]+' "$_f" 2>/dev/null | sed -E 's/.*-> //')
-    if [ -n "$_dest" ]; then _bk=$(_round_backend_root "$_dest"); else _bk="unknown"; fi
+    if [ -n "$_dest" ]; then
+      _bk=$(_round_backend_root "$_dest")
+    else
+      # 2026-12-31: 「开始同步」那行只 echo 到 stdout、不进 _sync_*.log ⇒ 永远 unknown。
+      #   退路: ① 日志正文里的 openlist:<mount> ②「目标目录预热: /<mount>/...」。
+      _bk=$(grep -m1 -oE 'openlist:[A-Za-z0-9_]+' "$_f" 2>/dev/null | head -1)
+      if [ -z "$_bk" ]; then
+        _bk=$(grep -m1 -oE '目标目录预热: /[A-Za-z0-9_]+' "$_f" 2>/dev/null \
+          | sed -E 's|.*/|openlist:|' | head -1)
+      fi
+      [ -n "$_bk" ] || _bk="unknown"
+    fi
     _cat=$(grep -oE "$_pat" "$_f" 2>/dev/null \
       | sed -e 's/.*unchunked.*/500 unchunked/' \
             -e 's/.*object not found.*/object not found/' \
@@ -143,6 +154,15 @@ round_report_classify_errors() {
   awk -F'\t' '{s[$1]+=$2} END{for(k in s) printf "%s\t%d\n", k, s[k]}' "$_tmpall" \
     | sort -t$'\t' -k2,2nr > "$ROUND_ERR_FILE"
   rm -f "$_tmpall"
+  # 同一 (后端,类型) 可能来自多个日志文件 ⇒ 先合并再排序（旧版直接 sort 会留重复行）
+  local _mm
+  _mm=$(mktemp)
+  if awk -F'\t' '{k=$1 FS $2; s[k]+=$3} END{for (k in s) {split(k,a,FS); printf "%s\t%s\t%d\n", a[1], a[2], s[k]}}' \
+      "$ROUND_ERR_MATRIX_FILE" > "$_mm" 2>/dev/null; then
+    mv "$_mm" "$ROUND_ERR_MATRIX_FILE" 2>/dev/null || rm -f "$_mm"
+  else
+    rm -f "$_mm"
+  fi
   sort -t$'\t' -k3,3nr -k1,1 "$ROUND_ERR_MATRIX_FILE" -o "$ROUND_ERR_MATRIX_FILE" 2>/dev/null || true
   echo "每轮报告: 错误类型 $(wc -l < "$ROUND_ERR_FILE") 类（后端×类型 $(wc -l < "$ROUND_ERR_MATRIX_FILE") 格）"
 }
@@ -194,14 +214,23 @@ PY
       # 与 trend_capture_remaining 同一口径（那边已先行回退），保证通知与趋势一致。
       _rr_fb=$(rclone cat dropbox:self-hosted/openlist/preview_remaining.json 2>/dev/null || true)
       if [ -n "$_rr_fb" ]; then
-        printf '%s' "$_rr_fb" | python3 -c 'import json,sys
-try: d=json.load(sys.stdin)
-except Exception: d={}
-ps=d.get("pairs") or []
-if not ps: print("  (独立 preview 结果为空)")
+        # 2026-12-31 修: 旧写法把 \" 塞进 f-string 表达式里（Python 不允许反斜杠转义），
+        #   整段 SyntaxError 被 2>/dev/null 吞掉 → 永远「(独立 preview 结果解析失败)」。
+        #   改用 % 格式化 + 纯单引号 python 程序（shell 单引号内不再出现单引号）。
+        printf '%s' "$_rr_fb" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    d = {}
+ps = d.get("pairs") or []
+if not ps:
+    print("  (独立 preview 结果为空)")
 for p in ps:
-    print(f"  {p.get(\"backend\",\"?\")}: 待传={p.get(\"pending_bytes\",0)} B / {p.get(\"pending_files\",0)} 文件 · 目标端现有={p.get(\"dest_bytes\",0)} B / {p.get(\"dest_files\",0)} 文件")
-print(f"  (来源: 独立 preview · {d.get(\"ts\",\"未知\")})")' 2>/dev/null || echo "  (独立 preview 结果解析失败)"
+    print("  %s: 待传=%s B / %s 文件 · 目标端现有=%s B / %s 文件" % (
+        p.get("backend", "?"), p.get("pending_bytes", 0), p.get("pending_files", 0),
+        p.get("dest_bytes", 0), p.get("dest_files", 0)))
+print("  (来源: 独立 preview · %s)" % d.get("ts", "未知"))' 2>/dev/null || echo "  (独立 preview 结果解析失败)"
       else
         echo "  (无预览数据: 本地未跑预览且独立 preview 未产出)"
       fi

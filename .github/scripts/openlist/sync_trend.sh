@@ -133,10 +133,16 @@ for line in open(tsv, errors='replace'):
     try: b = int(b)
     except Exception: continue
     if not dest or dest == '.': continue
-    if allowed and dest not in allowed: continue   # 子目录 marker 不重复计入
+    if allowed and dest not in allowed:
+        skipped = locals().get("skipped", 0) + 1
+        continue   # 子目录 marker 不重复计入
     seen[dest] = b  # 同一 dest 多次采样取最后一次（最新）
 json.dump(seen, open(out, 'w'), ensure_ascii=False, separators=(',', ':'))
 print(f"目标端字节快照(本轮实测): {len(seen)} 个同步对，合计 {sum(seen.values())} B")
+if not seen:
+    # 2026-12-31: 只写子目录 marker 的轮次（无顶层对采样）会让 landed 恒 null。
+    #   把"被过滤掉多少行"说出来，便于区分「没采样」与「采样了但都是子目录」。
+    print("  ↳ 无顶层同步对采样: 本轮 tsv 有行但全被子目录过滤（landed 记 null）")
 PYEOF
 }
 
