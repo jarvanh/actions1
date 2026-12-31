@@ -583,6 +583,11 @@ save_sync_marker() {
   dest_size_json=$(_rclone_size_json "$dest_path")
   dest_bytes=$(_size_json_field "$dest_size_json" bytes)
   dest_count=$(_size_json_field "$dest_size_json" count)
+  # 目标端字节快照（2026-12-31 加）: 这是每对同步后已有的真值 size 调用，
+  #   顺势落一行给收尾 trend 计算「落盘量」（目标端总字节增量），零额外列举。
+  if [ -n "$dest_size_json" ] && [[ "${dest_bytes:-}" =~ ^[0-9]+$ ]]; then
+    printf '%s\t%s\t%s\n' "$dest_path" "$dest_bytes" "${dest_count:-0}" >> /tmp/ol_round_dest_bytes.tsv 2>/dev/null || true
+  fi
 
   # 严格校验: 源端（过滤口径）与目标端文件数完全一致才写 marker。
   # ⚠️ 它是「能力上限口径」，与 fix-check 的 VERDICT 不同源: 定点实测（run 45812137697）

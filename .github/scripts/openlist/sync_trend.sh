@@ -32,10 +32,12 @@ TREND_SUMMARY_ROUNDS="5"        # 速率计算取最近 N 轮
 TREND_REMAINING_FILE="/tmp/ol_trend_remaining.txt"
 TREND_TRANSFERRED_LOG="/tmp/ol_trend_transferred.log"
 TREND_START_TS_FILE="/tmp/ol_trend_start_ts"
+TREND_TARGET_BYTES_FILE="/tmp/ol_trend_target_bytes.json"   # 本轮收尾时目标端各挂载字节快照
 
 # 同步 step 开始时调用（收尾算历时用）
 trend_capture_start() {
   date +%s > "$TREND_START_TS_FILE" 2>/dev/null || true
+  : > /tmp/ol_round_dest_bytes.tsv 2>/dev/null || true
 }
 
 # 每次实际传输完成后调用（bytes；并行 worker 单行 echo 追加，O_APPEND 原子）
@@ -89,6 +91,53 @@ print(sum(int(p.get("pending_bytes",0) or 0) for p in (d.get("pairs") or [])))' 
     return 0
   fi
   echo "$_sum" > "$TREND_REMAINING_FILE" 2>/dev/null || true
+}
+
+# 收尾时汇总目标端字节快照（落盘量口径: 与上一轮快照逐同步对求差）
+# 为什么: trend 里 transferred_bytes 是 rclone 进度口径/上界（含重试与失败字节），
+#   不等于目标端真实落盘。save_sync_marker 每对同步后本就会跑一次
+#   `rclone size dest_path --json`（真值），顺手把 dest_bytes 记到
+#   /tmp/ol_round_dest_bytes.tsv；这里只做聚合（零额外列举），
+#   trend_record_and_notify 再与上一轮 dest_mount_bytes 逐对求差得到 landed_bytes。
+# 只保留 SYNC_TASK_REGISTRY 里的顶层同步对路径，过滤子目录 marker 防重复计数。
+trend_capture_target_bytes() {
+  local tsv="/tmp/ol_round_dest_bytes.tsv"
+  local out="$TREND_TARGET_BYTES_FILE"
+  if [ ! -s "$tsv" ]; then
+    echo "目标端落盘量: 本轮无 marker size 采样（$tsv 空/不存在）→ 本轮 landed 记为未知"
+    : > "$out"
+    return 0
+  fi
+  local _allowed="/tmp/ol_pair_dests.txt"
+  : > "$_allowed"
+  local _e _dst
+  if declare -p SYNC_TASK_REGISTRY >/dev/null 2>&1; then
+    for _e in "${SYNC_TASK_REGISTRY[@]}"; do
+      IFS='|' read -r _ _ _dst _ _ <<< "$_e"
+      [[ "$_dst" == openlist:* ]] && echo "$_dst" >> "$_allowed"
+    done
+  fi
+  python3 - "$tsv" "$out" "$_allowed" <<'PYEOF'
+import json, sys
+tsv, out, allowed_file = sys.argv[1], sys.argv[2], sys.argv[3]
+allowed = set()
+try:
+    allowed = {l.strip() for l in open(allowed_file) if l.strip()}
+except Exception:
+    allowed = set()
+seen = {}
+for line in open(tsv, errors='replace'):
+    parts = line.rstrip('\n').split('\t')
+    if len(parts) < 2: continue
+    dest, b = parts[0], parts[1]
+    try: b = int(b)
+    except Exception: continue
+    if not dest or dest == '.': continue
+    if allowed and dest not in allowed: continue   # 子目录 marker 不重复计入
+    seen[dest] = b  # 同一 dest 多次采样取最后一次（最新）
+json.dump(seen, open(out, 'w'), ensure_ascii=False, separators=(',', ':'))
+print(f"目标端字节快照(本轮实测): {len(seen)} 个同步对，合计 {sum(seen.values())} B")
+PYEOF
 }
 
 # 收尾时调用: 记录本次 run 并发送趋势通知
@@ -154,9 +203,58 @@ trend_record_and_notify() {
   [[ "$_pairs_synced" =~ ^[0-9]+$ ]] || _pairs_synced=""
   [[ "$_miss_files" =~ ^[0-9]+$ ]] || _miss_files=0
   [[ "$_fix_files" =~ ^[0-9]+$ ]] || _fix_files=0
-  printf '{"ts":"%s","run_id":"%s","trigger":"%s","duration_s":%d,"transferred_bytes":%d,"remaining_bytes":%s,"missing_files":%d,"fixed_files":%d,"pairs_total":%s,"pairs_synced":%s}\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$run_id" "$trigger" "$_duration" "$_transferred" \
-    "${_remaining:-null}" "$_miss_files" "$_fix_files" "${_pairs_total:-null}" "${_pairs_synced:-null}" >> "$_local"
+  # 落盘量口径（2026-12-31 加）: transferred_bytes 是 rclone 进度/上界口径
+  #   （可能含重试/失败字节），不等于目标端真实增量。dest_mount_bytes 是本轮
+  #   收尾 trend_capture_target_bytes 用 rclone size 量到的各挂载总字节；
+  #   landed_bytes = 与上一轮 trend 的逐挂载差值（两轮都测到的挂载才计入，
+  #   不猜未知；旧样本没有 dest_mount_bytes 时 landed_bytes 写 null）。
+  python3 - "$_local" "$TREND_TARGET_BYTES_FILE" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    "$run_id" "$trigger" "$_duration" "$_transferred" "${_remaining:-}" \
+    "$_miss_files" "$_fix_files" "${_pairs_total:-}" "${_pairs_synced:-}" <<'PYEOF'
+import json, sys, os
+(local, tbf, ts, run_id, trigger, duration, transferred, remaining,
+ miss, fixed, ptot, psync) = sys.argv[1:13]
+def num(x, cast=int):
+    x = (x or "").strip()
+    return cast(x) if x and x.lstrip('-').isdigit() else None
+cur = {}
+try:
+    cur = json.load(open(tbf))
+    if not isinstance(cur, dict): cur = {}
+except Exception:
+    cur = {}
+prev = {}
+try:
+    lines = [l for l in open(local) if l.strip()]
+    if lines:
+        prev = json.loads(lines[-1]).get('dest_mount_bytes') or {}
+except Exception:
+    prev = {}
+if not isinstance(prev, dict): prev = {}
+merged = dict(prev)
+merged.update(cur)
+dest_total = sum(merged.values()) if merged else None
+landed = None
+if cur and prev:
+    common = [k for k in cur if k in prev]
+    if common:
+        landed = sum(max(0, cur[k] - prev[k]) for k in common)
+rec = {
+    "ts": ts, "run_id": run_id, "trigger": trigger,
+    "duration_s": num(duration) or 0,
+    "transferred_bytes": num(transferred) or 0,
+    "remaining_bytes": num(remaining),
+    "missing_files": num(miss) or 0,
+    "fixed_files": num(fixed) or 0,
+    "pairs_total": num(ptot),
+    "pairs_synced": num(psync),
+    "dest_total_bytes": dest_total,
+    "landed_bytes": landed,
+    "dest_mount_bytes": merged,
+}
+with open(local, "a") as f:
+    f.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+PYEOF
 
   # 回传保护: 远端存在但读取彻底失败 → 宁可丢弃本次样本，也不让 copyto
   # 用本地残缺内容覆盖远端全部历史（情形 c）
@@ -214,6 +312,8 @@ eta_minutes = int(round(rem / rate * 60)) if (rem is not None and rate > 0) else
 cur = entries[-1] if entries else {}
 print("rounds=%d" % len(recent))
 print("this_transferred=%d" % (cur.get("transferred_bytes") or 0))
+print("this_landed=%s" % (cur.get("landed_bytes") if cur.get("landed_bytes") is not None else ""))
+print("this_dest_total=%s" % (cur.get("dest_total_bytes") if cur.get("dest_total_bytes") is not None else ""))
 print("this_duration=%d" % (cur.get("duration_s") or 0))
 print("rate_per_hour=%.1f" % rate)
 print("remaining=%s" % (rem if rem is not None else ""))
@@ -227,11 +327,13 @@ PYEOF
 ) || _py_out=""
 
   local _rounds=0 _this_tr=0 _this_du=0 _rate=0 _rem="" _eta="" _hist=0 _k _v _pairs_tot="" _pairs_syn=""
-  local _miss_files=0 _fix_files=0
+  local _miss_files=0 _fix_files=0 _this_landed="" _this_dest_total=""
   while IFS='=' read -r _k _v; do
     case "$_k" in
       rounds)           _rounds=$_v ;;
       this_transferred) _this_tr=$_v ;;
+      this_landed)      _this_landed=$_v ;;
+      this_dest_total)  _this_dest_total=$_v ;;
       this_duration)    _this_du=$_v ;;
       rate_per_hour)    _rate=$_v ;;
       remaining)        _rem=$_v ;;
@@ -251,7 +353,13 @@ PYEOF
   local msg=""
   tg_add_title msg "📈 同步趋势"
   tg_add_section msg "📊 本轮"
-  tg_add_kv msg "净传" "$(format_bytes "$_this_tr")"
+  tg_add_kv msg "传输（rclone 口径）" "$(format_bytes "$_this_tr")"
+  if [[ "$_this_landed" =~ ^[0-9]+$ ]]; then
+    tg_add_kv msg "落盘（目标端增量）" "$(format_bytes "$_this_landed")"
+  fi
+  if [[ "$_this_dest_total" =~ ^[0-9]+$ ]]; then
+    tg_add_kv msg "目标端现有总计" "$(format_bytes "$_this_dest_total")"
+  fi
   # 时长走真源三段式（规范 · 时长：已发生时长用 tg_format_duration）
   tg_add_kv msg "历时" "$(tg_format_duration "$_this_du")"
   # 文件口径（字节口径不可得时唯一的"还差多少"线索）

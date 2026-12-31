@@ -1216,6 +1216,9 @@ jobs:
           # 每轮必报 5 项: 先归类当轮错误，再汇总五段（只读，不写源端）
           round_report_classify_errors _sync_*.log 2>/dev/null || true
           round_report_collect 2>/dev/null || true
+          # 落盘量取样（2026-12-31 加）: 目标端各挂载 rclone size 总量，供 trend 对比上一轮
+          _run_bounded 900 "目标端落盘量取样" trend_capture_target_bytes \
+            || echo "⚠️ 目标端落盘量取样超时/失败（不阻断收尾）"
           _run_bounded 600 "趋势记录与通知" trend_record_and_notify "${{ github.run_id }}" "${{ github.event_name }}" \
             || echo "⚠️ 趋势记录/通知超时或失败（不阻断收尾）"
 
