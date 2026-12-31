@@ -120,6 +120,12 @@ jobs:
           PREVIEW_REFRESH_CACHE: "1"
           # 递归刷新等待给到 90s（默认 40s 是给同步主流程省时间用的；预览要准）
           OPENLIST_FS_REFRESH_SLEEP: "90"
+          # 目标端/源端列举超时（task_preview 默认 240s）: 2026-12-31 实测 4 对
+          #   （wopan175/2、wopan175/3、aliyundriveCrypt/backup、wopan176Crypt/backup）
+          #   每次预览都在 240s 超时 → 「目标端清单获取失败，按空目标端估算」→
+          #   待同步量被当全量、目标端现有算未知（主指标失真）。给足 900s（与 sync
+          #   侧 OPENLIST_RCLONE_LISTING_TIMEOUT 同量级）。
+          OPENLIST_PREVIEW_LISTING_TIMEOUT: "900s"
         run: |
           set -uo pipefail
           source "$GITHUB_WORKSPACE/.github/scripts/openlist/load_all.sh"
