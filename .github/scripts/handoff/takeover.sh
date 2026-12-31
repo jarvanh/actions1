@@ -33,7 +33,10 @@ browser/*/GraphiteDawnCache/**
 SingletonLock
 SingletonSocket
 SingletonCookie
-*.lock
+# 2026-12-31 根因修复：*.lock 只锚定进程锁目录，不再全局排（会排掉
+# sync-work/zcode2api/uv.lock，git 跟踪文件）。与 openclaw.yml 归档侧同口径。
+/state/*.lock
+/tmp/**/*.lock
 *.pid
 *.jsonl.lock
 health-watchdog.env

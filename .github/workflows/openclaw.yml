@@ -3473,8 +3473,13 @@ jobs:
             --exclude 'browser/*/GraphiteDawnCache/**' \
             --exclude 'SingletonLock' \
             --exclude 'SingletonSocket' \
+            # 2026-12-31 根因修复：不再全局 --exclude '*.lock'——它会连带排掉
+            # ~/.openclaw/sync-work/zcode2api/uv.lock（git 跟踪的源码文件）。归档
+            # 不含它 → 下一轮还原 `rm -rf ~/.openclaw` + 整树换入 → 反复丢失。
+            # 只锚定真正的进程锁目录：/state/*.lock 与 /tmp/**/*.lock。
             --exclude 'SingletonCookie' \
-            --exclude '*.lock' \
+            --exclude '/state/*.lock' \
+            --exclude '/tmp/**/*.lock' \
             --exclude '*.pid' \
             --exclude '*.jsonl.lock' \
             --exclude 'health-watchdog.env' \
@@ -6331,7 +6336,8 @@ jobs:
                 --exclude 'SingletonLock' \
                 --exclude 'SingletonSocket' \
                 --exclude 'SingletonCookie' \
-                --exclude '*.lock' \
+                --exclude '/state/*.lock' \
+                --exclude '/tmp/**/*.lock' \
                 --exclude '*.pid' \
                 --exclude '*.jsonl.lock' \
                 "$src"/ /tmp/phase0-empty-ref/ >/tmp/phase0-rsync-scan.txt 2>&1
