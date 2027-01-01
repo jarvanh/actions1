@@ -126,6 +126,23 @@ _dup=$(wc -l < "$ROUND_ERR_MATRIX_FILE")
 [ "$_dup" = "1" ] && ok "15 矩阵无重复行（同一 后端×类型 只一行）" || bad "15 矩阵行数=$_dup"
 rm -rf "$_d14"
 
+# ---- 16-17: 批次日志（*_batch_*.log）也要进入归类（2027-01-01，run 53095502948 实证）----
+#   批次上传走 rclone copy --files-from，错误写进 <task>_batch_<i>.log（文件名不含 _sync_）。
+#   上一轮 3130 条 unchunked / 2887 条 409 全在批次日志里 → 只看 *_sync_*.log 时报告写「无匹配错误」。
+_d16=$(mktemp -d)
+cat > "$_d16/task4_foo_aabf954e_batch_0.log" <<'LOG'
+💉 后端写探针: openlist:wopan175/4/foo
+2027/01/01 02:24:53 ERROR : a.mp4: Failed to copy: unchunked simple update failed: Conflict: 409 Conflict
+LOG
+round_report_classify_errors "$_d16"/*_batch_*.log >/dev/null 2>&1
+grep -qP '^openlist:wopan175\t409\t1$' "$ROUND_ERR_MATRIX_FILE" \
+  && ok "16 批次日志可归类（409 计入矩阵，后端归属来自写探针行）" \
+  || bad "16 批次日志未归类: $(cat "$ROUND_ERR_MATRIX_FILE" 2>/dev/null)"
+rm -rf "$_d16"
+grep -qF 'round_report_classify_errors *_sync_*.log *_batch_*.log' "$_REPO_ROOT/.github/workflows/openlist.yml" \
+  && ok "17 workflow 同时传入 *_batch_*.log" \
+  || bad "17 workflow 未传入 *_batch_*.log（批次错误仍会漏）"
+
 rm -rf "$_d10"
 
 rm -f /tmp/_rr.log "$ROUND_GAP_FILE" "$ROUND_ERR_FILE"

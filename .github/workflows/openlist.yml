@@ -1224,7 +1224,10 @@ jobs:
           # 每轮必报 5 项: 先归类当轮错误，再汇总五段（只读，不写源端）
           # glob 前缀必须是 *_sync_*.log: sync_engine 的日志名是 <task>_<hash>_sync_<ts>_<pid>.log
           # （旧写法 _sync_*.log 永远匹配不到 → 分类器静默 0 错误，52839650584 实证）
-          round_report_classify_errors *_sync_*.log 2>/dev/null || true
+          # 2027-01-01 补 *_batch_*.log: 批次上传（rclone copy --files-from）的错误写在
+          #   <task>_batch_<i>.log，文件名不含 _sync_ ⇒ 上一轮 3130 条 unchunked/2887 条 409
+          #   全在批次日志里，分类器只看 *_sync_*.log → 报告仍写「本轮无匹配错误」（run 53095502948 实证）。
+          round_report_classify_errors *_sync_*.log *_batch_*.log 2>/dev/null || true
           round_report_collect 2>/dev/null || true
           # 落盘量取样（2026-12-31 加）: 目标端各挂载 rclone size 总量，供 trend 对比上一轮
           _run_bounded 900 "目标端落盘量取样" trend_capture_target_bytes \
