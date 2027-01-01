@@ -23,6 +23,14 @@ RCLONE_DEFAULT_FLAGS=(
   --contimeout 30s
   --retries 3
   --low-level-retries 5
+  # --retries-sleep 30s（2027-01-02 加，治理 500 unchunked 空转）:
+  #   沃盘上游时段性限流/故障表现为 `unchunked simple update failed:
+  #   Internal Server Error: 500`（run 53126853077 单轮 1247 条）。
+  #   rclone 默认 --retries-sleep 0s = 同一高压窗口内立即 3 连败，文件丢给下一轮。
+  #   本机沙箱复现（01-02）: 同文件当时段 3 连败 → 稍后单发必成功（677KB/100MB/
+  #   20 文件×8 并发/200 文件×16 并发全过）→ 500 是「时段性」非「结构性」。
+  #   拉开重试间隔让文件在同轮自愈；3 次重试最多多花 2 分钟/文件。
+  --retries-sleep 30s
 )
 
 # sync_task 特有参数（保留为空数组: 调用方展开 "${RCLONE_SYNC_TASK_FLAGS[@]}"，

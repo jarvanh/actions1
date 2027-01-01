@@ -2679,6 +2679,7 @@ _batch_consolidate() {
       --timeout 30m \
       --retries "${OPENLIST_RETRIES:-3}" \
       --low-level-retries "${OPENLIST_LOW_LEVEL_RETRIES:-5}" \
+      --retries-sleep "${OPENLIST_RETRIES_SLEEP:-30s}" \
       --contimeout 30s \
       --ignore-errors \
       --progress \
@@ -3277,6 +3278,7 @@ sync_by_file_batches() {
         --no-traverse \
         --retries "${OPENLIST_RETRIES:-3}" \
         --low-level-retries "${OPENLIST_LOW_LEVEL_RETRIES:-5}" \
+        --retries-sleep "${OPENLIST_RETRIES_SLEEP:-30s}" \
         --timeout "$batch_timeout" \
         --contimeout 30s \
         --ignore-errors \
