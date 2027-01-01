@@ -1232,6 +1232,28 @@ _sync_backend_filtered() {
   done
   return 1
 }
+
+# 同步对过滤（2027-01-01 加）: OPENLIST_PAIR_FILTER 逗号/空格分隔，命中任一即放行：
+#   ① token == 注册表 id（如 task5-wopan175）
+#   ② token == 任务键（如 task5_wopan175，见 _sync_task_key）
+#   ③ token 是 dest_path 的子串（如 wopan175/5）
+# 只在遍历时跳过，不改 SYNC_TASK_REGISTRY（同后端过滤的约束）。
+# 为什么需要: 修完一个目录要验证时，全量 16 对预览要 ~2h；旧的 preview_task
+#   实参被塞给 FORCE_SYNC_TASK（那是"绕过标记检查"，不过滤对），于是
+#   "过滤预览"实际跑了全量（run 53136562906 实证）。单对验证要分钟级。
+_pair_filter_matches() {
+  local id="$1" dst="$2" name="${3:-}" key tok
+  [ -z "${OPENLIST_PAIR_FILTER:-}" ] && return 0
+  key=$(_sync_task_key "$name" "$dst" 2>/dev/null || true)
+  local IFS=', '
+  for tok in ${OPENLIST_PAIR_FILTER}; do
+    [ -n "$tok" ] || continue
+    [ "$tok" = "$id" ] && return 0
+    [ -n "$key" ] && [ "$tok" = "$key" ] && return 0
+    case "$dst" in *"$tok"*) return 0 ;; esac
+  done
+  return 1
+}
 run_all_tasks() {
   local n=${#SYNC_TASK_REGISTRY[@]}
   [ "$n" -eq 0 ] && return 0
@@ -1311,6 +1333,14 @@ run_all_tasks() {
       _fb_dst="${_e#*|}"; _fb_dst="${_fb_dst#*|}"; _fb_dst="${_fb_dst%%|*}"
       if ! _sync_backend_filtered "$_fb_dst"; then
         echo "⏭ 后端过滤: 第 $((idx + 1))/${n} 个同步对目标 ${_fb_dst%%/*} 不在过滤名单内，本轮跳过（注册表未改动）"
+        continue
+      fi
+    fi
+    # 同步对过滤（2027-01-01）: 预览/单对验证用，只跳过本对
+    if [ -n "${OPENLIST_PAIR_FILTER:-}" ]; then
+      IFS='|' read -r _fp_id _ _fp_dst _fp_name _ <<< "$_e"
+      if ! _pair_filter_matches "$_fp_id" "$_fp_dst" "$_fp_name"; then
+        echo "⏭ 同步对过滤: ${_fp_id} (${_fp_dst}) 不在名单内，本轮跳过（注册表未改动）"
         continue
       fi
     fi

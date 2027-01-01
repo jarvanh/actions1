@@ -64,6 +64,14 @@ declare -A PREVIEW_SRC_LIST_CACHE
 # remaining 记 unknown，详见 sync_trend.sh trend_capture_remaining。
 PREVIEW_FAIL_SRC_PAIRS=0
 
+# 目标端列举失败的同步对数（run 级累计）。该对待同步量记为 unknown，
+# **不进「合计未同步」**：
+#   旧行为是「按目标端为空估算（全量待同步）」，等于把已经有数据的目标端当成
+#   空盘，缺口虚增（2027-01-01 实测 wopan175/2 924.9 + wopan175/3 788.2 +
+#   aliyundriveCrypt/backup 45.5 = 1.72 TiB 虚增，主指标 7.37 TiB 里只有
+#   5.65 TiB 是真的）。与目标口径「unknown 单列、不参与比较」对齐。
+PREVIEW_FAIL_DST_PAIRS=0
+
 # 同步对 → 待同步量缓存（键 "<task_name>|<dest_path>"，值 "bytes count"）
 # 供同步 pass 的跳过通知直接复用 —— 预览 pass 与同步 pass 同处 openlist.yml
 # 的"任务预览与全量同步"step（同一 shell，全局变量跨 pass 有效），
@@ -226,7 +234,8 @@ add_preview_pair() {
     else
       dst_fail=1
       PREVIEW_FAIL_PAIRS=$((PREVIEW_FAIL_PAIRS + 1))
-      echo "⚠️ add_preview_pair: 目标端清单获取失败 (${dest_path})，按目标端为空估算（全量待同步）" >&2
+      PREVIEW_FAIL_DST_PAIRS=$((PREVIEW_FAIL_DST_PAIRS + 1))
+      echo "⚠️ add_preview_pair: 目标端清单获取失败 (${dest_path})，本对待同步量记为未知（不计入合计）" >&2
       [ -n "$_dst_err" ] && echo "   目标端列举错误: ${_dst_err}" >&2
       dst_json="[]"
     fi
@@ -288,8 +297,9 @@ add_preview_pair() {
   local _excl_ph="${exclude_summary:--}"
   local _fnote_ph="${fixed_note:--}"
   PREVIEW_PAIRS_TSV+="${PREVIEW_TASK_NAME}"$'\t'"${source_path}"$'\t'"${_excl_ph}"$'\t'"${src_bytes}"$'\t'"${src_count}"$'\t'"${dest_path}"$'\t'"${sync_bytes}"$'\t'"${sync_count}"$'\t'"${new_count}"$'\t'"${upd_count}"$'\t'"${_fnote_ph}"$'\t'"${dst_fail}"$'\t'"${pskip}"$'\n'
-  # 源端列举失败 → 记为 unknown（非数字，求和循环自然跳过，见 trend_capture_remaining）
-  if [ "$src_fail" -eq 1 ]; then
+  # 任一端列举失败 → 记为 unknown（非数字，求和循环自然跳过，见 trend_capture_remaining）
+  # 目标端失败**不能**按「空目标端」算: 那是把已有数据当成没传（见 PREVIEW_FAIL_DST_PAIRS）
+  if [ "$src_fail" -eq 1 ] || [ "$dst_fail" -eq 1 ]; then
     PREVIEW_PENDING_MAP["${PREVIEW_TASK_NAME}|${dest_path}"]="unknown 0"
   else
     PREVIEW_PENDING_MAP["${PREVIEW_TASK_NAME}|${dest_path}"]="${sync_bytes} ${sync_count}"
@@ -481,7 +491,7 @@ flush_task_preview() {
     fi
     local _fail_note=""
     if [ "${PREVIEW_FAIL_PAIRS:-0}" -gt 0 ]; then
-      _fail_note=$'\n'"⚠️ ${PREVIEW_FAIL_PAIRS} 个同步对目标端列举失败，按全量估算，实际待同步可能更少"
+      _fail_note=$'\n'"⚠️ ${PREVIEW_FAIL_PAIRS} 个同步对目标端列举失败，待同步量未知（不计入合计）"
     fi
     # 源端失败 = 该对待同步量未知且按 0 计 → 合计偏小；不给具体数字，避免
     # 被当成"已同步掉了一部分"（本轮 remaining 因此记 null，见 sync_trend.sh）

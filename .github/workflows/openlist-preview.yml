@@ -159,7 +159,10 @@ jobs:
 
           # 任务过滤: 只预览匹配的同步对（留空=全部）
           if [ -n "${PREVIEW_TASK_FILTER:-}" ]; then
-            export FORCE_SYNC_TASK="${PREVIEW_TASK_FILTER}"
+            # 2027-01-01 修: 旧代码只 export FORCE_SYNC_TASK（那是「绕过标记检查」，
+            # 根本不过滤同步对）→ 传了 preview_task 仍跑全量 16 对（run 53136562906
+            # 实证：输入 wopan175/5，结果 2h 跑完 16 对）。真正过滤的是 OPENLIST_PAIR_FILTER。
+            export OPENLIST_PAIR_FILTER="${PREVIEW_TASK_FILTER}"
             echo "任务过滤: ${PREVIEW_TASK_FILTER}"
           fi
 
@@ -217,7 +220,10 @@ jobs:
           round_report_capture >/dev/null 2>&1 || true
           if [ -s /tmp/ol_round_gap.tsv ]; then
             {
-              printf '{"ts":"%s","pairs":[' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+              # unknown_pairs / comparable_pairs: 列举失败的对待同步量记 unknown，
+              # 不入合计（2027-01-01 改）。写进 JSON 便于 trend/播报区分「合计是
+              # 可比对的口径」还是「含 unknown 的旧口径」。
+              printf '{"ts":"%s","unknown_pairs":%s,"comparable_pairs":%s,"pairs":[' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${_unknown:-0}" "${_pairs:-0}"
               _first=1
               while IFS=$'\t' read -r _b _pb _pc _db _dc; do
                 [ "$_first" = 1 ] || printf ','

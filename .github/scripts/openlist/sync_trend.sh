@@ -80,9 +80,14 @@ trend_capture_remaining() {
 try: d=json.load(sys.stdin)
 except Exception: d={}
 print(sum(int(p.get("pending_bytes",0) or 0) for p in (d.get("pairs") or [])))' 2>/dev/null)
+      _fb_unk=$(printf '%s' "$_fb_json" | python3 -c 'import json,sys
+try: d=json.load(sys.stdin)
+except Exception: d={}
+print(int(d.get("unknown_pairs",0) or 0))' 2>/dev/null)
       if [[ "$_fb_sum" =~ ^[0-9]+$ ]]; then
         echo "$_fb_sum" > "$TREND_REMAINING_FILE" 2>/dev/null || true
         echo "主指标: 本地未跑预览，回退独立 preview 结果 remaining=${_fb_sum} 字节"
+        [ "${_fb_unk:-0}" -gt 0 ] && echo "⚠️ ${_fb_unk} 个同步对列举未知（已单列，不入 remaining；remaining 只含可比对）"
         return 0
       fi
     fi
