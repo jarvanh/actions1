@@ -3468,6 +3468,13 @@ jobs:
           # 以 runner 跑 rsync 必 rc=23 → 整个主包放弃（12-02、12-04 两次实测）。
           # 改为 root 读源 + staging 属主归一化；rc=23 再给一次重试（活跃 sqlite
           # 的 ENODATA 读竞态是同类偶发，见 2026-12-03 18:47 心跳）。
+          # 2026-12-31 根因修复：不再全局 --exclude '*.lock'——它会连带排掉
+          # ~/.openclaw/sync-work/zcode2api/uv.lock（git 跟踪的源码文件）。归档
+          # 不含它 → 下一轮还原 `rm -rf ~/.openclaw` + 整树换入 → 反复丢失。
+          # 只锚定真正的进程锁目录：/state/*.lock 与 /tmp/**/*.lock。
+          # 注意（2027-01-01）：以上注释必须留在 rsync 命令之外！！
+          # 2026-12-31 曾把它塞进续行清单中间 → bash 把 `#` 当注释吃掉后续
+          # `--exclude` 行，首行孤立成命令 → rc=127 主包归档全灭（16 小时）。
           set +e
           for _try in 1 2; do
             sudo -n nice -n 19 ionice -c3 rsync -a --delete \
@@ -3487,10 +3494,6 @@ jobs:
             --exclude 'browser/*/GraphiteDawnCache/**' \
             --exclude 'SingletonLock' \
             --exclude 'SingletonSocket' \
-            # 2026-12-31 根因修复：不再全局 --exclude '*.lock'——它会连带排掉
-            # ~/.openclaw/sync-work/zcode2api/uv.lock（git 跟踪的源码文件）。归档
-            # 不含它 → 下一轮还原 `rm -rf ~/.openclaw` + 整树换入 → 反复丢失。
-            # 只锚定真正的进程锁目录：/state/*.lock 与 /tmp/**/*.lock。
             --exclude 'SingletonCookie' \
             --exclude '/state/*.lock' \
             --exclude '/tmp/**/*.lock' \
