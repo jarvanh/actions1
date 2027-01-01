@@ -214,12 +214,17 @@ trend_record_and_notify() {
   #   收尾 trend_capture_target_bytes 用 rclone size 量到的各挂载总字节；
   #   landed_bytes = 与上一轮 trend 的逐挂载差值（两轮都测到的挂载才计入，
   #   不猜未知；旧样本没有 dest_mount_bytes 时 landed_bytes 写 null）。
+  # 落盘量口径2（2027-01-01 主人定）: 预览快照序列 preview_dest_history.jsonl。
+  #   per-pair 采样（dest_mount_bytes）只在顶层 marker 写入轮才有；预览快照每次
+  #   预览都有 ⇒ 拿它填 dest_total_bytes，landed = 与上一轮 trend 的 dest_total 差。
+  local _pdh="/tmp/ol_preview_dest_history.jsonl"
+  rclone cat "$(dirname "$TREND_FILE")/preview_dest_history.jsonl" > "$_pdh" 2>/dev/null || : > "$_pdh"
   python3 - "$_local" "$TREND_TARGET_BYTES_FILE" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     "$run_id" "$trigger" "$_duration" "$_transferred" "${_remaining:-}" \
-    "$_miss_files" "$_fix_files" "${_pairs_total:-}" "${_pairs_synced:-}" <<'PYEOF'
+    "$_miss_files" "$_fix_files" "${_pairs_total:-}" "${_pairs_synced:-}" "$_pdh" <<'PYEOF'
 import json, sys, os
 (local, tbf, ts, run_id, trigger, duration, transferred, remaining,
- miss, fixed, ptot, psync) = sys.argv[1:13]
+ miss, fixed, ptot, psync, pdh) = sys.argv[1:14]
 def num(x, cast=int):
     x = (x or "").strip()
     return cast(x) if x and x.lstrip('-').isdigit() else None
@@ -240,11 +245,38 @@ if not isinstance(prev, dict): prev = {}
 merged = dict(prev)
 merged.update(cur)
 dest_total = sum(merged.values()) if merged else None
+dest_src = "mount" if merged else None
 landed = None
 if cur and prev:
     common = [k for k in cur if k in prev]
     if common:
         landed = sum(max(0, cur[k] - prev[k]) for k in common)
+# 预览快照兜底（2027-01-01 口径）: 顶层 marker 采样缺席（landed 恒 null）时，
+#   用最近一次预览的 dest_total_bytes 填 dest_total，并和上一轮 trend 的
+#   dest_total_bytes 求差当 landed（max(0,·) —— 清理/删除会让它变小）。
+pv = None
+try:
+    plines = [l for l in open(pdh) if l.strip()]
+    if plines:
+        pv = json.loads(plines[-1])
+except Exception:
+    pv = None
+pv_dest = pv.get("dest_total_bytes") if isinstance(pv, dict) else None
+pv_ts = pv.get("ts") if isinstance(pv, dict) else None
+if dest_total is None and isinstance(pv_dest, int):
+    dest_total = pv_dest
+    dest_src = "preview"
+prev_rec = {}
+try:
+    pl2 = [l for l in open(local) if l.strip()]
+    if pl2:
+        prev_rec = json.loads(pl2[-1])
+except Exception:
+    prev_rec = {}
+if landed is None and dest_total is not None and isinstance(prev_rec.get("dest_total_bytes"), int):
+    landed = max(0, dest_total - prev_rec["dest_total_bytes"])
+tr_int = num(transferred) or 0
+landed_rate = round(landed / tr_int, 4) if (landed is not None and tr_int > 0) else None
 rec = {
     "ts": ts, "run_id": run_id, "trigger": trigger,
     "duration_s": num(duration) or 0,
@@ -255,7 +287,10 @@ rec = {
     "pairs_total": num(ptot),
     "pairs_synced": num(psync),
     "dest_total_bytes": dest_total,
+    "dest_total_source": dest_src,
+    "preview_dest_ts": pv_ts,
     "landed_bytes": landed,
+    "landed_rate": landed_rate,
     "dest_mount_bytes": merged,
 }
 with open(local, "a") as f:

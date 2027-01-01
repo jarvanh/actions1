@@ -23,6 +23,10 @@ _REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 _TE="$_REPO_ROOT/.github/scripts/openlist/task_engine.sh"
 _SE="$_REPO_ROOT/.github/scripts/openlist/sync_engine.sh"
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
+# sync_with_logging 会按 cwd 写 <task>_sync_*.log（抽出来的函数里 _safe_tmp_base
+# 未定义 ⇒ 文件名变成 _sync_*.log）——不切到 WORK 就会在仓库根留下脏文件，
+# 后续 test_round_report 的 `_sync_*.log` 未展开 glob 断言会被它误伤（2027-01-01 实测）。
+cd "$WORK" || exit 1
 
 # ---------- 抽真源 ----------
 sed -n '/^sync_with_logging()/,/^}$/p' "$_SE" > "$WORK/swl.sh"

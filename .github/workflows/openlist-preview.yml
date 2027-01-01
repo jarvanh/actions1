@@ -231,6 +231,19 @@ jobs:
               rclone copyto /tmp/preview_remaining.json dropbox:self-hosted/openlist/preview_remaining.json 2>&1 | tail -1 || true
               echo "已写主指标: dropbox:self-hosted/openlist/preview_remaining.json"
               head -c 300 /tmp/preview_remaining.json; echo
+              # ===== 目标端现有字节快照序列（2027-01-01 定为落盘量口径）=====
+              #   每轮预览向 preview_dest_history.jsonl 追加
+              #   {ts, dest_total_bytes, per_backend}；sync_trend 读最近一条填
+              #   trend.dest_total_bytes，landed_bytes = 与上一轮 trend 的 dest_total 差。
+              #   追加式、留最近 300 条；失败不阻断。用 jq 而不是 heredoc python
+              #   （YAML block scalar 里 heredoc 正文不能顶格缩进）。
+              _pdh="dropbox:self-hosted/openlist/preview_dest_history.jsonl"
+              rclone cat "$_pdh" > /tmp/ol_preview_dest_hist.jsonl 2>/dev/null || : > /tmp/ol_preview_dest_hist.jsonl
+              jq -c '{ts: .ts, dest_total_bytes: ([.pairs[].dest_bytes] | add // 0), per_backend: (.pairs | map({key: .backend, value: .dest_bytes}) | from_entries)}' \
+                /tmp/preview_remaining.json >> /tmp/ol_preview_dest_hist.jsonl 2>/dev/null || true
+              tail -n 300 /tmp/ol_preview_dest_hist.jsonl > /tmp/ol_preview_dest_hist.trim 2>/dev/null || cp /tmp/ol_preview_dest_hist.jsonl /tmp/ol_preview_dest_hist.trim
+              rclone copyto /tmp/ol_preview_dest_hist.trim "$_pdh" 2>&1 | tail -1 || true
+              echo "已写快照: $_pdh ($(wc -l < /tmp/ol_preview_dest_hist.trim 2>/dev/null || echo '?') 行)"
             fi
           fi
 
