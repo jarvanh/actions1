@@ -78,6 +78,10 @@ PREVIEW_FAIL_DST_PAIRS=0
 # 命中时零额外列举；未命中（auto-split 子任务无独立预览条目）才现场估算
 declare -A PREVIEW_PENDING_MAP
 
+# 同步对 → fixed 命中信息（2027-01-01 加，键同 PENDING_MAP，值 "N 个 / X"）
+# 供 preview workflow 逐对行打印「[已扣减 …]」——否则从日志看不出扣减生效（run 53151811457 实证）
+declare -A PREVIEW_FIXED_HIT_TSV
+
 # 同步对 → 目标端**现有**总量缓存（键 "<task_name>|<dest_path>"，值 "bytes count"）
 # 2026-11-17 加: pending 只说明"还缺多少"，看不出"目标端有没有在涨"。两轮预览
 # 间 pending 逐字节相同、而 truth-check 持久化复核 690/690 全通过时，必须靠
@@ -281,6 +285,10 @@ add_preview_pair() {
   PREVIEW_TOTAL_SYNC_COUNT=$((PREVIEW_TOTAL_SYNC_COUNT + sync_count))
   PREVIEW_TOTAL_NEW_COUNT=$((PREVIEW_TOTAL_NEW_COUNT + new_count))
   PREVIEW_TOTAL_UPD_COUNT=$((PREVIEW_TOTAL_UPD_COUNT + upd_count))
+  # fixed 命中记账（2027-01-01 加）: 供 preview workflow 逐对行打印「[已扣减 …]」
+  if [ "$fixed_hit_count" -gt 0 ]; then
+    PREVIEW_FIXED_HIT_TSV["${PREVIEW_TASK_NAME}|${dest_path}"]="${fixed_hit_count} 个 / $(format_bytes "$fixed_hit_bytes")"
+  fi
 
   # exclude 摘要
   local exclude_summary

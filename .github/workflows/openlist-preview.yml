@@ -180,8 +180,13 @@ jobs:
           _d_total=0
           for _k in "${!PREVIEW_PENDING_MAP[@]}"; do
             _v="${PREVIEW_PENDING_MAP[$_k]}"
-            _b="${_v%% *}"
+            _b="${_v%% *}" 
             _c="${_v##* }"
+            # 已扣减信息（2027-01-01 加）: run 53151811457 实证扣减真实生效
+            #   （564.475→554.090 GiB）但逐对行看不出，被误读为「没扣」。
+            #   fixed 命中量由 task_preview.sh add_preview_pair 写入
+            #   PREVIEW_FIXED_HIT_TSV（键同 PENDING_MAP，值 "N 个 / X"）。
+            _fhits="${PREVIEW_FIXED_HIT_TSV[$_k]:-}"
             # 目标端现有量（2026-11-17 加）: pending 只说明"还缺多少"，两轮间
             # 逐字节相同而持久化复核却 690/690 全通过时，必须靠这一列判别是
             # "没落地"还是"读到旧缓存 / 替代名未记账"。目标端在涨即数据在落地。
@@ -199,7 +204,11 @@ jobs:
             fi
             _total=$((_total + _b))
             _pairs=$((_pairs + 1))
-            printf '  %-64s 缺 %14s (%s 文件)  目标端 %s\n' "$_k" "$(format_bytes "$_b")" "$_c" "$_dcol"
+            if [ -n "$_fhits" ]; then
+              printf '  %-64s 缺 %14s (%s 文件)  目标端 %s  [已扣减 %s]\n' "$_k" "$(format_bytes "$_b")" "$_c" "$_dcol" "$_fhits"
+            else
+              printf '  %-64s 缺 %14s (%s 文件)  目标端 %s\n' "$_k" "$(format_bytes "$_b")" "$_c" "$_dcol"
+            fi
           done
           echo "-----"
           echo "有数据的对数: ${_pairs} · 未知: ${_unknown}"
