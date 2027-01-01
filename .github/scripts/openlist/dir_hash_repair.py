@@ -101,10 +101,20 @@ def repair_one(args, rel):
     run(["rclone", "mkdir", hash_dir], timeout=120)
     # 大目录逐文件传（单文件超时独立，避免一个 16 分钟卡死的文件拖死整批）
     # 逐文件 copyto 到 hash_dir/<rel-subpath>，保留树形（alternative 也按树形写）
+    # --flatten（2027-01-02）: Crypt 后端（wopan176Crypt）的 alternative 子路径若含敏感名
+    #   子目录（如「…SM调教…_files」），mkParentDir 在 crypt 文件名链上被上游 409
+    #   （175 裸存储同形态能过，176Crypt 实测不行）。拍平为单层:
+    #   <hash8>/<subhash8>_<filename>，subhash8 = md5(原子路径)[:8]，同公式可逆重建。
+    flatten = bool(args.flatten)
     ok = 0
     for e in src_files:
         p = e["Path"]
-        dst = f"{hash_dir}/{p}"
+        if flatten and "/" in p:
+            sub, fname = p.rsplit("/", 1)
+            subh = hashlib.md5(sub.encode("utf-8")).hexdigest()[:8]
+            dst = f"{hash_dir}/{subh}_{fname}"
+        else:
+            dst = f"{hash_dir}/{p}"
         got = False
         for attempt in (1, 2):
             c1 = run(["rclone", "copyto", f"{src_dir}/{p}", dst,
@@ -141,7 +151,14 @@ def repair_one(args, rel):
         _, marker_dest, marker_file = pick
     mroot = marker_dest or args.dest_pair_root
     tmp = tempfile.mkdtemp(prefix="dhr_m_")
-    run(["rclone", "copyto", marker_file, os.path.join(tmp, "m.json")], timeout=300)
+    r = run(["rclone", "copyto", marker_file, os.path.join(tmp, "m.json")], timeout=300)
+    if r.returncode != 0 or not os.path.exists(os.path.join(tmp, "m.json")):
+        # marker 下载失败: RCLONE_CONFIG 默认配置可能没有 dropbox 段（生产 runner 上是默认 conf,
+        # 本机沙箱需要显式 --config）。不猜测: 明确报错并保留现场，避免半套记账。
+        raise RuntimeError(
+            "marker 下载失败 rc=%s: %s -> %s\nstderr: %s"
+            % (r.returncode, marker_file, os.path.join(tmp, "m.json"), (r.stderr or "")[-500:])
+        )
     with open(os.path.join(tmp, "m.json"), encoding="utf-8") as f:
         m = json.load(f)
 
@@ -155,7 +172,12 @@ def repair_one(args, rel):
         orig = orig_prefix + e["Path"]
         if orig in have:
             continue
-        alt = alt_dir + "/" + e["Path"]
+        if flatten and "/" in e["Path"]:
+            sub, fname = e["Path"].rsplit("/", 1)
+            subh = hashlib.md5(sub.encode("utf-8")).hexdigest()[:8]
+            alt = alt_dir + "/" + subh + "_" + fname
+        else:
+            alt = alt_dir + "/" + e["Path"]
         m.setdefault("fixed_files", []).append({
             "original": orig,
             "alternative": alt,
@@ -197,8 +219,10 @@ def main():
     ap.add_argument("--rel-dir-file", default="", help="批量模式: 每行一个 rel-dir 的本地文件（# 开头注释）")
     ap.add_argument("--per-file-timeout", default="15m", help="单文件 copyto 超时（默认 15m）")
     ap.add_argument("--marker", default="", help="显式指定 marker（dropbox: 路径）")
+    ap.add_argument("--dry-run", action="store_true", help="只探测/打印，不传输不写 marker")
     ap.add_argument("--transfers", default="6")
-    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--flatten", action="store_true",
+                    help="alternative/copyto 拍平为单层 <hash8>/<subhash8>_<fname>（Crypt 后端敏感名子目录 409 规避）")
     args = ap.parse_args()
 
     if args.rel_dir_file:
