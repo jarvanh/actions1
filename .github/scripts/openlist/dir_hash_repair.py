@@ -79,20 +79,12 @@ def marker_candidates(dest_abs_path: str):
     return cands
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--src-pair-root", required=True)
-    ap.add_argument("--dest-pair-root", required=True, help="如 openlist:wopan175/5")
-    ap.add_argument("--rel-dir", required=True, help="被禁目录相对对根的路径")
-    ap.add_argument("--marker", default="", help="显式指定 marker（dropbox: 路径）")
-    ap.add_argument("--transfers", default="6")
-    ap.add_argument("--dry-run", action="store_true")
-    args = ap.parse_args()
-
-    rel = args.rel_dir.strip("/")
+def repair_one(args, rel):
+    rel = rel.strip("/")
+    if not rel:
+        return 0
     h = hash8(rel)
     dest_root_remote = args.dest_pair_root
-    # openlist:wopan175/5 → webdav 路径 /wopan175/5（rclone remote openlist 走 dav）
     dest_fs = args.dest_pair_root
     hash_dir = f"{dest_fs}/{h}"
     src_dir = f"{args.src_pair_root}/{rel}"
@@ -107,20 +99,34 @@ def main():
         return 0
 
     run(["rclone", "mkdir", hash_dir], timeout=120)
-    cp = run(["rclone", "copy", src_dir, hash_dir, "--transfers", str(args.transfers),
-              "--checkers", "8", "--retries", "3", "--low-level-retries", "5",
-              "--timeout", "30m", "--contimeout", "30s"], timeout=7200)
-    if cp.returncode != 0:
-        print("[dhr] copy rc=%s stderr=%s" % (cp.returncode, cp.stderr[-300:]), file=sys.stderr)
-    # 复核：目标端文件数 vs 源端
-    dst_files = [e for e in lsf_json(hash_dir, True) if not e.get("IsDir")]
-    print(f"[dhr] copy done: dest_files={len(dst_files)} / src={len(src_files)}")
-    if len(dst_files) < len(src_files):
+    # 大目录逐文件传（单文件超时独立，避免一个 16 分钟卡死的文件拖死整批）
+    # 逐文件 copyto 到 hash_dir/<rel-subpath>，保留树形（alternative 也按树形写）
+    ok = 0
+    for e in src_files:
+        p = e["Path"]
+        dst = f"{hash_dir}/{p}"
+        got = False
+        for attempt in (1, 2):
+            c1 = run(["rclone", "copyto", f"{src_dir}/{p}", dst,
+                      "--transfers", "1", "--checkers", "4",
+                      "--low-level-retries", "5",
+                      "--timeout", args.per_file_timeout,
+                      "--contimeout", "30s"], timeout=int(max(900, _parse_secs(args.per_file_timeout)) + 300))
+            if c1.returncode == 0:
+                got = True
+                break
+            print(f"[dhr]   attempt {attempt} failed rc={c1.returncode}: {p[:80]} … {c1.stderr[-160:]}", file=sys.stderr)
+        if got:
+            ok += 1
+        else:
+            print(f"[dhr]   GIVE-UP: {p}", file=sys.stderr)
+    print(f"[dhr] copy done: ok={ok} / src={len(src_files)}")
+    if ok < len(src_files):
         print("[dhr] 目标端文件数不足，先不写 marker", file=sys.stderr)
         return 3
 
     # 找 marker（dest_path 是 <dest>/{rel 前若干段的父} 的祖先）: 取最长前缀
-    dest_abs = args.dest_pair_root.replace("openlist:", "openlist:") + "/" + rel
+    dest_abs = args.dest_pair_root + "/" + rel
     marker_file = args.marker
     marker_dest = ""
     if not marker_file:
@@ -133,50 +139,80 @@ def main():
         exact = [c for c in cands if c[1] == args.dest_pair_root]
         pick = exact[0] if exact else cands[0]
         _, marker_dest, marker_file = pick
-        print(f"[dhr] marker: {marker_file} (dest_path={marker_dest})")
-
-    with open(marker_file, encoding="utf-8") as f:
+    mroot = marker_dest or args.dest_pair_root
+    tmp = tempfile.mkdtemp(prefix="dhr_m_")
+    run(["rclone", "copyto", marker_file, os.path.join(tmp, "m.json")], timeout=300)
+    with open(os.path.join(tmp, "m.json"), encoding="utf-8") as f:
         m = json.load(f)
-    marker_dest = m.get("dest_path") or marker_dest
-    # original 相对 marker 的 dest_path
-    mroot = marker_dest.replace("openlist:", "", 1)  # wopan175/5/...
-    dest_rel_prefix = dest_abs.replace("openlist:", "", 1)
-    if not dest_rel_prefix.startswith(mroot + "/"):
-        print(f"[dhr] marker dest_path 不是前缀: {marker_dest}", file=sys.stderr)
-        return 5
-    orig_prefix = dest_rel_prefix[len(mroot) + 1:] + "/"
-    # alternative 记为「相对 marker dest_path」的路径：<对根>/<hash8> 距 marker dest 的相对位置
-    pair_root_rel = args.dest_pair_root.replace("openlist:", "").strip("/")
-    alt_dir = os.path.relpath("/" + pair_root_rel + "/" + h, "/" + mroot)
+
+    pair_root_rel = dest_fs.replace("openlist:", "").strip("/")
+    alt_dir = h  # alternative 相对对根: <hash8>/<子路径>
     have = {e.get("original") for e in m.get("fixed_files", [])}
+    orig_prefix = rel + "/"
     added = 0
+    added_bytes = 0
     for e in src_files:
         orig = orig_prefix + e["Path"]
         if orig in have:
             continue
-        alt = os.path.join(alt_dir, e["Path"])
+        alt = alt_dir + "/" + e["Path"]
         m.setdefault("fixed_files", []).append({
             "original": orig,
             "alternative": alt,
             "method": f"目录级修复·哈希目录 {h}（上游禁名，整棵子树复制）",
-            "restore_hint": f"rclone copyto '{args.dest_pair_root}/{h}/{e['Path']}' '{args.dest_pair_root}/{rel}/{e['Path']}'",
+            "restore_hint": f"rclone copyto '{dest_fs}/{h}/{e['Path']}' '{dest_fs}/{rel}/{e['Path']}'",
             "size_human": str(e.get("Size") or 0),
             "size_bytes": e.get("Size") or 0,
             "method_id": "目录级修复·短哈希目录（祖先锚点）",
             "md5": "",
         })
         added += 1
+        added_bytes += int(e.get("Size") or 0)
     m["fixed_count"] = len(m.get("fixed_files", []))
     m["fixed_bytes"] = sum(int(x.get("size_bytes") or 0) for x in m.get("fixed_files", []))
-    with open(marker_file, "w", encoding="utf-8") as f:
+    with open(os.path.join(tmp, "m.json"), "w", encoding="utf-8") as f:
         json.dump(m, f, ensure_ascii=False)
-    if marker_file.startswith("/"):
-        # 回传 dropbox（marker 文件名唯一，直接写同一路径）
-        up = run(["rclone", "copyto", marker_file, f"{SYNC_STATE_REMOTE}/{os.path.basename(marker_file)}"], timeout=300)
-        print("[dhr] marker 回传 rc=%s" % up.returncode)
-    print(f"[dhr] fixed entries added={added} total={m['fixed_count']} bytes={m['fixed_bytes']}")
+    up = run(["rclone", "copyto", os.path.join(tmp, "m.json"), marker_file], timeout=300)
+    print("[dhr] marker 回传 rc=%s" % up.returncode)
+    print(f"[dhr] fixed entries added={added} (+{added_bytes/2**30:.3f} GiB) total={m['fixed_count']} bytes={m['fixed_bytes']}")
     return 0
 
+
+def _parse_secs(s: str) -> int:
+    s = s.strip().lower()
+    if s.endswith("m"):
+        return int(s[:-1]) * 60
+    if s.endswith("h"):
+        return int(s[:-1]) * 3600
+    if s.endswith("s"):
+        return int(s[:-1])
+    return int(s)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--src-pair-root", required=True)
+    ap.add_argument("--dest-pair-root", required=True, help="如 openlist:wopan175/5")
+    ap.add_argument("--rel-dir", default="", help="被禁目录相对对根的路径（单目录模式）")
+    ap.add_argument("--rel-dir-file", default="", help="批量模式: 每行一个 rel-dir 的本地文件（# 开头注释）")
+    ap.add_argument("--per-file-timeout", default="15m", help="单文件 copyto 超时（默认 15m）")
+    ap.add_argument("--marker", default="", help="显式指定 marker（dropbox: 路径）")
+    ap.add_argument("--transfers", default="6")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    if args.rel_dir_file:
+        with open(args.rel_dir_file, encoding="utf-8") as f:
+            rels = [l.strip() for l in f if l.strip() and not l.strip().startswith("#")]
+        print(f"[dhr] batch mode: {len(rels)} dirs")
+        rc = 0
+        for i, rel in enumerate(rels, 1):
+            print(f"[dhr] ===== [{i}/{len(rels)}] {rel} =====")
+            r = repair_one(args, rel)
+            if r not in (0, 2):
+                rc = rc or r
+        return rc
+    return repair_one(args, args.rel_dir)
 
 if __name__ == "__main__":
     sys.exit(main())
