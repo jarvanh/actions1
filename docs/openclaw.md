@@ -37,6 +37,12 @@
 - **继任者的上游/AI 网关**：各数据恢复脚本无条件从 Dropbox 归档拉取，故等
   `old.json=archives_done`（旧轮最终归档上传完，`gate.sh` 阻塞）才起服务 ——
   模型通道 T0+6~10min 恢复（与旧版整条黑 ~8min 持平），网关/UI/Tailscale 先亮。
+- **Telegram 渠道闸门**（2026-12-31 加）：上述窗口里消息会被立即处理，模型请求必
+  ECONNREFUSED，约 5min 后回 "Couldn't connect to the AI service"。现在交接轮
+  `Handoff: Telegram 渠道闸门` 步骤先把 `channels.telegram.enabled` 置 false（消息留在
+  Telegram 服务端排队，不丢），后台等待器（`.github/scripts/handoff/tg-gate.sh`）在
+  20128 就绪后立即恢复（等待上限 30min 到达也强制恢复）；`Collect background
+  post-health tasks` 收口时再幂等 resume 一次兜底。channels.* 热生效，恢复无需重启网关。
 - **归档循环**：继任者同样等 archives_done 才启动（防两台 VM 并发写同一个云包）。
 - **交接轮的最终归档 = 灾备备份**：交出后旧轮继续把冻结态打包上传（实测 ~9min）。
   通知标题必须与「本轮结束」区分：交接轮写明「交接后备份」，并附一句

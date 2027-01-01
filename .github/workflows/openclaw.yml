@@ -2246,6 +2246,17 @@ jobs:
           fi
           bash -eo pipefail "$GITHUB_WORKSPACE/.github/scripts/openclaw/run-ai-gateway.sh"
 
+      - name: "Handoff: Telegram 渠道闸门（等 20128 就绪，窗口期消息在 Telegram 排队）"
+        # 2026-12-31 事故：交接轮网关 T0+2~3min 先亮，20128 要等旧轮最终归档/直取包
+        # （T0+6~12min）→ 窗口里 Telegram 消息被立刻处理，模型请求必 ECONNREFUSED，
+        # 约 5min 后回 "Couldn't connect to the AI service"。这里先关 Telegram 渠道
+        # （消息留在 Telegram 服务端排队，不丢），后台等待 20128 就绪即恢复
+        # （channels.* 热生效，无需重启网关）。非交接轮不跑。
+        if: ${{ !cancelled() && inputs.handoff_of != '' }}
+        continue-on-error: true
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/handoff/tg-gate.sh" pause
+
       - name: Run OpenClaw
         # 2026-10-31 重排（C1，主人拍板）：移到 AI 网关健康之后 —— OpenClaw 起来时
         # 20128 已可用；SSH 调试入口/失败通知链不受影响（条件仍认 install/run 两步 id）。
@@ -3189,6 +3200,9 @@ jobs:
           # 满 900s 超时。挪到这里：rsstt 与看板都已拉起，8 个端口才可能在同一点齐。
           bash "$GITHUB_WORKSPACE/.github/scripts/handoff/full-ready.sh" 300 \
             || echo "::warning::[handoff] 全服务就绪探测超时（详见上方未就绪清单）"
+          # 交接轮渠道闸门兜底：上面已收口 ai-priority（AI 网关就绪）→ 确保 Telegram 已恢复
+          # （正常由 pause 时起的后台等待器先恢复；这里幂等兜底，防等待器被杀）。
+          bash "$GITHUB_WORKSPACE/.github/scripts/handoff/tg-gate.sh" resume || true
 
       - name: Start background archive loop
         # 2026-10-23：只有 Install 与 Run 都成功才启动归档循环。Install 失败时
