@@ -394,11 +394,19 @@ jobs:
       # 为空串，兜底留 1 会让定时轮退回串行，并发提速只在手动轮生效。
       OPENLIST_SUBDIR_PARALLEL: ${{ inputs.subdir_parallel || '2' }}
       OPENLIST_PAIR_PARALLEL: ${{ inputs.pair_parallel || '2' }}
-    # 同步轮单例：新手动/定时轮启动时取消旧轮，避免旧轮长时间 session_hold 占住 runner，
-    # 让新一轮提速验证/接力立即获得执行槽位。
+    # 同步轮单例（2027-01-01 改）: cancel-in-progress 由 true → **false**。
+    # 原意是「新轮取消旧轮、立即拿槽位」——但 GitHub 的 cancel-in-progress 取消的是
+    # **正在跑的那一轮**（不是 pending）。而 schedule cron（0 */3）实测会被 GitHub
+    # 随机延迟 0.2~2.5h（01-01 03:00 的那班拖到 05:37 才触发）→ 它撞进一轮正在
+    # 同步的中途就把整轮砍掉：01-01 02:16 那轮只跑了 3.4h（预算 5.3h）就被取消，
+    # 16 对只服务到 8 对（份额 68min × 4 并发 × 4 波 ≈ 5.2h）。这就是「越来越慢」
+    # 的直接原因之一。
+    # false 的语义: 组内 1 running + 1 pending，新 run 排队（并顶掉旧 pending），
+    # 当前轮跑完后 pending 立刻接棒 —— 不砍正在跑的活。
+    # 需要「取消旧轮马上跑新轮」时：先 `gh run cancel <id>` 再 dispatch。
     concurrency:
       group: openlist-singleton
-      cancel-in-progress: true
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     # actions:write 供「自续触发」step 用 GITHUB_TOKEN dispatch 下一轮
     # （workflow_dispatch 是 GITHUB_TOKEN 触发新 run 的两种例外事件之一）
