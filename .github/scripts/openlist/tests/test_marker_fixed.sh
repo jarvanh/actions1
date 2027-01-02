@@ -265,3 +265,53 @@ echo "-----"
 echo "PASS=$PASS FAIL=$FAIL"
 rm -f "$MARKER_FILE" "$RCAP_FILE" "$RCAT_N"
 [ $FAIL -eq 0 ]
+
+# ===== 场景 11: save_fix_state_marker 防清零/防串对（2027-01-02 实锤）=====
+# 现场: task1_df9e98d8.json（wopan176Crypt/1）418 条 fixed 被重写成 0，
+# 且 dest_path 写成 openlist:baidupanCrypt/1（另一对）。成因是 rclone cat
+# 读取失败被当作「marker 不存在」→ 走新建分支按空内容重建。
+# 三道闸门: ①读旧失败 ⇒ 弃写；②旧 dest_path 与参数不一致 ⇒ 弃写；
+#           ③无旧 marker 且本轮无新修复 ⇒ 不凭空造 marker。
+export CAT_MODE_FILE
+CAT_MODE_FILE=$(mktemp)
+rclone() {
+  case "$1" in
+    cat)
+      case "$(cat "$CAT_MODE_FILE")" in
+        err) echo 'ERROR : dial tcp: i/o timeout' >&2; return 1 ;;
+        notfound) echo 'ERROR : object not found' >&2; return 1 ;;
+        *) cat "$MARKER_FILE" ;;
+      esac ;;
+    rcat) cat > "$RCAP_FILE"; cat "$RCAP_FILE" > "$MARKER_FILE"; _n=$(cat "$RCAT_N"); echo $((_n+1)) > "$RCAT_N" ;;
+    lsjson) echo '[]' ;;
+    *) return 0 ;;
+  esac
+}
+OLD11='{"source_path":"onedrive:src","dest_path":"openlist:dstA","fixed_files":[{"original":"a.bin","alternative":"h/a.bin","size_bytes":10},{"original":"b.bin","alternative":"h/b.bin","size_bytes":20}],"fixed_count":2,"fixed_bytes":30,"fix_blacklist":{"a.bin|copyto_shorthash":1}}'
+# 11a-11b: 读旧失败（瞬态错误）⇒ 拒绝写，旧 fixed 原样保留
+echo 0 > "$RCAT_N"; echo err > "$CAT_MODE_FILE"; printf '%s' "$OLD11" > "$MARKER_FILE"
+GLOBAL_FIXED_FILES_JSON='[]'; GLOBAL_FIX_BLACKLIST_JSON='{"x|copyto_original":1}'
+OUT11=$(save_fix_state_marker "onedrive:src" "openlist:dstA" "taskW" 2>&1); RC11=$?
+[ "$RC11" -ne 0 ] && ok "11a 读旧 marker 失败 ⇒ 返回非零（弃写）" || bad "11a: rc=$RC11"
+[ "$(rcat_count)" = "0" ] && ok "11b 弃写未触发 rcat（旧 418/2 条 fixed 保留）" || bad "11b: [$(rcat_count)]"
+echo "$OUT11" | grep -q "读取旧 marker 失败" && ok "11b2 拒绝原因留痕" || bad "11b2: $OUT11"
+# 11c: 旧 dest_path 与参数不一致 ⇒ 弃写（防串对）
+echo 0 > "$RCAT_N"; echo ok > "$CAT_MODE_FILE"; printf '%s' "$OLD11" > "$MARKER_FILE"
+GLOBAL_FIXED_FILES_JSON='[{"original":"c.bin","alternative":"h/c.bin","size_bytes":30}]'
+OUT11C=$(save_fix_state_marker "onedrive:src" "openlist:dstB" "taskW" 2>&1); RC11C=$?
+[ "$RC11C" -ne 0 ] && ok "11c dest_path 串对 ⇒ 拒绝写" || bad "11c: rc=$RC11C"
+[ "$(rcat_count)" = "0" ] && ok "11d 串对未触发 rcat" || bad "11d: [$(rcat_count)]"
+echo "$OUT11C" | grep -q "dest_path 不一致" && ok "11d2 串对留痕" || bad "11d2: $OUT11C"
+# 11e: 真·not found ⇒ 允许新建（带新修复）
+echo 0 > "$RCAT_N"; echo notfound > "$CAT_MODE_FILE"; : > "$MARKER_FILE"
+GLOBAL_FIXED_FILES_JSON='[{"original":"z.bin","alternative":"h/z.bin","size_bytes":5}]'; GLOBAL_FIX_BLACKLIST_JSON='{}'
+save_fix_state_marker "onedrive:src" "openlist:dstNew" "taskW" >/dev/null 2>&1
+PAY11=$(cat "$RCAP_FILE")
+[ "$(rcat_count)" = "1" ] && ok "11e marker 不存在 ⇒ 正常新建" || bad "11e: [$(rcat_count)]"
+[ "$(echo "$PAY11" | jq -r '.dest_path')" = "openlist:dstNew" ] && ok "11e2 新 marker dest_path 正确" || bad "11e2: $PAY11"
+# 11f: 无旧 marker 且本轮无新修复 ⇒ 不凭空造 fixed_files=[] 的 marker
+echo 0 > "$RCAT_N"; echo notfound > "$CAT_MODE_FILE"; : > "$MARKER_FILE"
+GLOBAL_FIXED_FILES_JSON='[]'; GLOBAL_FIX_BLACKLIST_JSON='{"q|copyto_shorthash":1}'
+save_fix_state_marker "onedrive:src" "openlist:dstNew" "taskW" >/dev/null 2>&1
+[ "$(rcat_count)" = "0" ] && ok "11f 无旧 marker 且无新修复 ⇒ 不造空 marker" || bad "11f: [$(rcat_count)]"
+rm -f "$CAT_MODE_FILE"

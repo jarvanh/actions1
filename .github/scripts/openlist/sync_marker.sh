@@ -338,14 +338,49 @@ save_fix_state_marker() {
   [[ "$new_bl_count" =~ ^[0-9]+$ ]] || new_bl_count=0
 
   # 读取现有 marker（可能不存在）
-  local old_marker=""
-  old_marker=$(rclone cat "$marker_path" 2>/dev/null) || true
+  # 必须区分「marker 不存在」与「读取失败」（2027-01-02 实锤）:
+  #   rclone cat 对不存在的对象同样非零退出；旧实现把两者都当空 marker，
+  #   走 else 分支按空内容重建，把 fixed_files 直接清零（task1_df9e98d8
+  #   418 条 → 0，dest_path 还写成别的对）。读取失败时宁可弃写，下轮再试。
+  local old_marker="" _cat_rc=0 _cat_errf _cat_err=""
+  _cat_errf=$(mktemp)
+  old_marker=$(rclone cat "$marker_path" 2>"$_cat_errf"); _cat_rc=$?
+  _cat_err=$(cat "$_cat_errf" 2>/dev/null)
+  rm -f "$_cat_errf"
+  local old_read_failed=0
+  if [ "$_cat_rc" -ne 0 ]; then
+    if printf '%s' "$_cat_err" | grep -qiE 'not found|no such file|does not exist|cannot find'; then
+      old_marker=""   # 真·不存在
+    else
+      old_read_failed=1
+    fi
+  fi
+  if [ "$old_read_failed" = "1" ]; then
+    echo "⚠️ 拒绝写入修复状态: 读取旧 marker 失败（${_cat_err%%$'\n'*}），保留旧 marker: ${marker_path}" >&2
+    return 1
+  fi
+
+  # dest_path 串对保护: 旧 marker 的 dest_path 与本次参数不一致时拒绝写，
+  # 防「A 对的修复记录被写进 B 对的 marker 名」（同样见 2027-01-02 实锤）。
+  if [ -n "$old_marker" ]; then
+    local old_dest
+    old_dest=$(printf '%s' "$old_marker" | jq -r '.dest_path // ""' 2>/dev/null)
+    if [ -n "$old_dest" ] && [ "$old_dest" != "$dest_path" ]; then
+      echo "⚠️ 拒绝写入修复状态: marker dest_path 不一致（marker=${old_dest}，参数=${dest_path}）: ${marker_path}" >&2
+      return 1
+    fi
+  fi
   local old_fixed_count=0
   [ -n "$old_marker" ] && old_fixed_count=$(echo "$old_marker" | jq -r '(.fixed_files // []) | length' 2>/dev/null || echo 0)
   [[ "$old_fixed_count" =~ ^[0-9]+$ ]] || old_fixed_count=0
 
   # 无新修复、无新黑名单、旧 marker 也无修复记录 → 无事可做
   if [ "$new_count" -eq 0 ] && [ "$new_bl_count" -eq 0 ] && [ "$old_fixed_count" -eq 0 ]; then
+    return 0
+  fi
+  # 无旧 marker、本轮也没新修复 → 不凭空清单凭空造 marker（旧实现会造出
+  # fixed_files=[] 的新文件，覆盖不了但会污染该对状态）
+  if [ -z "$old_marker" ] && [ "$new_count" -eq 0 ]; then
     return 0
   fi
 
