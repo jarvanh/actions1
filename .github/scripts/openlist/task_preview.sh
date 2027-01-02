@@ -15,8 +15,10 @@
 #   不按总数盲减（历史用总量差值法时产生过 "+6.7 GiB / +0 文件" 的矛盾展示，
 #   盲减还会把真实缺失文件从预估中吞掉）。
 #   目标端清单获取失败时（驱动懒加载/网盘限流等）: 快速失败先重试，
-#   仍失败则按空目标端全量估算（同步口径上界），且必须在预览里明示 ⚠️
-#   （历史只打 job 日志静默当精确值展示，合计虚高数倍无从辨别）。
+#   仍失败才把该对记为 unknown（不进合计）；若 rclone 仅因**部分子目录**
+#   500/超时而在 stdout 留下未闭合的 JSON 数组，则 salvage 出已成功列举的
+#   条目继续比对，并在日志标注「部分列举」，避免整对 1.7 TiB 被判未知。
+#   必须在预览里明示 ⚠️（历史只打 job 日志静默当精确值展示，合计虚高无从辨别）。
 #
 # 依赖: utils.sh (format_bytes), rclone_query.sh (_extract_filter_args),
 #       telegram/tg_notify.sh (escape_html, tree_* — 排版助手真源，L0 层 source)
@@ -36,6 +38,49 @@
 # 单次失败最多等 240s，且 dst 侧重试循环在"超时型失败"上只跑一次（见
 # add_preview_pair 的 _dst_t0 判据）⇒ 最坏 ~240s + 一次重试而不是 ~1800s。
 # 注意: 必须**带单位**（rclone --timeout 要求），沿用 sync 侧的 "900s" 惯例。
+# 从 rclone lsjson 失败时的部分 stdout 中恢复完整 JSON 数组。
+# 现场（2027-01-02，openlist:wopan175/3）: 3 个子目录报 500，rclone 仍输出
+#   1335 条有效条目但末尾缺 ']' ⇒ jq 解析失败 ⇒ 整对被判 unknown（788 GiB
+#   不入合计）。实现用 Python json.JSONDecoder.raw_decode 逐条对象解析：
+#   跳过半截尾行/尾逗号，返回合法数组。
+# 输出约定: 第一行 "partial" 或 "full" 供 *_PARTIAL_FILE 侧读；
+#   同时把纯 JSON 数组写到 OPENLIST_LSJSON_SALVAGE_FILE（若设置），
+#   或在未设置时仅输出第一行标签（调用方按标签决定是否读文件）。
+# 用法: _salvage_partial_lsjson <raw_text>
+# 输出: "partial"/"full"/空串； salvaged JSON 落 OPENLIST_LSJSON_SALVAGE_FILE
+_salvage_partial_lsjson() {
+  local raw="${1:-}"
+  if [ -z "$raw" ] && [ ! -t 0 ]; then raw=$(cat); fi
+  [ -n "$raw" ] || { printf '\n'; return 0; }
+  if printf '%s' "$raw" | jq -e 'type == "array"' >/dev/null 2>&1; then
+    printf 'full\n'
+    [ -n "${OPENLIST_LSJSON_SALVAGE_FILE:-}" ] && printf '%s\n' "$raw" > "$OPENLIST_LSJSON_SALVAGE_FILE"
+    return 0
+  fi
+  [ "${raw%%$'\n'*}" = "[" ] || { printf '\n'; return 0; }
+  local ok
+  ok=$(python3 -c '
+import json,sys
+raw=sys.stdin.read()
+body=raw.split("\n",1)[1] if "\n" in raw else ""
+dec=json.JSONDecoder()
+items=[]; i=0; n=len(body)
+while i<n:
+    while i<n and body[i] in " \t\r\n,": i+=1
+    if i>=n: break
+    try:
+        obj,end=dec.raw_decode(body,i)
+    except ValueError:
+        break
+    if isinstance(obj,dict): items.append(obj)
+    i=end
+if not items: sys.exit(1)
+print(json.dumps(items,separators=(",",":"),ensure_ascii=False))
+' <<< "$raw" 2>/dev/null) || { printf '\n'; return 0; }
+  [ -n "${OPENLIST_LSJSON_SALVAGE_FILE:-}" ] && printf '%s\n' "$ok" > "$OPENLIST_LSJSON_SALVAGE_FILE"
+  printf 'partial\n'
+}
+
 _get_listing_json() {
   local remote_path="$1"
   shift
@@ -47,9 +92,17 @@ _get_listing_json() {
   else
     listing=$(timeout "$_tmo" rclone lsjson "$remote_path" --recursive --files-only 2>/dev/null || true)
   fi
-  if [ -n "$listing" ] && printf '%s' "$listing" | jq -e 'type == "array"' >/dev/null 2>&1; then
-    printf '%s' "$listing"
+  local _tag
+  _tag=$(_salvage_partial_lsjson "$listing")
+  if [ -n "$_tag" ]; then
+    if [ -n "${OPENLIST_LSJSON_SALVAGE_FILE:-}" ]; then
+      cat "$OPENLIST_LSJSON_SALVAGE_FILE"
+    else
+      printf '%s\n' "$listing"
+    fi
+    return 0
   fi
+  printf '%s' "$_tag"
 }
 
 # 源端文件清单缓存（按 source_path + 过滤参数组合做 key，
@@ -204,9 +257,12 @@ add_preview_pair() {
   #   每次 240s 超时都落在 300s 以下 ⇒ 3 次全跑 = 720s 白等，与"超时型不重试"
   #   的意图正好相反（旧 900s 超时下 300s 判据恰好能命中，改短超时后必须同步改，
   #   否则 F17 只减了单次等待却把重试次数从 1 涨到 3，净效果反而更差）。
-  local dst_json="" _dst_try _dst_t0
+  local dst_json="" _dst_try _dst_t0 _dst_salv="" _dst_partial=0
   local _pv_tmo_s="${OPENLIST_PREVIEW_LISTING_TIMEOUT:-240s}"
   _pv_tmo_s="${_pv_tmo_s%s}"; [[ "$_pv_tmo_s" =~ ^[0-9]+$ ]] || _pv_tmo_s=240
+  local _salv_file
+  _salv_file=$(mktemp "/tmp/preview_salvage_XXXXXX.json")
+  export OPENLIST_LSJSON_SALVAGE_FILE="$_salv_file"
   # ===== 列举前刷新目标端缓存（2026-11-15 加，环境变量门控）=====
   # 为什么必须刷新: OpenList 的 WebDAV **读**走它自己的目录缓存，而预览容器拉的是
   #   dropbox 里的 data.db 快照。两次预览之间若没有同步轮完成 Persist，DB 相同
@@ -220,13 +276,23 @@ add_preview_pair() {
     echo "  刷新目标端缓存后列举: ${dest_path}" >&2
     _refresh_openlist_cache "$dest_path" || true
   fi
+  local _salv_tag
   for _dst_try in 1 2 3; do
     _dst_t0=$SECONDS
-    dst_json=$(_get_listing_json "$dest_path" "${FILTER_ARGS[@]}")
-    [ -n "$dst_json" ] && break
+    _salv_tag=$(timeout "$_pv_tmo_s" rclone lsjson "$dest_path" --recursive --files-only "${FILTER_ARGS[@]}" 2>/dev/null | _salvage_partial_lsjson) || true
+    if [ -n "$_salv_tag" ]; then
+      [ "$_salv_tag" = "partial" ] && _dst_partial=1
+      dst_json=$(cat "$_salv_file")
+      break
+    fi
     [ $((SECONDS - _dst_t0)) -ge "$_pv_tmo_s" ] && break
     [ "$_dst_try" -lt 3 ] && sleep 20
   done
+  unset OPENLIST_LSJSON_SALVAGE_FILE
+  rm -f "$_salv_file"
+  if [ "$_dst_partial" -eq 1 ]; then
+    echo "⚠️ add_preview_pair: 目标端部分列举（部分子目录 500/超时，按已列出条目估算，待同步量偏小）: ${dest_path}" >&2
+  fi
   local dst_fail=0
   if [ -z "$dst_json" ]; then
     local _dst_err

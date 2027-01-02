@@ -69,7 +69,9 @@ rclone() {
         "onedrive:src6")     printf '%s' "$SRC_JSON" ;;
         "onedrive:srcbig")   printf '%s' "$SRC_JSON" ;;
         "onedrive:src8")     printf '%s' "$SRC_JSON" ;;
+        "onedrive:src10")    printf '%s' "$SRC_JSON" ;;
         "openlist:dst")      printf '%s' "$DST_JSON" ;;
+        "openlist:dstpart")  printf '[\n{"Path":"a.bin","Size":100}\n' ;;
         "onedrive:srcfail")  return 7 ;;
         "openlist:dstfail")  return 7 ;;
         "openlist:dstflaky")
@@ -265,6 +267,25 @@ echo "$SEND_CAPTURE" | grep -q '<code>  │  </code>排除 · 2' \
 echo "$SEND_CAPTURE" | grep -q '<code>     </code>排除 · 2' \
   && ok "9g 末条目子行前缀 = <code>     </code>（5 空格，与 tree_conn 等宽）" \
   || bad "9g: $SEND_CAPTURE"
+
+# ===== 场景 10: rclone lsjson 部分输出 salvage（子目录 500 致 JSON 未闭合）=====
+# 现场（2027-01-02, openlist:wopan175/3）: 3 个子目录 500，rclone 仍输出 1335 条
+# 有效条目但末尾缺 ']'。旧实现 jq 解析失败 ⇒ 整对记 unknown（788 GiB 不入合计）。
+# 锁死: _salvage_partial_lsjson 恢复完整 JSON 并标注 partial；add_preview_pair
+#   不把该对判 dst_fail，待同步量进入合计。
+_salv_tag=$(printf '[\n{"Path":"a.bin","Size":100},\n{"Path":"b.bin","Size":200}\n' | _salvage_partial_lsjson)
+[ "$_salv_tag" = "partial" ] && ok "10a partial 部分 JSON 标注 partial" || bad "10a: $_salv_tag"
+_salv_tag=$(printf '[\n{"Path":"a.bin","Size":100}\n]\n' | _salvage_partial_lsjson)
+[ "$_salv_tag" = "full" ] && ok "10b 完整 JSON 标注 full" || bad "10b: $_salv_tag"
+_salv_tag=$(printf 'ERROR: failed' | _salvage_partial_lsjson)
+[ -z "$_salv_tag" ] && ok "10c 非 JSON 输出不恢复" || bad "10c: $_salv_tag"
+# 10d: 通过 add_preview_pair 端到端验证（mock rclone 返回部分 JSON）
+SRC_JSON='[{"Path":"a.bin","Size":100},{"Path":"b.bin","Size":200},{"Path":"c.bin","Size":300}]'
+MARKER_JSON='{}'
+_reset_preview_state "backup" >/dev/null
+add_preview_pair "onedrive:src10" "openlist:dstpart" >/dev/null
+[ "$PREVIEW_TOTAL_SYNC_BYTES" = "500" ] && ok "10d 部分列举结果进入合计（200+300）" || bad "10d: [$PREVIEW_TOTAL_SYNC_BYTES]"
+[ "${PREVIEW_PENDING_MAP['backup|openlist:dstpart']:-}" = "500 2" ]   && ok "10e 部分列举对不判 unknown" || bad "10e: ${PREVIEW_PENDING_MAP['backup|openlist:dstpart']:-}"
 
 echo "-----"
 echo "PASS=$PASS FAIL=$FAIL"
